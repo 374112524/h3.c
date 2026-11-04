@@ -1,5 +1,6 @@
 #include "h3_host.h"
 #include "h3_dit.h"
+#include "h3_latent_io.h"
 #include "h3_metal.h"
 #include "h3_safetensors.h"
 #include "h3_terminal.h"
@@ -552,6 +553,7 @@ int main(void) {
     test_rng_and_solver();
     test_rgb_resize();
     test_dit_row_conversions();
+    test_latent_io();
     test_metal_probe();
     test_terminal_zoom();
     printf("ok: %d checks\n", tests_run);

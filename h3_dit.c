@@ -2865,6 +2865,19 @@ size_t h3_dit_audio_elements(const h3_dit *dit) {
         (size_t)dit->audio_t : 0;
 }
 
+void h3_dit_latent_grid(const h3_dit *dit, h3_latent_grid *grid) {
+    if (!grid) return;
+    memset(grid, 0, sizeof(*grid));
+    if (!dit) return;
+    grid->video_channels = VIDEO_CHANNELS;
+    grid->video_t = dit->latent_t;
+    grid->video_h = dit->latent_h;
+    grid->video_w = dit->latent_w;
+    grid->audio_channels = AUDIO_CHANNELS;
+    grid->audio_streams = AUDIO_STREAMS;
+    grid->audio_t = dit->audio_t;
+}
+
 int h3_dit_reset_run(h3_dit *dit,
                      const float *condition_video_rows,
                      size_t condition_video_elements,

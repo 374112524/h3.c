@@ -838,8 +838,13 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "frames must align within the released 5..362 range");
         return 0;
     }
-    if (params->steps < 2 || params->steps > H3_MAX_STEPS) {
-        h3_set_error(ctx, "denoising steps must be in [2, 1000]");
+    /* A single evaluation is only meaningful as a refinement pass: it jumps a
+     * re-noised dump straight to the clean latent. From pure noise it would be
+     * nonsense, so the released floor of two stays for that case. */
+    int minimum_steps = params->init_latent && *params->init_latent ? 1 : 2;
+    if (params->steps < minimum_steps || params->steps > H3_MAX_STEPS) {
+        h3_set_error(ctx, "denoising steps must be in [%d, %d]",
+                     minimum_steps, H3_MAX_STEPS);
         return 0;
     }
     if (params->denoise_reuse < 1 || params->denoise_reuse > 3) {
@@ -1225,10 +1230,285 @@ static float *h3_extract_vision_pair(const float *pixels, int frames,
     return pair;
 }
 
+/* Round-trip a dumped latent through the video VAE so the resolution change
+ * happens on the image manifold: decode at the source canvas, resample in
+ * pixel space, re-encode at this run's canvas. Interpolating the latent
+ * directly leaves off-manifold structure that the tail steps render as strokes.
+ * On success the caller owns latent->values through h3_video_latent_free. */
+static int h3_latent_refine_pixels(const char *vae_path, const float *source,
+                                   const h3_latent_grid *from,
+                                   int target_width, int target_height,
+                                   int target_latent_time,
+                                   h3_video_vae_progress progress,
+                                   void *opaque, h3_video_latent *latent,
+                                   char *error, size_t error_size) {
+    h3_video_frames frames = {0};
+    uint8_t *packed = NULL, *resized = NULL;
+    float *pixels = NULL;
+    int frame_count = 0, source_width = 0, source_height = 0;
+    memset(latent, 0, sizeof(*latent));
+    if (!h3_video_vae_decode(vae_path, "h3_shaders.metal", source,
+                             from->video_t, from->video_h, from->video_w,
+                             progress, opaque, &frames, error, error_size))
+        return 0;
+    frame_count = frames.frames;
+    source_height = frames.height;
+    source_width = frames.width;
+    size_t source_pixels = (size_t)frame_count * (size_t)source_height *
+                           (size_t)source_width * 3;
+    packed = malloc(source_pixels);
+    if (!packed) {
+        h3_video_frames_free(&frames);
+        snprintf(error, error_size, "out of memory packing refined frames");
+        return 0;
+    }
+    for (size_t index = 0; index < source_pixels; index++) {
+        float value = frames.rgb[index];
+        if (value <= 0.0f) value = 0.0f;
+        if (value >= 1.0f) value = 1.0f;
+        packed[index] = (uint8_t)(value * 255.0f + 0.5f);
+    }
+    h3_video_frames_free(&frames);
+    if (!h3_resize_rgb24_high_quality(packed, frame_count, source_width,
+                                      source_height, target_width,
+                                      target_height, &resized) || !resized) {
+        free(packed);
+        if (error && error_size)
+            snprintf(error, error_size, "cannot resample frames for refinement");
+        return 0;
+    }
+    free(packed);
+    size_t area = (size_t)target_height * (size_t)target_width;
+    if (area > SIZE_MAX / 3 / (size_t)frame_count) {
+        free(resized);
+        snprintf(error, error_size, "refinement canvas is too large");
+        return 0;
+    }
+    pixels = malloc((size_t)3 * (size_t)frame_count * area * sizeof(*pixels));
+    if (!pixels) {
+        free(resized);
+        snprintf(error, error_size, "out of memory staging refined pixels");
+        return 0;
+    }
+    /* The encoder wants channel-major [3][time][height][width] in [0, 1]. */
+    for (int frame = 0; frame < frame_count; frame++)
+        for (size_t pixel = 0; pixel < area; pixel++) {
+            const uint8_t *rgb = resized + ((size_t)frame * area + pixel) * 3;
+            size_t plane = (size_t)frame * area + pixel;
+            size_t stride = (size_t)frame_count * area;
+            pixels[plane] = (float)rgb[0] * (1.0f / 255.0f);
+            pixels[stride + plane] = (float)rgb[1] * (1.0f / 255.0f);
+            pixels[2 * stride + plane] = (float)rgb[2] * (1.0f / 255.0f);
+        }
+    free(resized);
+    /* The released video VAE is temporally asymmetric: the decoder maps the
+     * DiT's 2+5k latent frames onto a 5+17k frame cadence, while one encode of
+     * the whole clip collapses it to (frames+3)/4. Encoding a 5-frame head and
+     * then 17-frame groups reproduces the DiT's temporal grid exactly. */
+    h3_video_encoder *encoder = h3_video_encoder_load(
+        vae_path, "h3_shaders.metal", error, error_size);
+    if (!encoder) {
+        free(pixels);
+        if (error && error_size && !*error)
+            snprintf(error, error_size, "cannot load the visual encoder");
+        return 0;
+    }
+    size_t plane = (size_t)target_height * (size_t)target_width;
+    size_t latent_area = (size_t)(target_height / 16) * (size_t)(target_width / 16);
+    size_t channels = 24;
+    if (target_latent_time < 1 ||
+        latent_area > SIZE_MAX / channels / (size_t)target_latent_time) {
+        h3_video_encoder_free(encoder);
+        free(pixels);
+        snprintf(error, error_size, "refinement canvas is too large");
+        return 0;
+    }
+    float *values = calloc(channels * (size_t)target_latent_time * latent_area,
+                           sizeof(*values));
+    int frame_offset = 0, latent_offset = 0, ok = values != NULL;
+    if (!ok && error && error_size)
+        snprintf(error, error_size, "out of memory assembling the refined latent");
+    while (ok && frame_offset < frame_count) {
+        int chunk = frame_offset == 0 ? 5 : 17;
+        if (frame_offset + chunk > frame_count) chunk = frame_count - frame_offset;
+        float *slice = malloc((size_t)3 * (size_t)chunk * plane * sizeof(*slice));
+        if (!slice) {
+            ok = 0;
+            if (error && error_size)
+                snprintf(error, error_size, "out of memory slicing refinement frames");
+            break;
+        }
+        for (int channel = 0; channel < 3; channel++)
+            memcpy(slice + (size_t)channel * chunk * plane,
+                   pixels + ((size_t)channel * frame_count + frame_offset) * plane,
+                   (size_t)chunk * plane * sizeof(*slice));
+        h3_video_latent part = {0};
+        ok = h3_video_encoder_encode(encoder, slice, chunk, target_height,
+                                     target_width, progress, opaque, &part,
+                                     error, error_size);
+        free(slice);
+        if (ok && (size_t)part.height * (size_t)part.width != latent_area) {
+            ok = 0;
+            snprintf(error, error_size,
+                     "a refined chunk is %dx%d latent, expected %dx%d",
+                     part.width, part.height,
+                     (int)(target_width / 16), (int)(target_height / 16));
+        }
+        if (ok && latent_offset + part.time > target_latent_time) {
+            ok = 0;
+            snprintf(error, error_size, "the refined latent has too many frames");
+        }
+        if (ok) {
+            for (size_t channel = 0; channel < channels; channel++)
+                memcpy(values + (channel * target_latent_time + latent_offset) *
+                           latent_area,
+                       part.values + channel * (size_t)part.time * latent_area,
+                       (size_t)part.time * latent_area * sizeof(*values));
+            latent_offset += part.time;
+        }
+        h3_video_latent_free(&part);
+        frame_offset += chunk;
+    }
+    h3_video_encoder_free(encoder);
+    free(pixels);
+    if (ok && latent_offset != target_latent_time) {
+        ok = 0;
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "the refined latent has %d frames, expected %d",
+                     latent_offset, target_latent_time);
+    }
+    if (!ok) {
+        free(values);
+        return 0;
+    }
+    latent->time = target_latent_time;
+    latent->height = target_height / 16;
+    latent->width = target_width / 16;
+    latent->values = values;
+    return 1;
+}
+
+/* Seed a second pass from a dumped joint latent. The video grid is bilinearly
+ * refined to this run's canvas and both streams are re-noised to their first
+ * sigma with the caller's already filled noise, so the released single-pass
+ * path never reaches this function. Time and channel shapes must match: only
+ * the spatial canvas is allowed to grow. */
+static int h3_seed_from_dump(const h3_dit *dit, const h3_params *params,
+                             float video_sigma, float audio_sigma,
+                             const char *vae_path,
+                             h3_video_vae_progress progress, void *opaque,
+                             float *video, size_t video_elements,
+                             float *audio, size_t audio_elements,
+                             char *error, size_t error_size) {
+    h3_latent_grid source, target;
+    float *clean_video = NULL, *clean_audio = NULL;
+    float *resampled = NULL;
+    h3_video_latent refined = {0};
+    if (error && error_size) error[0] = '\0';
+    if (!h3_latent_load(params->init_latent, &source, &clean_video,
+                        &clean_audio, error, error_size)) return 0;
+    h3_dit_latent_grid(dit, &target);
+    int ok = source.video_channels == target.video_channels &&
+        source.video_t == target.video_t &&
+        source.audio_channels == target.audio_channels &&
+        source.audio_streams == target.audio_streams &&
+        source.audio_t == target.audio_t &&
+        h3_latent_audio_elements(&source) == audio_elements;
+    /* SelfLift's paired lift: the direct latent resample is cheap but leaves
+     * the image manifold, the pixel-VAE anchor stays on it but costs a decode
+     * and an encode. Their residual is the artifact-risk map, so with rho above
+     * zero both are built and only the most disagreeing locations are pulled
+     * towards the anchor. rho = 0 with --refine-pixels is the pure anchor and
+     * rho = 0 without it is the pure direct lift. */
+    float rho = params->lift_rho;
+    float w_min = params->lift_wmin > 0.0f ? params->lift_wmin : 0.5f;
+    float w_max = params->lift_wmax > 0.0f ? params->lift_wmax : 1.0f;
+    h3_latent_grid lifted = source;
+    lifted.video_h = target.video_h;
+    lifted.video_w = target.video_w;
+    float *direct = NULL, *anchor = NULL;
+    if (ok && (!params->refine_pixels || rho > 0.0f)) {
+        direct = h3_latent_resample_video(clean_video, &source,
+                                          target.video_h, target.video_w);
+        ok = direct != NULL;
+    }
+    if (ok && (params->refine_pixels || rho > 0.0f)) {
+        ok = h3_latent_refine_pixels(vae_path, clean_video, &source,
+                                     target.video_w * 16, target.video_h * 16,
+                                     target.video_t, progress, opaque, &refined,
+                                     error, error_size);
+        if (ok && (refined.time != target.video_t ||
+                   refined.height != target.video_h ||
+                   refined.width != target.video_w)) {
+            if (error && error_size)
+                snprintf(error, error_size,
+                         "the refined latent is %dx%dx%d, expected %dx%dx%d",
+                         refined.time, refined.height, refined.width,
+                         target.video_t, target.video_h, target.video_w);
+            ok = 0;
+        }
+        if (ok) {
+            anchor = refined.values;
+            refined.values = NULL;
+        }
+        h3_video_latent_free(&refined);
+    }
+    if (ok && rho > 0.0f && direct && anchor) {
+        float weight = h3_latent_consistency_lift(direct, direct, anchor,
+                                                 &lifted, rho, w_min, w_max);
+        if (weight < 0.0f) {
+            ok = 0;
+            if (error && error_size)
+                snprintf(error, error_size, "the consistency lift failed");
+        } else {
+            fprintf(stderr, "h3: consistency lift corrected the top %.0f%% of "
+                    "locations at mean weight %.2f\n", rho * 100.0f, weight);
+            free(anchor);
+            anchor = NULL;
+        }
+    }
+    if (ok) {
+        resampled = direct ? direct : anchor;
+        direct = NULL;
+        anchor = NULL;
+    }
+    free(direct);
+    free(anchor);
+    if (ok && h3_latent_video_elements(&target) != video_elements) ok = 0;
+    if (ok) {
+        if (video_sigma >= 0.9999f)
+            fprintf(stderr, "h3: warning: the schedule starts at sigma 1, so "
+                    "the dumped latent is discarded; give --knots a first "
+                    "value below 1000\n");
+        h3_latent_mix_noise(video, resampled, video, video_elements,
+                            video_sigma);
+        h3_latent_mix_noise(audio, clean_audio, audio, audio_elements,
+                            audio_sigma);
+        fprintf(stderr,
+                "h3: second pass seeded from %s (%dx%d -> %dx%d latent%s, "
+                "video sigma %.4f, audio sigma %.4f)\n", params->init_latent,
+                source.video_w, source.video_h, target.video_w,
+                target.video_h, params->refine_pixels ? " via VAE round-trip" : "",
+                video_sigma, audio_sigma);
+    } else if (error && error_size && !*error)
+        snprintf(error, error_size,
+                 "the dumped latent does not match this run's shape");
+    free(resampled);
+    free(clean_video);
+    free(clean_audio);
+    return ok;
+}
+
 h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                        const h3_params *params) {
     if (!ctx) return NULL;
     ctx->error[0] = '\0';
+    /* A refinement pass may run a single evaluation: it jumps a re-noised dump
+     * straight to the clean latent. From pure noise that would be nonsense, so
+     * the released floor of two still applies there. */
+    const int minimum_steps =
+        params->init_latent && *params->init_latent ? 1 : 2;
     if (!prompt || !*prompt) {
         h3_set_error(ctx, "prompt must not be empty");
         return NULL;
@@ -2104,6 +2384,20 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             dit_is_cached = 0;
         }
         goto cleanup;
+    }
+    if (params->dump_latent) {
+        h3_latent_grid grid;
+        h3_dit_latent_grid(dit, &grid);
+        float dumped_video_sigma = 0.0f, dumped_audio_sigma = 0.0f;
+        h3_dit_sigma_end(dit, &dumped_video_sigma, &dumped_audio_sigma);
+        if (!h3_latent_dump(params->dump_latent, &grid, video, audio,
+                            dumped_video_sigma, dumped_audio_sigma,
+                            detail, sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
+        fprintf(stderr, "h3: dumped the joint latent to %s\n",
+                params->dump_latent);
     }
     if (!dit_is_cached) h3_dit_free(dit);
     dit = NULL;
