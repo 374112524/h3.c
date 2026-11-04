@@ -492,8 +492,11 @@ latent), the two-step 768p tail, and TaoMate three steps.
 
 Reference media, LoRA and latent paths are browsable inside the repo,
 `~/models`, `~/.h3-console`, Desktop, Downloads and Movies only; nothing reads
-outside those. `--port` and `--repo` move the listener, `H3_MODEL_ROOT` and
-`H3_CONSOLE_HOME` move the defaults. Terminal-only flags (`--show`, `--zoom`)
+outside those. Knobs with no dedicated control - the NAX and int8 variants, the
+prefetch depths, the memory probes - go in as `H3_NAME=value` lines in the
+专家 tier, and they override the controls above them.
+`--port` and `--repo` move the listener, `H3_MODEL_ROOT` and `H3_CONSOLE_HOME`
+move the defaults. Terminal-only flags (`--show`, `--zoom`)
 are deliberately not exposed. The engine is untouched - it receives the same
 flags it already accepts; verified by running the anchor preset through the
 console, which reproduced `2047c792433a29fdc3b424c26e4d53fe` in 80.4 s.

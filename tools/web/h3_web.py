@@ -250,6 +250,10 @@ def advanced_fields():
               hint="默认 768*1344；--oversize 时 4x"),
         field("extra_args", "附加原始参数", "text", "adv", "", raw=True,
               hint="按空白切分，只接受 --已知长选项 与数字"),
+        field("extra_env", "附加 H3_* 环境变量", "envlines", "adv", "",
+              env_lines=True,
+              hint="一行一个 NAME=value，覆盖上面的控件。用来碰没做成控件的探针，"
+                   "例如 H3_NAX=1、H3_QWEN_PREFETCH_DEPTH=3、H3_DEBUG_GPU_MEMORY=1"),
         field("disable", "关闭某内核路径（诊断用）", "multiselect", "adv", [],
               options=DISABLE_FLAGS, env_multi=True),
     ] + [field("flag_" + flag.lstrip("-").replace("-", "_"), label, "bool",
@@ -261,8 +265,9 @@ SCHEMA = core_fields() + media_fields() + speed_fields() + twopass_fields() \
 # Resolve every argv flag once, so the browser's history loader and the server's
 # builder agree on --width vs --render-width without duplicating the naming rule.
 for _item in SCHEMA:
-    if _item.get("env_only") or _item.get("env_multi") or _item.get("raw") or \
-            _item.get("ignored") or _item["id"] in ("prompt", "output"):
+    if _item.get("env_only") or _item.get("env_multi") or _item.get("env_lines") \
+            or _item.get("raw") or _item.get("ignored") or \
+            _item["id"] in ("prompt", "output"):
         continue
     _item.setdefault("flag", "--" + _item["id"].replace("_", "-"))
 del _item
@@ -371,7 +376,8 @@ def build(values):
     for item in SCHEMA:
         fid, kind = item["id"], item["kind"]
         if fid in ("prompt", "output") or item.get("ignored") or \
-                item.get("env_only") or item.get("env_multi") or item.get("raw"):
+                item.get("env_only") or item.get("env_multi") or \
+                item.get("env_lines") or item.get("raw"):
             continue
         value = values.get(fid, item["default"])
         flag = item.get("flag", "--" + fid.replace("_", "-"))
@@ -422,6 +428,15 @@ def build(values):
         if item.get("env") and values.get(item["id"]):
             for name, value in item["env"]:
                 env[name] = value
+    for line in (values.get("extra_env") or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        name = name.strip()
+        if not separator or not re.match(r"^H3_[A-Z0-9_]{2,}$", name):
+            raise BuildError("附加环境变量要写成 H3_NAME=value：%s" % line)
+        env[name] = value.strip()
     for token in (values.get("extra_args") or "").split():
         if token.startswith("-"):
             if not RAW_FLAG.match(token.split("=", 1)[0]):
@@ -998,8 +1013,8 @@ function renderForm(){
 }
 function control(f){
   const wrap=document.createElement('label');
-  if(f.kind==='text'||f.kind==='paths'||f.kind==='path'||f.kind==='multiselect')
-    wrap.className='full';
+  if(f.kind==='text'||f.kind==='envlines'||f.kind==='paths'||f.kind==='path'||
+     f.kind==='multiselect') wrap.className='full';
   const cap=document.createElement('span');cap.textContent=f.label;wrap.append(cap);
   let el;
   if(f.kind==='bool'){
@@ -1033,8 +1048,9 @@ function control(f){
     const pick=document.createElement('button');pick.type='button';
     pick.textContent='浏览文件';pick.onclick=()=>openPicker(f,el);
     wrap.append(el,pick);if(f.hint)wrap.append(hint(f));return wrap;
-  }else if(f.kind==='text'){
-    el=document.createElement(f.multiline?'textarea':'input');
+  }else if(f.kind==='text'||f.kind==='envlines'){
+    el=document.createElement(f.multiline||f.kind==='envlines'?'textarea':'input');
+    el.rows=3;
     if(f.raw)el.placeholder='--use-slower-bf16-mlp …';
     el.value=state[f.id]||'';el.oninput=()=>{state[f.id]=el.value;update();};
   }else{
