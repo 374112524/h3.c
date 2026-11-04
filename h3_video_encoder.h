@@ -17,8 +17,24 @@ typedef struct {
 typedef void (*h3_video_encoder_progress)(int completed_tiles,
                                           int total_tiles, void *opaque);
 
+/* The released encoder weight set is heavy, so it can be held resident and
+ * reused across the 5-frame head plus 17-frame groups that the video VAE's
+ * temporal cadence needs. */
+typedef struct h3_video_encoder h3_video_encoder;
+
+h3_video_encoder *h3_video_encoder_load(const char *weight_directory,
+                                        const char *shader_source_path,
+                                        char *error, size_t error_size);
 /* Encode channel-major RGB [3,T,H,W] pixels in [0,1]. Spatial axes must be
  * multiples of 16. The released 256px/64px overlap tiling is preserved. */
+int h3_video_encoder_encode(h3_video_encoder *encoder, const float *pixels,
+                            int frames, int height, int width,
+                            h3_video_encoder_progress progress,
+                            void *progress_opaque, h3_video_latent *output,
+                            char *error, size_t error_size);
+void h3_video_encoder_free(h3_video_encoder *encoder);
+
+/* One-shot convenience wrapper around load + encode + free. */
 int h3_video_vae_encode(const char *weight_directory,
                         const char *shader_source_path,
                         const float *pixels, int frames, int height, int width,

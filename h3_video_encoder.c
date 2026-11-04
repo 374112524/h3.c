@@ -62,7 +62,10 @@ typedef struct {
     int has_downsample;
 } encoder_level;
 
-typedef struct {
+/* The context doubles as the public resident handle so the released weight
+ * set can be loaded once and used for several temporal chunks. */
+typedef struct h3_video_encoder encoder_context;
+struct h3_video_encoder {
     h3_gpu *gpu;
     h3_weight_store *store;
     encoder_conv conv_in;
@@ -742,16 +745,49 @@ static int stitch_latents(float **tiles, int latent_time,
     return 1;
 }
 
-int h3_video_vae_encode(const char *weight_directory,
-                        const char *shader_source_path,
-                        const float *pixels, int frames, int height, int width,
-                        h3_video_encoder_progress progress, void *progress_opaque,
-                        h3_video_latent *output,
-                        char *error, size_t error_size) {
+h3_video_encoder *h3_video_encoder_load(const char *weight_directory,
+                                        const char *shader_source_path,
+                                        char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!weight_directory || !*weight_directory || !shader_source_path ||
+        !*shader_source_path) {
+        fail(error, error_size, "invalid visual encoder arguments");
+        return NULL;
+    }
+    encoder_context *loaded = calloc(1, sizeof(*loaded));
+    if (!loaded) {
+        fail(error, error_size, "out of memory creating the visual encoder");
+        return NULL;
+    }
+    loaded->gpu = h3_gpu_create(shader_source_path, error, error_size);
+    if (loaded->gpu)
+        h3_gpu_profile_set_label(loaded->gpu, "video VAE encoder");
+    if (loaded->gpu)
+        loaded->store = h3_weight_store_open(weight_directory, error, error_size);
+    if (loaded->gpu && loaded->store &&
+        load_normalization(loaded, weight_directory, error, error_size) &&
+        load_weights(loaded, error, error_size)) return loaded;
+    cleanup(loaded);
+    free(loaded);
+    return NULL;
+}
+
+void h3_video_encoder_free(h3_video_encoder *handle) {
+    encoder_context *encoder = (encoder_context *)handle;
+    if (!encoder) return;
+    cleanup(encoder);
+    free(encoder);
+}
+
+int h3_video_encoder_encode(h3_video_encoder *handle, const float *pixels,
+                            int frames, int height, int width,
+                            h3_video_encoder_progress progress,
+                            void *progress_opaque, h3_video_latent *output,
+                            char *error, size_t error_size) {
+    encoder_context *encoder = (encoder_context *)handle;
     if (error && error_size) error[0] = '\0';
     if (output) memset(output, 0, sizeof(*output));
-    if (!weight_directory || !*weight_directory || !shader_source_path ||
-        !*shader_source_path || !pixels || !output || frames < 1 || height < 32 ||
+    if (!encoder || !pixels || !output || frames < 1 || height < 32 ||
         width < 32 || height % SPATIAL_RATIO || width % SPATIAL_RATIO) {
         fail(error, error_size, "invalid visual encoder arguments");
         return 0;
@@ -797,13 +833,29 @@ int h3_video_vae_encode(const char *weight_directory,
         }
     if (ok) ok = stitch_latents(tiles, latent_time, &y_axis, &x_axis,
                                 output, error, error_size) &&
-                 h3_gpu_get_stats(encoder.gpu, &output->gpu_stats);
+                 h3_gpu_get_stats(encoder->gpu, &output->gpu_stats);
     if (tiles) for (int index = 0; index < tile_count; index++) free(tiles[index]);
     free(tiles);
-    cleanup(&encoder);
     tile_axis_free(&y_axis);
     tile_axis_free(&x_axis);
     if (!ok) h3_video_latent_free(output);
+    return ok;
+}
+
+/* One-shot compatibility wrapper: load, encode, release. */
+int h3_video_vae_encode(const char *weight_directory,
+                        const char *shader_source_path,
+                        const float *pixels, int frames, int height, int width,
+                        h3_video_encoder_progress progress, void *progress_opaque,
+                        h3_video_latent *output,
+                        char *error, size_t error_size) {
+    h3_video_encoder *encoder = h3_video_encoder_load(
+        weight_directory, shader_source_path, error, error_size);
+    if (!encoder) return 0;
+    int ok = h3_video_encoder_encode(encoder, pixels, frames, height, width,
+                                     progress, progress_opaque, output,
+                                     error, error_size);
+    h3_video_encoder_free(encoder);
     return ok;
 }
 

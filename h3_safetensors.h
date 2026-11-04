@@ -34,20 +34,35 @@ typedef struct {
 } h3_st_tensor;
 
 typedef struct {
+    char *key;
+    char *value;
+} h3_st_metadata_entry;
+
+typedef struct {
     char *path;
     uint64_t file_size;
     uint64_t header_size;
     h3_st_tensor *tensors;
     size_t tensor_count;
+    h3_st_metadata_entry *metadata;
+    size_t metadata_count;
 } h3_st_header;
 
 int h3_st_read_header(const char *path, h3_st_header *header,
                       char *error, size_t error_size);
 void h3_st_free_header(h3_st_header *header);
 const h3_st_tensor *h3_st_find(const h3_st_header *header, const char *name);
+/* Look up one safetensors metadata entry. Returns NULL when the key is
+ * absent or the file carries no metadata object. */
+const char *h3_st_metadata(const h3_st_header *header, const char *key);
 uint64_t h3_st_tensor_elements(const h3_st_tensor *tensor);
 int h3_st_read_data(const h3_st_header *header, const h3_st_tensor *tensor,
                     void *data, size_t bytes, char *error, size_t error_size);
+/* Read a byte range of a tensor payload instead of the whole tensor. */
+int h3_st_read_data_range(const h3_st_header *header,
+                          const h3_st_tensor *tensor, uint64_t offset,
+                          void *data, size_t bytes,
+                          char *error, size_t error_size);
 size_t h3_dtype_size(h3_dtype dtype);
 const char *h3_dtype_name(h3_dtype dtype);
 
