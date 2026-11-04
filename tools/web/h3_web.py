@@ -4,6 +4,9 @@
 
     python3 tools/web/h3_web.py [--port 8631] [--repo .]
 
+The page itself lives in h3_console.html next to this file and is read on every
+request, so the layout can be edited without restarting the server.
+
 Binds to 127.0.0.1 only. It runs ./h3 as a child process, one job at a time (the
 GPU is not shared), and writes nothing inside the repository: logs, output
 videos, history and user presets live in ~/.h3-console.
@@ -260,6 +263,64 @@ def advanced_fields():
                "adv", False, flag=flag) for flag, label in SLOWER_FLAGS]
 
 
+GROUP_OF = {
+    "prompt": "脚本与权重", "model_dir": "脚本与权重",
+    "width": "画布", "height": "画布", "render_width": "画布",
+    "render_height": "画布", "oversize": "画布",
+    "frames": "时长", "seconds": "时长",
+    "steps": "采样", "seed": "采样",
+    "sampler": "求解器与 sigma 网格", "knots": "求解器与 sigma 网格",
+    "shift": "求解器与 sigma 网格", "audio_shift": "求解器与 sigma 网格",
+    "vae_bf16": "VAE 与诊断", "profile": "VAE 与诊断",
+    "frames_dir": "VAE 与诊断", "output": "VAE 与诊断",
+    "lora": "LoRA", "lora_scale": "LoRA", "lora_steps": "LoRA",
+    "lora_shift": "LoRA",
+    "first_frame": "首尾帧（FL2VA）", "last_frame": "首尾帧（FL2VA）",
+    "ref_images": "有序参考（Ref2VA）", "ref_image_size": "有序参考（Ref2VA）",
+    "ref_videos": "有序参考（Ref2VA）", "ref_silent_videos": "有序参考（Ref2VA）",
+    "ref_audio": "有序参考（Ref2VA）",
+    "reuse": "复用与层数", "layers": "复用与层数", "core_reuse": "复用与层数",
+    "token_reduction": "token 缩减", "tr_mode": "token 缩减",
+    "tr_blocks": "token 缩减", "tr_early": "token 缩减", "tr_scale": "token 缩减",
+    "int8_row_fc2": "内核选择", "ssd_streaming": "内核选择",
+    "command_blocks": "内核选择",
+    "int8_cache": "磁盘缓存", "cond_cache": "磁盘缓存",
+    "cond_carry": "磁盘缓存",
+    "dump_latent": "一采 / 二采", "init_latent": "一采 / 二采",
+    "refine_pixels": "一采 / 二采", "audio_frozen": "一采 / 二采",
+    "lift_rho": "一致性 lift", "lift_wmin": "一致性 lift",
+    "lift_wmax": "一致性 lift",
+    "vae_compute_mode": "VAE 底层", "vae_weight_mode": "VAE 底层",
+    "vae_tile_pixels": "VAE 底层", "vae_spec_tiling": "VAE 底层",
+    "vae_pipeline": "VAE 底层",
+    "ab2_clamp": "采样器实验", "step_cache": "采样器实验",
+    "skip_cache": "采样器实验", "attn_bcast": "采样器实验",
+    "gpu_sampler": "采样器实验", "cpu_sampler": "采样器实验",
+    "canvas_limit": "画布上限",
+    "extra_args": "原始输入", "extra_env": "原始输入",
+    "disable": "逐个关闭内核（诊断）",
+}
+
+# Measured values only: the frame ladder the decoder chunks on, and the sigma
+# grids that were actually verified against the released adapters.
+CHIPS = {
+    "frames": [22, 39, 56, 107, 124, 243, 362],
+    "knots": [
+        {"label": "Flex 六步", "value": "1000,750,500,250,100,40,0", "steps": 6},
+        {"label": "一采四步", "value": "1000,875,750,625,500", "steps": 4},
+        {"label": "二采尾两步", "value": "500,125,0", "steps": 2},
+        {"label": "二采尾一步（会偏色，仅对照）", "value": "500,0", "steps": 1},
+    ],
+}
+
+CANVAS_CHIPS = [
+    {"label": "512²（锚点）", "width": 512, "height": 512},
+    {"label": "864×480（480p）", "width": 864, "height": 480},
+    {"label": "1344×768（768p 上限）", "width": 1344, "height": 768},
+    {"label": "1920×1088（oversize：变大不变清）", "width": 1920, "height": 1088,
+     "set": {"oversize": True}},
+]
+
 SCHEMA = core_fields() + media_fields() + speed_fields() + twopass_fields() \
     + advanced_fields()
 # Resolve every argv flag once, so the browser's history loader and the server's
@@ -272,6 +333,11 @@ for _item in SCHEMA:
     _item.setdefault("flag", "--" + _item["id"].replace("_", "-"))
 del _item
 FIELDS = dict((item["id"], item) for item in SCHEMA)
+for _item in SCHEMA:
+    _item["group"] = GROUP_OF.get(_item["id"],
+                                  "强制回退" if _item["id"].startswith("flag_")
+                                  else "其他")
+del _item
 BY_FLAG = dict((item["flag"], item) for item in SCHEMA if "flag" in item)
 BY_ENV = dict((item["env_only"], item) for item in SCHEMA if item.get("env_only"))
 
@@ -362,6 +428,37 @@ def _check(number, item):
     return number
 
 
+def validate_grid(values):
+    """Catch the schedule mistakes before the 40-90 s weight load, not after."""
+    knots = str(values.get("knots") or "").strip()
+    steps = values.get("steps")
+    steps = int(steps) if steps not in (None, "") else 20
+    has_dump = bool(str(values.get("init_latent") or "").strip())
+    if steps == 1 and not has_dump:
+        raise BuildError("--steps 1 只在二采合法（配 init_latent）；从纯噪声一步"
+                         "只能得到均值")
+    if not knots:
+        return
+    try:
+        grid = [float(part) for part in re.split(r"[,\s]+", knots) if part]
+    except ValueError:
+        raise BuildError("sigma 网格里有非数字：%s" % knots)
+    if len(grid) < 2:
+        raise BuildError("sigma 网格至少两个值")
+    if grid[-1] != 0.0 and not str(values.get("dump_latent") or "").strip():
+        raise BuildError("网格止于 %g 会在半途停下：正式出片请以 0 结尾，"
+                         "一采半途停要配一采落盘路径" % grid[-1])
+    if any(a <= b for a, b in zip(grid, grid[1:])):
+        raise BuildError("sigma 网格必须严格递减：%s" % knots)
+    if len(grid) != steps + 1:
+        raise BuildError("sigma 网格要 steps+1 个值：当前 %d 个值配 %d 步；"
+                         "按网格设成 %d 步或改网格"
+                         % (len(grid), steps, len(grid) - 1))
+    if grid[0] < 1000.0 and not has_dump:
+        raise BuildError("首值 %g 低于 1000 必须配二采输入 latent，否则等于"
+                         "要求模型从非纯噪声起步却没有给种子样本" % grid[0])
+
+
 def build(values):
     """Map the form onto argv plus env, emitting only what the operator set."""
     argv = []
@@ -372,6 +469,7 @@ def build(values):
     wanted_dir = str(values.get("model_dir") or MODEL_ROOT).strip()
     if safe_path(wanted_dir) is None:
         raise BuildError("权重根目录不在允许范围内：%s" % wanted_dir)
+    validate_grid(values)
     argv += ["-p", prompt]
     for item in SCHEMA:
         fid, kind = item["id"], item["kind"]
@@ -399,6 +497,9 @@ def build(values):
                     raise BuildError("%s 指向允许目录之外（仓库、~/models、"
                                      "~/.h3-console、桌面、下载、 Movies）：%s"
                                      % (item["label"], value))
+                if fid == "init_latent" and not Path(value).exists():
+                    raise BuildError("二采输入 latent 还不存在：%s（先跑一采并填"
+                                     "一采落盘路径）" % value)
                 argv += [flag, value]
         elif kind == "path":
             if value:
@@ -497,7 +598,8 @@ class Job(object):
                 "preset": self.preset, "phases": self.phases, "md5": self.md5(),
                 "seconds": round((self.ended or time.time()) - self.started, 1),
                 "log": self.tail[-7000:], "notes": self.notes[-12:],
-                "dump": self.dump, "command": command_text(
+                "dump": self.dump, "profile": self.profile_lines(),
+                "command": command_text(
                     REPO / "h3", self.model_dir, self.output, self.argv, self.env)}
 
     def md5(self):
@@ -704,6 +806,20 @@ def browse(directory, kinds):
             "files": files}
 
 
+def lora_choices(limit=14):
+    """The adapters actually installed, newest first, so the operator never
+    types a path."""
+    found = []
+    for root in (PIKA, LORA_ROOT):
+        if root.exists():
+            found += list(root.glob("*.safetensors"))
+    if TAOMATE.exists():
+        found += [TAOMATE]
+    found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return [{"name": p.name, "path": str(p), "mb": round(
+        p.stat().st_size / 2 ** 20, 1)} for p in found[:limit]]
+
+
 def device_info(runner):
     try:
         out = subprocess.run([str(runner.binary), "--info", "-d", str(MODEL_ROOT)],
@@ -781,13 +897,19 @@ class Handler(BaseHTTPRequestHandler):
         query = self._query()
         try:
             if path in ("/", "/index.html"):
-                self._send(200, PAGE, "text/html; charset=utf-8")
+                self._send(200, page_html(), "text/html; charset=utf-8")
             elif path == "/api/schema":
                 self._send(200, {"schema": SCHEMA, "tiers": TIERS,
                                  "presets": PRESETS, "custom": user_presets(),
+                                 "chips": CHIPS, "canvas": CANVAS_CHIPS,
+                                 "loras": lora_choices(),
                                  "model_dir": str(MODEL_ROOT),
                                  "console_home": str(CONSOLE_HOME),
                                  "lora_root": str(LORA_ROOT),
+                                 "defaults": dict((item["id"], item["default"])
+                                                  for item in SCHEMA),
+                                 "labels": dict((item["id"], item["label"])
+                                                for item in SCHEMA),
                                  "frames_hint": "22 / 39 / 56 / 107 / 124 / 243 / 362"})
             elif path == "/api/build":
                 values = json.loads(query.get("values", ["{}"])[0])
@@ -895,370 +1017,16 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(block)
 
 
-PAGE = r"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>h3.c 控制台</title>
-<style>
-:root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--fg:#dfe4ee;--dim:#8b95a7;
---accent:#63c8a4;--warn:#e8b04b;--bad:#e86a5a}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);
-font:14px/1.5,-apple-system,"SF Pro Text","PingFang SC",sans-serif}
-header{position:sticky;top:0;z-index:9;background:#0f1115f2;backdrop-filter:blur(8px);
-border-bottom:1px solid var(--line);padding:9px 16px;display:flex;gap:10px;
-align-items:center;flex-wrap:wrap}
-h1{font-size:15px;margin:0;font-weight:600}
-main{display:grid;grid-template-columns:minmax(430px,1.15fr) minmax(400px,1fr);
-gap:14px;padding:14px 16px;align-items:start}
-section{background:var(--panel);border:1px solid var(--line);border-radius:10px;
-padding:11px 13px;margin-bottom:13px}
-legend{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(196px,1fr));
-gap:9px 12px;margin-top:8px}
-label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--dim)}
-label.full{grid-column:1/-1}
-input,select,textarea{background:#0d0f14;color:var(--fg);border:1px solid var(--line);
-border-radius:6px;padding:6px 8px;font:inherit;min-width:0;width:100%}
-textarea{min-height:66px;resize:vertical;font-family:ui-monospace,Menlo,monospace;
-font-size:12px}
-input[type=checkbox]{width:15px;height:15px;align-self:flex-start}
-button{background:#20263a;color:var(--fg);border:1px solid var(--line);
-border-radius:7px;padding:6px 12px;font:inherit;cursor:pointer}
-button:hover{border-color:#3b4660}
-button.go{background:var(--accent);color:#07130d;font-weight:650;border:0}
-button.stop{background:var(--bad);color:#fff;border:0}
-.chip{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px;
-cursor:pointer;background:#12151b;color:var(--dim)}
-.chip:hover{color:var(--fg);border-color:var(--accent)}
-pre{margin:0;background:#0b0d11;border:1px solid var(--line);border-radius:8px;
-padding:9px 11px;font:11.5px/1.45,ui-monospace,Menlo,monospace;white-space:pre-wrap;
-word-break:break-all}
-.log{max-height:250px;color:#a9b4c6;overflow:auto}
-.bar{height:5px;background:#0b0d11;border-radius:4px;overflow:hidden;margin:3px 0 8px}
-.bar>i{display:block;height:100%;background:var(--accent);transition:width .6s}
-.k{color:var(--dim);font-size:12px}
-video{width:100%;border-radius:8px;background:#000;margin-top:8px}
-.ok{color:var(--accent)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-details summary{cursor:pointer;color:var(--dim);font-size:11px;
-text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}
-.hist{width:100%;border-collapse:collapse;font-size:11.5px}
-.hist td{padding:4px 5px;border-top:1px solid var(--line);vertical-align:top}
-.hist td.c{color:var(--dim);white-space:nowrap}
-.multi{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));
-gap:2px 10px;font-size:11px;color:var(--dim);margin-top:6px}
-.multi>span{display:flex;gap:5px;align-items:center}
-.multi input{width:auto}
-.hint{font-size:11px;color:#6f7a8c;grid-column:1/-1}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.pick{display:flex;gap:6px;margin-bottom:8px}
-</style></head><body>
-<header>
-<h1>h3.c 控制台</h1>
-<span id="doctor" class="k">读取设备信息…</span>
-<span style="flex:1"></span>
-<button class="go" id="run">开始生成</button>
-<button class="stop" id="kill" style="display:none">停止</button>
-<button id="save">存为预设</button>
-</header>
-<main><div id="form"></div>
-<div>
-<section><legend>实测配方</legend><div class="row" id="presets"></div>
-<div class="k" id="presetnote" style="margin-top:6px"></div></section>
-<section><legend>命令预览（实际执行的就是它）</legend><pre id="cmd">—</pre>
-<div class="row" style="margin-top:7px"><button id="copy">复制命令</button>
-<span class="k" id="envnote"></span></div></section>
-<section><legend>运行状态</legend><div id="status" class="k">空闲</div>
-<pre class="log" id="log" style="margin-top:8px">（还没跑过）</pre></section>
-<section><legend>结果</legend><div id="result" class="k">—</div></section>
-<section><legend>历史</legend><table class="hist" id="history"></table></section>
-</div></main>
-<div id="picker" style="display:none;position:fixed;inset:0;background:#000a;z-index:20;
-padding:6vh 8vw">
- <div style="background:var(--panel);border:1px solid var(--line);border-radius:10px;
- padding:14px;max-height:86vh;overflow:auto">
-  <div class="row"><b id="pkdir"></b><span style="flex:1"></span>
-  <button id="pkup">上级</button><button id="pkclose">关闭</button></div>
-  <div id="pklist" style="margin-top:10px"></div>
- </div></div>
-<script>
-let SCHEMA=[],TIERS=[],state={},active=null,timer=null,CUSTOM=[],PRESETS=[];
-const $=id=>document.getElementById(id);
-const H=()=>location.origin;
-async function get(u){const r=await fetch(H()+u);return r.json();}
-async function post(u,b){const r=await fetch(H()+u,{method:'POST',
-  headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});
-  return r.json();}
-function defaults(){state={};for(const f of SCHEMA)
-  state[f.id]=Array.isArray(f.default)?f.default.slice():f.default;}
-async function boot(){
-  const d=await get('/api/schema');
-  SCHEMA=d.schema;TIERS=d.tiers;PRESETS=d.presets;CUSTOM=d.custom||[];
-  window.PATHS=d;window.SCHEMA_BY_ENV={};
-  for(const f of SCHEMA)if(f.env_only)window.SCHEMA_BY_ENV[f.env_only]=f;
-  defaults();renderForm();renderPresets();doctor();history();update();
-}
-function renderForm(){
-  const box=$('form');box.innerHTML='';
-  for(const [tier,name] of TIERS){
-    const items=SCHEMA.filter(f=>f.tier===tier);if(!items.length)continue;
-    const sec=document.createElement('section');let host=sec;
-    if(tier==='adv'){const det=document.createElement('details');
-      const sum=document.createElement('summary');
-      sum.textContent=name+'（诊断与内核开关，默认收起）';det.append(sum);
-      sec.append(det);host=det;}
-    else{const head=document.createElement('legend');head.textContent=name;sec.append(head);}
-    const grid=document.createElement('div');grid.className='grid';
-    for(const f of items)grid.append(control(f));
-    host.append(grid);box.append(sec);}
-}
-function control(f){
-  const wrap=document.createElement('label');
-  if(f.kind==='text'||f.kind==='envlines'||f.kind==='paths'||f.kind==='path'||
-     f.kind==='multiselect') wrap.className='full';
-  const cap=document.createElement('span');cap.textContent=f.label;wrap.append(cap);
-  let el;
-  if(f.kind==='bool'){
-    el=document.createElement('input');el.type='checkbox';el.checked=!!state[f.id];
-    el.onchange=()=>{state[f.id]=el.checked;update();};
-  }else if(f.kind==='enum'){
-    el=document.createElement('select');
-    const blank=document.createElement('option');blank.value='';blank.textContent='默认';
-    el.append(blank);
-    for(const o of (f.options||[])){const op=document.createElement('option');
-      op.value=o;op.textContent=String(o);el.append(op);}
-    el.value=state[f.id]==null?'':String(state[f.id]);
-    el.onchange=()=>{const v=el.value;state[f.id]=v===''?null:
-      (f.options.some(o=>String(o)===v)&&!isNaN(Number(v))?Number(v):v);update();};
-  }else if(f.kind==='multiselect'){
-    el=document.createElement('div');el.className='multi';
-    const chosen=new Set(state[f.id]||[]);
-    for(const name of (f.options||[])){
-      const s=document.createElement('span'),cb=document.createElement('input');
-      cb.type='checkbox';cb.checked=chosen.has(name);
-      cb.onchange=()=>{const cur=new Set(state[f.id]||[]);
-        cb.checked?cur.add(name):cur.delete(name);state[f.id]=[...cur];update();};
-      s.append(cb,document.createTextNode(name.replace(/^H3_DISABLE_/,'')));el.append(s);}
-    wrap.append(el);if(f.hint)wrap.append(hint(f));return wrap;
-  }else if(f.kind==='path'||f.kind==='paths'){
-    el=document.createElement('textarea');el.rows=f.kind==='paths'?2:1;
-    el.value=(Array.isArray(state[f.id])?state[f.id]:
-      (state[f.id]?[state[f.id]]:[])).join('\n');
-    el.placeholder='一行一个路径，或用下面的选择器';
-    el.oninput=()=>{readPaths(f,el);update();};
-    const pick=document.createElement('button');pick.type='button';
-    pick.textContent='浏览文件';pick.onclick=()=>openPicker(f,el);
-    wrap.append(el,pick);if(f.hint)wrap.append(hint(f));return wrap;
-  }else if(f.kind==='text'||f.kind==='envlines'){
-    el=document.createElement(f.multiline||f.kind==='envlines'?'textarea':'input');
-    el.rows=3;
-    if(f.raw)el.placeholder='--use-slower-bf16-mlp …';
-    el.value=state[f.id]||'';el.oninput=()=>{state[f.id]=el.value;update();};
-  }else{
-    el=document.createElement('input');el.type='number';
-    if(f.min!=null)el.min=f.min;if(f.max!=null)el.max=f.max;
-    if(f.stepv)el.step=f.stepv;else if(f.kind==='float')el.step='any';
-    el.value=state[f.id]==null?'':state[f.id];
-    el.oninput=()=>{state[f.id]=el.value===''?null:Number(el.value);update();};
-  }
-  wrap.append(el);if(f.hint)wrap.append(hint(f));return wrap;
-}
-function hint(f){const d=document.createElement('div');d.className='hint';
-  d.textContent=f.hint;return d;}
-function readPaths(f,el){
-  const list=el.value.split('\n').map(s=>s.trim()).filter(Boolean);
-  state[f.id]=f.kind==='paths'?list:(list[0]||'');
-}
-function renderPresets(){
-  const box=$('presets');box.innerHTML='';
-  for(const row of PRESETS.concat(CUSTOM)){
-    const b=document.createElement('span');b.className='chip';
-    b.textContent=(CUSTOM.includes(row)?'★ ':'')+row.name;
-    b.onclick=()=>applyPreset(row);box.append(b);}
-}
-function applyPreset(row){
-  defaults();Object.assign(state,row.values||{});window.CURRENT=row;
-  renderForm();update();
-  $('presetnote').textContent=row.note||'';
-}
-async function update(){
-  try{
-    if(!(state.prompt||'').trim()){$('cmd').textContent=
-      '（填了提示词，这里就变成实际执行的那条命令）';
-      $('envnote').textContent='';return;}
-    const d=await get('/api/build?values='+encodeURIComponent(JSON.stringify(state)));
-    if(d.error){$('cmd').textContent='× '+d.error;$('envnote').textContent='';return;}
-    $('cmd').textContent='$ '+d.command;
-    const keys=Object.keys(d.env||{});
-    $('envnote').textContent=keys.length?'env: '+keys.map(k=>k+'='+d.env[k]).join('  '):
-      '（无附加 env）';
-  }catch(e){$('cmd').textContent='× '+e;}
-}
-async function doctor(){
-  const d=await get('/api/info');
-  if(d.error){$('doctor').innerHTML='<span class=bad>'+d.error+'</span>';return;}
-  const i=d.info||{};
-  $('doctor').innerHTML=(i.device||'?')+' · '+(i['recommended GPU set']||'?')+
-    ' 工作集 · int8 缓存 '+(d.cache_bytes?(d.cache_bytes/2**30).toFixed(0)+' GiB / '
-    +d.cache_variants+' 变体':'未建')+' · 引擎 '+(i.version||'?');
-  if(!d.binary_mtime)$('doctor').innerHTML+=' <span class=bad>（h3 未编译）</span>';
-}
-async function startRun(){
-  const r=await post('/api/run',{values:state,
-    preset:(window.CURRENT||{}).name||null});
-  if(r.error){$('status').innerHTML='<span class=bad>× '+r.error+'</span>';return;}
-  active=r.id;$('kill').style.display='';$('result').textContent='—';poll();
-}
-function bars(phases){
-  const rows=Object.entries(phases||{});
-  if(!rows.length)return '';
-  return rows.map(([name,pair])=>{
-    const pct=pair[1]?Math.round(100*pair[0]/pair[1]):0;
-    return '<div class=k>'+name+' &nbsp;'+pair[0]+'/'+pair[1]+'</div>'+
-      '<div class=bar><i style="width:'+pct+'%"></i></div>';}).join('');
-}
-async function poll(){
-  clearTimeout(timer);
-  const s=await get('/api/status?id='+encodeURIComponent(active||''));
-  if(!s.id){$('status').textContent='空闲';return;}
-  const running=s.running;
-  $('status').innerHTML=(running?'<b class=ok>运行中</b> ':'<b>'+
-    (s.rc===0?'完成':'结束 rc='+s.rc)+'</b> ')+s.seconds+' s · '+
-    '<span class=k>'+(s.preset||'自定义')+'</span>'+
-    (s.notes&&s.notes.length?'<div class=warn>'+s.notes.slice(-3).join('<br>')+
-      '</div>':'')+bars(s.phases)+
-    '<div class=k style="margin-top:6px">'+(s.command||'')+'</div>';
-  $('log').textContent=s.log||'（日志为空）';$('log').scrollTop=$('log').scrollHeight;
-  if(running){timer=setTimeout(poll,1500);return;}
-  $('kill').style.display='none';showResult(s);history();
-}
-async function showResult(s){
-  if(!s.md5){$('result').innerHTML='<span class=bad>没有产出文件</span>'+
-    '<div class=k>看上面的日志尾部；常见原因是画布/步数/参数被引擎拒绝，或权重路径不对。</div>';
-    return;}
-  const exp=(window.CURRENT||{}).expect_md5;
-  let verdict='';
-  if(exp){
-    const v=await post('/api/verify',{id:s.id,expect_md5:exp});
-    verdict=v.match?'<span class=ok>与锚点逐位一致 ✓</span>':
-      '<span class=bad>与锚点不符（期望 '+exp.slice(0,10)+'…）</span>';
-  }
-  const tail=s.dump?'<div class=row style="margin-top:8px"><button id="totail">'+
-    '用这份 dump 跑二采尾</button><span class=k>'+s.dump+'</span></div>':'';
-  $('result').innerHTML='<span class=k>'+s.output+'</span><br>'+
-    '<span class=k>md5 '+s.md5+'</span> '+verdict+tail+
-    '<video controls preload="metadata" src="'+H()+'/api/file?path='+
-      encodeURIComponent(s.output)+'"></video>';
-  const btn=$('totail');
-  if(btn)btn.onclick=()=>{
-    const tail=PRESETS.find(p=>p.name.indexOf('二采尾')===0);
-    if(!tail)return;applyPreset(tail);state.init_latent=s.dump;state.dump_latent='';
-    renderForm();update();$('status').innerHTML='<b class=ok>已载入二采尾配方</b>'+
-      '<div class=k>init_latent = '+s.dump+'</div>';};
-}
-async function history(){
-  const d=await get('/api/history');
-  $('history').innerHTML=(d.rows||[]).map((r,i)=>{
-    const t=stampText(r.id);
-    return '<tr><td class=c>'+t+'</td><td class=c>'+Math.round(r.seconds)+'s</td>'+
-      '<td>'+esc(r.preset||'自定义')+'</td><td class=c>'+
-      (r.rc===0?'<span class=ok>ok</span>':'<span class=bad>rc='+r.rc+'</span>')+
-      '</td><td class=c>'+(r.md5?r.md5.slice(0,10):'-')+'</td>'+
-      '<td><button data-i="'+i+'">载入</button> '+
-      (r.output?'<a class=k href="/api/file?path='+encodeURIComponent(r.output)+
-        '">片</a>':'')+'</td></tr>';}).join('')||'<tr><td class=c>还没有记录</td></tr>';
-  for(const b of $('history').querySelectorAll('button'))b.onclick=()=>{
-    const row=(d.rows||[])[Number(b.dataset.i)];if(!row)return;
-    defaults();loadArgv(row.argv||[]);loadEnv(row.env||{});
-    window.CURRENT={name:row.preset||''};renderForm();update();
-    $('presetnote').textContent='来自历史 '+row.id+'，输出 '+row.output;};
-}
-function stampText(id){
-  const m=/^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(id||'');
-  return m?(m[2]+'/'+m[3]+' '+m[4]+':'+m[5]):(id||'');
-}
-function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,c=>
-  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-function loadArgv(argv){
-  for(let i=0;i<argv.length;i++){
-    const tok=argv[i];
-    if(tok==='-p'){state.prompt=argv[++i]||'';continue;}
-    if(tok==='-o'){state.output=argv[++i]||'';continue;}
-    if(!tok.startsWith('--'))continue;
-    const f=BY_FLAG(tok);if(!f)continue;
-    if(f.kind==='bool'){state[f.id]=true;continue;}
-    const next=argv[i+1]==null?'':argv[i+1];
-    if(next.startsWith('--')||next===''){state[f.id]=f.kind==='bool';continue;}
-    if(f.kind==='paths'){const list=state[f.id].slice();
-      while(i+1<argv.length&&!String(argv[i+1]).startsWith('--'))
-        list.push(argv[++i]);state[f.id]=list;}
-    else if(f.kind==='path'||f.kind==='text'){state[f.id]=next;i++;}
-    else if(f.kind==='enum'){const v=next;state[f.id]=
-      (f.options||[]).some(o=>String(o)===v)&&!isNaN(Number(v))?Number(v):v;i++;}
-    else {state[f.id]=Number(next);i++;}
-  }
-}
-function BY_FLAG(tok){for(const f of SCHEMA)if(f.flag===tok)return f;return null;}
-function loadEnv(env){
-  for(const [name,value] of Object.entries(env||{})){
-    const f=(window.SCHEMA_BY_ENV||{})[name];
-    if(f){state[f.id]=f.kind==='float'?Number(value):
-      (f.env_value?Object.keys(f.env_value).find(k=>f.env_value[k]===value)||value
-        :value);}
-    else if(/^H3_DISABLE_/.test(name)){
-      const list=new Set(state.disable||[]);list.add(name);state.disable=[...list];}
-  }
-}
-async function openPicker(f,el){
-  window.PICK={f:f,el:el};
-  $('picker').style.display='';
-  await listBrowse(f.root||(window.PATHS.lora_root));
-}
-async function listBrowse(dir){
-  const kinds=(window.PICK.f.kinds||[]).join(',');
-  const d=await get('/api/browse?dir='+encodeURIComponent(dir)+'&kind='+kinds);
-  if(d.error){$('pklist').innerHTML='<span class=bad>'+esc(d.error)+'</span>';
-    window.LASTDIR=dir;return;}
-  window.LASTDIR=d.dir;$('pkdir').textContent=d.dir;
-  const list=$('pklist');list.innerHTML='';
-  for(const name of d.dirs){
-    const b=document.createElement('div');b.className='chip';b.style.display=
-      'inline-block';b.style.margin='3px';b.textContent='▸ '+name;
-    b.onclick=()=>listBrowse(d.dir+'/'+name);list.append(b);}
-  for(const row of d.files){
-    const b=document.createElement('div');b.className='chip';b.style.display=
-      'inline-block';b.style.margin='3px';
-    b.textContent=row.name+'  ('+(row.bytes/2**20).toFixed(row.bytes>2**20?1:0)+' MiB)';
-    b.onclick=()=>{choosePath(row.path);};list.append(b);}
-  if(!d.dirs.length&&!d.files.length)list.innerHTML='<span class=k>空目录</span>';
-}
-function choosePath(path){
-  const f=window.PICK.f,el=window.PICK.el;
-  if(f.kind==='paths'){
-    const list=el.value.split('\n').map(s=>s.trim()).filter(Boolean);
-    if(!list.includes(path))list.push(path);
-    el.value=list.join('\n');}
-  else el.value=path;
-  readPaths(f,el);update();$('picker').style.display='none';
-}
-async function stopRun(){await post('/api/stop',{id:active});}
-async function savePreset(){
-  const name=prompt('预设名','我的配方');if(!name)return;
-  const r=await post('/api/presets',{name:name,values:state});
-  if(r.error){alert(r.error);return;}
-  const d=await get('/api/schema');CUSTOM=d.custom||[];renderPresets();
-  alert('已存入 '+(window.PATHS.console_home||'~/.h3-console')+'/presets.json');
-}
-$('run').onclick=startRun;$('kill').onclick=stopRun;$('save').onclick=savePreset;
-$('pkclose').onclick=()=>$('picker').style.display='none';
-$('pkup').onclick=()=>{
-  const p=window.LASTDIR.split('/');p.pop();p.pop();listBrowse(p.join('/')||'/');};
-$('copy').onclick=()=>{
-  navigator.clipboard.writeText($('cmd').textContent.replace(/^\$\s?/,''))
-    .then(()=>{$('copy').textContent='已复制';
-      setTimeout(()=>$('copy').textContent='复制命令',1200);});};
-boot();
-</script></body></html>
-"""
+PAGE_PATH = Path(__file__).resolve().parent / "h3_console.html"
+
+
+def page_html():
+    """The console page is a sibling file so it can be edited and reloaded
+    without restarting the server."""
+    try:
+        return PAGE_PATH.read_text(encoding="utf-8")
+    except OSError as error:
+        return "<h1>\u7f3a\u5c11 %s\uff1a%s</h1>" % (PAGE_PATH, error)
 
 
 def main():

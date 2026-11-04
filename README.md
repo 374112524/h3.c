@@ -475,31 +475,37 @@ read, which is the price of keeping only two block slots in memory.
 
 ### 11. Drive it from a browser
 
-`python3 tools/web/h3_web.py` serves a one-page console on
-`http://127.0.0.1:8631` that exposes every option and env knob this README
-documents. It binds loopback only, runs `./h3` as a child process (one job at a
-time, because the GPU is not shared), and keeps all of its data outside the
-repository under `~/.h3-console`: logs, videos, history, custom presets.
+`python3 tools/web/h3_web.py` serves a console on `http://127.0.0.1:8631` that
+exposes every option and env knob this README documents. The page itself is the
+sibling `tools/web/h3_console.html`, read on every request, so editing the layout
+needs no restart. Left side: five categories (常用 / 参考与 LoRA / 提速 / 两趟采样 /
+专家，26 个控件与 34 个 `H3_DISABLE_*` 勾选按子组排好) plus a search box that
+matches label, flag, env name or hint across all 77 fields - `/` focuses it. The
+canvas, frame ladder (`5+17n`), sigma grids and installed LoRAs are one-click
+chips, every field shows the exact `--flag` or `H3_ENV` it maps to, and the
+deviation chips list what differs from the engine defaults (click one to reset).
+`⌘/Ctrl-Enter` starts the job; the right rail keeps the command preview, the
+per-phase progress, the output with its md5, the profile lines and the history.
+
+The schedule is validated before the run, not after the weight load: the grid
+must be strictly descending, have exactly `steps+1` values, end at 0 unless a
+pass-1 dump path is given, stay at 1000 for its first value unless a pass-2 input
+latent is given, and `--steps 1` only counts as a refinement pass. A pass-2 input
+latent that does not exist yet is refused with a hint to run pass 1 first, and
+the 两趟 tab can chain the two: pass 1 finishing with a dump auto-submits the
+measured two-step 768p tail.
 
 The form is rendered from the same table the server uses to build argv and env,
 so the command line in the preview is the command line that runs - copy it out
-and the terminal gets the identical job. Progress, per-phase timings, the output
-md5 and the `H3_PROFILE` lines come back from the job log. The presets are the
-measured recipes: the anchor regression (512x512/22f/4 steps, 84 s, which
-compares its md5 against the recorded anchor and prints 一致 or 不符), Pika Flex
-six steps at 768p, the 4-step 480p review draft (which also dumps the pass-1
-latent), the two-step 768p tail, and TaoMate three steps.
-
-Reference media, LoRA and latent paths are browsable inside the repo,
-`~/models`, `~/.h3-console`, Desktop, Downloads and Movies only; nothing reads
-outside those. Knobs with no dedicated control - the NAX and int8 variants, the
-prefetch depths, the memory probes - go in as `H3_NAME=value` lines in the
-专家 tier, and they override the controls above them.
-`--port` and `--repo` move the listener, `H3_MODEL_ROOT` and `H3_CONSOLE_HOME`
-move the defaults. Terminal-only flags (`--show`, `--zoom`)
+and the terminal gets the identical run. Reference media, LoRA and latent paths
+are browsable inside the repo, `~/models`, `~/.h3-console`, Desktop, Downloads
+and Movies only; nothing reads outside those, and non-`H3_*` env overrides are
+rejected. `--port` and `--repo` move the listener, `H3_MODEL_ROOT` and
+`H3_CONSOLE_HOME` move the defaults. Terminal-only flags (`--show`, `--zoom`)
 are deliberately not exposed. The engine is untouched - it receives the same
-flags it already accepts; verified by running the anchor preset through the
-console, which reproduced `2047c792433a29fdc3b424c26e4d53fe` in 80.4 s.
+flags it already accepts; verified by starting the anchor preset from the page
+and clicking 开始生成, which reproduced `2047c792433a29fdc3b424c26e4d53fe` in
+74.3 s and printed 与锚点逐位一致 in the result card.
 
 ## Tests and runtime requirements
 
