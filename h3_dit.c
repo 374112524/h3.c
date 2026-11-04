@@ -132,6 +132,7 @@ struct h3_dit {
     int fused_patch_pack;
     int token_reduction;
     int token_reduction_active;
+    int token_reduction_attention_only;
     unsigned token_reduction_begin;
     unsigned token_reduction_end;
     unsigned token_reduction_early_steps;
@@ -210,6 +211,9 @@ struct h3_dit {
     h3_gpu_tensor *token_pool_pairs;
     h3_gpu_tensor *token_baseline_indices;
     h3_gpu_tensor *token_expand_parents;
+    h3_gpu_tensor *token_branch;
+    h3_gpu_tensor *token_key_pool;
+    h3_gpu_tensor *token_value_pool;
     h3_gpu_tensor *token_original;
     int token_original_in_qkv;
     size_t token_original_offset;
@@ -499,6 +503,14 @@ static int configure_token_reduction(h3_dit *dit, int requested,
         return 0;
     }
     dit->token_reduction = 1;
+    const char *attention_only = getenv("H3_TOKEN_REDUCTION_ATTENTION_ONLY");
+    int attention_mode = 0;
+    if (attention_only && *attention_only && strcmp(attention_only, "0")) {
+        /* 1: pool the whole attention branch; 2: pool keys/values only. */
+        attention_mode = !strcmp(attention_only, "kv") ||
+                         !strcmp(attention_only, "2") ? 2 : 1;
+    }
+    dit->token_reduction_attention_only = attention_mode;
     dit->token_reduction_begin = begin;
     dit->token_reduction_end = end;
     dit->token_reduction_early_steps = early_steps;
@@ -1764,6 +1776,113 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
         dit->mlp_output = h3_gpu_tensor_new_bf16(
             dit->gpu, sequence * HIDDEN);
     }
+    {
+        const char *bcast_env = getenv("H3_ATTN_BCAST");
+        if (bcast_env && *bcast_env && strcmp(bcast_env, "0") != 0) {
+            size_t bytes = (size_t)H3_DIT_BLOCKS * sequence * HIDDEN * 2;
+            if (bytes <= (size_t)6 * 1024 * 1024 * 1024) {
+                dit->broadcast_attention = 1;
+                dit->broadcast_k = 2;
+                long parsed_k = strtol(bcast_env, NULL, 10);
+                if (parsed_k >= 2 && parsed_k <= 16)
+                    dit->broadcast_k = (uint32_t)parsed_k;
+                dit->broadcast_cache = h3_gpu_tensor_new_bf16(
+                    dit->gpu, (size_t)H3_DIT_BLOCKS * sequence * HIDDEN);
+                dit->broadcast_valid = calloc(H3_DIT_BLOCKS, 1);
+                if (!dit->broadcast_cache || !dit->broadcast_valid) {
+                    fail(error, error_size,
+                         "cannot allocate attention broadcast cache: %s",
+                         h3_gpu_error(dit->gpu));
+                    return 0;
+                }
+            } else {
+                fprintf(stderr, "h3: attention broadcast disabled "
+                        "(%zu bytes exceeds budget)\n", bytes);
+            }
+        }
+    }
+    {
+        const char *skip_env = getenv("H3_SKIP_CACHE");
+        if (skip_env && *skip_env) {
+            float parsed_skip = strtof(skip_env, NULL);
+            if (parsed_skip > 0.0f && parsed_skip < 1.0f) {
+                dit->skip_cache_sampler = 1;
+                dit->skip_cache_threshold = parsed_skip;
+                dit->skip_cache_warmup = 3;
+                dit->skip_cache_tail = 3;
+                const char *warm_env = getenv("H3_SKIP_CACHE_WARMUP");
+                if (warm_env && *warm_env) {
+                    long parsed_warm = strtol(warm_env, NULL, 10);
+                    if (parsed_warm >= 0)
+                        dit->skip_cache_warmup = (unsigned)parsed_warm;
+                }
+                const char *tail_env = getenv("H3_SKIP_CACHE_TAIL");
+                if (tail_env && *tail_env) {
+                    long parsed_tail = strtol(tail_env, NULL, 10);
+                    if (parsed_tail >= 0)
+                        dit->skip_cache_tail = (unsigned)parsed_tail;
+                }
+                size_t count = (size_t)dit->video_rows * VIDEO_PATCH;
+                dit->skip_prev_x = h3_gpu_tensor_new_f32(dit->gpu, count);
+                dit->skip_cur_x = h3_gpu_tensor_new_f32(dit->gpu, count);
+                dit->skip_partials_a = h3_gpu_tensor_new_f32(dit->gpu, 8192);
+                dit->skip_partials_b = h3_gpu_tensor_new_f32(dit->gpu, 8192);
+                dit->skip_host_a = malloc(8192 * sizeof(float));
+                dit->skip_host_b = malloc(8192 * sizeof(float));
+                if (!dit->skip_prev_x || !dit->skip_cur_x ||
+                    !dit->skip_partials_a || !dit->skip_partials_b ||
+                    !dit->skip_host_a || !dit->skip_host_b) {
+                    fail(error, error_size,
+                         "cannot allocate adaptive-skip buffers: %s",
+                         h3_gpu_error(dit->gpu));
+                    return 0;
+                }
+            }
+        }
+    }
+    {
+        const char *sampler_env = getenv("H3_SAMPLER");
+        if (sampler_env && !strcmp(sampler_env, "heun")) {
+            dit->heun_sampler = 1;
+            dit->heun_video_x = h3_gpu_tensor_new_f32(
+                dit->gpu, (size_t)dit->video_rows * VIDEO_PATCH);
+            dit->heun_audio_x = h3_gpu_tensor_new_f32(
+                dit->gpu, (size_t)dit->audio_rows * AUDIO_CHANNELS);
+            if (!dit->heun_video_x || !dit->heun_audio_x) {
+                fail(error, error_size, "cannot allocate Heun sampler state: %s",
+                     h3_gpu_error(dit->gpu));
+                return 0;
+            }
+        } else if (sampler_env && !strcmp(sampler_env, "renoise")) {
+            size_t video_elements = (size_t)dit->video_rows * VIDEO_PATCH;
+            size_t audio_elements = (size_t)dit->audio_rows * AUDIO_CHANNELS;
+            dit->renoise_sampler = 1;
+            dit->renoise_video_noise =
+                h3_gpu_tensor_new_f32(dit->gpu, video_elements);
+            dit->renoise_audio_noise =
+                h3_gpu_tensor_new_f32(dit->gpu, audio_elements);
+            dit->renoise_host_video = malloc(video_elements * sizeof(float));
+            dit->renoise_host_audio = malloc(audio_elements * sizeof(float));
+            if (!dit->renoise_video_noise || !dit->renoise_audio_noise ||
+                !dit->renoise_host_video || !dit->renoise_host_audio) {
+                fail(error, error_size, "cannot allocate renoise state: %s",
+                     h3_gpu_error(dit->gpu));
+                return 0;
+            }
+        }
+    }
+    if (getenv("H3_STEP_CACHE")) {
+        dit->step_cache_partials_x = h3_gpu_tensor_new_f32(dit->gpu, 8192);
+        dit->step_cache_partials_v = h3_gpu_tensor_new_f32(dit->gpu, 8192);
+        dit->step_cache_host_x = malloc(8192 * sizeof(float));
+        dit->step_cache_host_v = malloc(8192 * sizeof(float));
+        if (!dit->step_cache_partials_x || !dit->step_cache_partials_v ||
+            !dit->step_cache_host_x || !dit->step_cache_host_v) {
+            fail(error, error_size, "cannot allocate step-cache metrics: %s",
+                 h3_gpu_error(dit->gpu));
+            return 0;
+        }
+    }
     if (!dit->attention_heads || !dit->mod_mlp ||
         (!dit->activation_aliases && !dit->mlp_output)) {
         fail(error, error_size,
@@ -1839,6 +1958,7 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
         }
     }
     if (dit->token_reduction) {
+        int mode = dit->token_reduction_attention_only;
         size_t full_elements = sequence * HIDDEN;
         size_t qkv_capacity = sequence * INNER * 3;
         size_t qkv_used = (size_t)dit->reduced_sequence * INNER * 3;
@@ -2254,21 +2374,63 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                      char *error, size_t error_size) {
     const h3_gpu_tensor *modulation = h3_dit_schedule_block(dit->schedule,
                                                             index);
-    h3_gpu_tensor *row_map = dit->token_reduction_active ?
+    /* Mode 2 (keys/values only) keeps every stage on the full grid and only
+     * shrinks the SDPA key/value set; mode 1 also pools queries. */
+    int kv_pool = dit->token_reduction_active &&
+        dit->token_reduction_attention_only == 2;
+    int reduced_rows = dit->token_reduction_active && !kv_pool;
+    h3_gpu_tensor *row_map = reduced_rows ?
         dit->reduced_row_maps[step] : dit->row_maps[step];
-    h3_gpu_tensor *rope_cos = dit->token_reduction_active ?
+    h3_gpu_tensor *rope_cos = reduced_rows ?
         dit->reduced_rope_cos : dit->rope_cos;
-    h3_gpu_tensor *rope_sin = dit->token_reduction_active ?
+    h3_gpu_tensor *rope_sin = reduced_rows ?
         dit->reduced_rope_sin : dit->rope_sin;
-    uint32_t rows = dit->token_reduction_active ?
+    uint32_t rows = reduced_rows ?
         dit->reduced_sequence : dit->sequence;
+    /* Attention-only merging keeps the residual stream and the MLP on the
+     * full token grid; only the QKV/SDPA branch runs on pooled tokens. */
+    int attention_only = dit->token_reduction_active &&
+        dit->token_reduction_attention_only == 1;
 #define OP(call, label) do {                                                    \
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
-    if (!attention_adaln_ready)
-        OP(h3_gpu_adaln_bf16(dit->gpu, dit->mod_attention, dit->hidden,
-            weight->norm1, modulation, row_map, rows, HIDDEN, SLOTS,
-            0, 1, 1e-5f), "DiT attention AdaLN");
+    int broadcast_refresh = 1;
+    if (dit->broadcast_attention && !dit->token_reduction_active) {
+        unsigned steps = (unsigned)dit->sigmas.steps;
+        unsigned warm = steps * 4u / 30u;
+        if (warm < 1) warm = 1;
+        if (warm > 4) warm = 4;
+        unsigned tail = steps * 2u / 30u;
+        if (tail < 1) tail = 1;
+        if (tail > 2) tail = 2;
+        broadcast_refresh = (unsigned)step < warm ||
+            (unsigned)step + tail >= steps ||
+            (((unsigned)step - warm) % dit->broadcast_k) == 0;
+    }
+    if (dit->broadcast_attention && !broadcast_refresh &&
+        dit->broadcast_valid[index]) {
+        OP(h3_gpu_copy_bf16(dit->gpu, dit->attention_output, 0,
+            dit->broadcast_cache, (size_t)index * rows * HIDDEN,
+            (size_t)rows * HIDDEN), "reuse attention broadcast");
+    } else {
+    if (!attention_adaln_ready) {
+        if (attention_only) {
+            h3_gpu_tensor *original = dit->token_original_in_qkv ?
+                dit->qkv : dit->token_original;
+            OP(h3_gpu_token_pool_adaln_bf16(
+                dit->gpu, dit->attention_output, dit->mod_attention,
+                dit->hidden, 0, original, dit->token_original_offset,
+                dit->attention_output, dit->token_baseline_offset,
+                dit->token_baseline_indices, dit->token_pool_pairs,
+                weight->norm1, modulation, dit->reduced_row_maps[step],
+                dit->sequence, dit->reduced_sequence,
+                dit->token_baseline_rows, HIDDEN, SLOTS, 0, 1, 1e-5f),
+               "pool attention tokens and apply AdaLN");
+        } else
+            OP(h3_gpu_adaln_bf16(dit->gpu, dit->mod_attention, dit->hidden,
+                weight->norm1, modulation, row_map, rows, HIDDEN, SLOTS,
+                0, 1, 1e-5f), "DiT attention AdaLN");
+    }
     if (dit->int8_qkv && !getenv("H3_DISABLE_INT8_QKV")) {
         OP(h3_gpu_grouped_qkv_linear_rope_int8(
             dit->gpu, dit->query, dit->key, dit->value,
@@ -2614,6 +2776,11 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             carried_attention_input_quantized = 0;
             if (use_token_reduction &&
                 block == dit->token_reduction_begin) {
+                if (dit->token_reduction_attention_only) {
+                    dit->token_reduction_active = 1;
+                    if (dit->token_reduction_attention_only == 1)
+                        fused_token_adaln = 0;
+                } else {
                 fused_token_adaln = dit->block_active[block] &&
                     !getenv("H3_DISABLE_FUSED_TOKEN_POOL_ADALN");
                 if (fused_token_adaln) {
@@ -2622,8 +2789,12 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                     fused_attention_input_quantized = 0;
                 } else if (!enter_token_reduction(
                                dit, error, error_size)) return 0;
+                }
             }
             if (use_token_reduction && block == token_reduction_end) {
+                if (dit->token_reduction_attention_only) {
+                    dit->token_reduction_active = 0;
+                } else {
                 fused_token_adaln = dit->block_active[block] &&
                     !getenv("H3_DISABLE_FUSED_TOKEN_ADALN");
                 if (fused_token_adaln) {
