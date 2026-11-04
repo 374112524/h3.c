@@ -28,12 +28,31 @@ static void usage(const char *program) {
         "      --frames N         Requested frames (default: 56)\n"
         "      --seconds N        Requested duration at 24 fps (instead of --frames)\n"
         "      --steps N          Denoising passes (default: 20)\n"
+        "      --sampler NAME     Denoise solver: euler (default), ab2, heun,\n"
+        "                         or renoise (stochastic, GPU sampler)\n"
+        "      --shift N          Video flow sigma shift (default: 12; try 16 with fewer steps)\n"
+        "      --video-shift N    Same as --shift\n"
+        "      --audio-shift N    Audio flow sigma shift (default: 3)\n"
+        "      --knots LIST       Explicit timestep grid, e.g.\n"
+        "                         1000,750,500,250,100,40,0 (steps+1 values)\n"
+        "      --dump-latent PATH Save the joint latent after denoising (pass 1)\n"
+        "      --init-latent PATH Refine a saved latent (pass 2); pair with a\n"
+        "                         --knots grid starting below 1000\n"
+        "      --oversize         Allow a canvas beyond the released 768p ceiling\n"
+        "      --lift-rho R       Pass 2: correct the top R of locations where the\n"
+        "                         direct lift and the VAE anchor disagree (0-1)\n"
+        "      --lift-wmin N      Consistency lift weight floor (default 0.5)\n"
+        "      --lift-wmax N      Consistency lift weight ceiling (default 1)\n"
+        "      --refine-pixels    Pass 2: round-trip the saved latent through the\n"
+        "                         video VAE instead of interpolating it\n"
+        "      --audio-frozen     Pass 2: keep the saved audio instead of redenoising it\n"
         "      --reuse N          Denoiser reuse: 1 close, 2 fast, 3 aggressive\n"
         "      --layers N         DiT blocks: 50 exact, 45 fast, 40 aggressive\n"
         "      --core-reuse N     Core refresh: 1 exact, 4 fast, 6 aggressive\n"
         "      --token-reduction  Pair video tokens in middle DiT blocks\n"
         "      --ssd-streaming    Stream original BF16 DiT layers from SSD\n"
         "      --use-int8-row-fc2 Faster one-scale int8 FC2 (M5)\n"
+        "      --vae-bf16         Decode the video VAE in BF16 (approx. 3x faster)\n"
         "      --use-reference-rope  Disable native 256 RoPE adaptation\n"
         "      --use-slower-bf16-mlp  Force close-reference BF16/MPS MLP\n"
         "      --use-slower-bf16-qkv  Force close-reference BF16 QKV\n"
@@ -318,12 +337,18 @@ static int cli_frame(const h3_frame *frame, void *opaque) {
 
 int main(int argc, char **argv) {
     enum { OPT_WIDTH = 1000, OPT_HEIGHT, OPT_RENDER_WIDTH, OPT_RENDER_HEIGHT,
-           OPT_FRAMES, OPT_SECONDS, OPT_STEPS, OPT_REUSE,
+           OPT_FRAMES, OPT_SECONDS, OPT_STEPS, OPT_SAMPLER, OPT_SHIFT,
+           OPT_VIDEO_SHIFT, OPT_AUDIO_SHIFT, OPT_KNOTS,
+           OPT_DUMP_LATENT, OPT_INIT_LATENT, OPT_REFINE_PIXELS,
+           OPT_LIFT_RHO, OPT_LIFT_WMIN, OPT_LIFT_WMAX,
+           OPT_OVERSIZE, OPT_AUDIO_FROZEN,
+           OPT_REUSE,
            OPT_LAYERS,
            OPT_CORE_REUSE,
            OPT_TOKEN_REDUCTION,
            OPT_SSD_STREAMING,
            OPT_USE_INT8_ROW_FC2,
+           OPT_VAE_BF16,
            OPT_USE_REFERENCE_ROPE,
            OPT_USE_SLOWER_BF16_MLP,
            OPT_USE_SLOWER_BF16_QKV,
@@ -352,12 +377,26 @@ int main(int argc, char **argv) {
         {"frames", required_argument, NULL, OPT_FRAMES},
         {"seconds", required_argument, NULL, OPT_SECONDS},
         {"steps", required_argument, NULL, OPT_STEPS},
+        {"sampler", required_argument, NULL, OPT_SAMPLER},
+        {"shift", required_argument, NULL, OPT_SHIFT},
+        {"video-shift", required_argument, NULL, OPT_VIDEO_SHIFT},
+        {"audio-shift", required_argument, NULL, OPT_AUDIO_SHIFT},
+        {"knots", required_argument, NULL, OPT_KNOTS},
+        {"dump-latent", required_argument, NULL, OPT_DUMP_LATENT},
+        {"init-latent", required_argument, NULL, OPT_INIT_LATENT},
+        {"refine-pixels", no_argument, NULL, OPT_REFINE_PIXELS},
+        {"lift-rho", required_argument, NULL, OPT_LIFT_RHO},
+        {"lift-wmin", required_argument, NULL, OPT_LIFT_WMIN},
+        {"lift-wmax", required_argument, NULL, OPT_LIFT_WMAX},
+        {"oversize", no_argument, NULL, OPT_OVERSIZE},
+        {"audio-frozen", no_argument, NULL, OPT_AUDIO_FROZEN},
         {"reuse", required_argument, NULL, OPT_REUSE},
         {"layers", required_argument, NULL, OPT_LAYERS},
         {"core-reuse", required_argument, NULL, OPT_CORE_REUSE},
         {"token-reduction", no_argument, NULL, OPT_TOKEN_REDUCTION},
         {"ssd-streaming", no_argument, NULL, OPT_SSD_STREAMING},
         {"use-int8-row-fc2", no_argument, NULL, OPT_USE_INT8_ROW_FC2},
+        {"vae-bf16", no_argument, NULL, OPT_VAE_BF16},
         {"use-reference-rope", no_argument, NULL, OPT_USE_REFERENCE_ROPE},
         {"use-slower-bf16-mlp", no_argument, NULL,
          OPT_USE_SLOWER_BF16_MLP},
@@ -504,6 +543,9 @@ int main(int argc, char **argv) {
             case OPT_SSD_STREAMING: params.ssd_streaming = 1; break;
             case OPT_USE_INT8_ROW_FC2:
                 params.use_int8_row_fc2 = 1;
+                break;
+            case OPT_VAE_BF16:
+                setenv("H3_VAE_COMPUTE_MODE", "bf16", 1);
                 break;
             case OPT_USE_REFERENCE_ROPE:
                 params.use_reference_rope = 1;

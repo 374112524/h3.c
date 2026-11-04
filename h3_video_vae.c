@@ -55,6 +55,7 @@ typedef struct {
 typedef struct {
     h3_gpu *gpu;
     h3_weight_store *weights;
+    int bf16;
     vae_block blocks[LAYERS];
     h3_gpu_tensor *post_w;
     h3_gpu_tensor *post_b;
@@ -81,6 +82,8 @@ typedef struct {
     h3_gpu_tensor *rope_cos;
     h3_gpu_tensor *rope_sin;
     h3_gpu_tensor *projected;
+    h3_gpu_tensor *projected_bf;
+    h3_gpu_tensor *suffix_zero;
     uint32_t patches;
     uint32_t sequence;
     int latent_h;
@@ -120,8 +123,13 @@ static void free_tensor(h3_gpu_tensor **tensor) {
 }
 
 static h3_gpu_tensor *load_f32(vae_context *vae, const char *name, int ndim,
-                               const uint64_t *shape, char *error,
-                               size_t error_size) {
+                               const uint64_t *shape,
+                               char *error, size_t error_size) {
+    /* BF16 compute reads the F32 payload and converts on the host, so the
+     * weight never has to exist in F32 on the GPU first. */
+    if (vae->bf16)
+        return h3_weight_load_f32_as_bf16(vae->weights, vae->gpu, name, ndim,
+                                          shape, error, error_size);
     return h3_weight_load_f32(vae->weights, vae->gpu, name, ndim, shape,
                               error, error_size);
 }
@@ -136,6 +144,139 @@ static h3_gpu_tensor *f2(vae_context *vae, const char *name, uint64_t rows,
                          uint64_t columns, char *error, size_t error_size) {
     uint64_t shape[] = {rows, columns};
     return load_f32(vae, name, 2, shape, error, error_size);
+}
+
+/* Weight-precision screening (H3_VAE_WEIGHT_MODE=f32|bf16|int8, default f32).
+ *
+ * The resident VAE only has F32 kernels, so this simulation rounds the loaded
+ * weights onto the target representation's grid and keeps F32 compute. That
+ * isolates storage error (what real quantized weights would introduce) from
+ * compute error (bf16/int8 GEMM kernels), which cannot be introduced without
+ * new kernels. BF16 rounds every tensor; int8 applies per-row (per output
+ * channel) symmetric quantization to the 2-D linear weights only — the same
+ * semantics as the DiT's int8-row path — and leaves 1-D norm weights, biases,
+ * scales, conv weights and register tokens at F32. */
+typedef enum {
+    WEIGHT_MODE_F32 = 0,
+    WEIGHT_MODE_BF16,
+    WEIGHT_MODE_INT8
+} weight_mode;
+
+/* Optional BF16 storage and compute for the resident VAE decoder
+ * (H3_VAE_COMPUTE_MODE=bf16). The F32 path remains the default and is
+ * bit-identical to earlier releases. */
+static int configured_compute_bf16(void) {
+    static int cached = 0;
+    static int initialized = 0;
+    if (!initialized) {
+        initialized = 1;
+        const char *text = getenv("H3_VAE_COMPUTE_MODE");
+        if (text && strcmp(text, "bf16") == 0) cached = 1;
+        else if (text && *text && strcmp(text, "f32") != 0)
+            fprintf(stderr, "h3_video_vae: ignoring unknown "
+                         "H3_VAE_COMPUTE_MODE '%s'\n", text);
+    }
+    return cached;
+}
+
+static weight_mode configured_weight_mode(void) {
+    static weight_mode cached = WEIGHT_MODE_F32;
+    static int initialized = 0;
+    if (!initialized) {
+        initialized = 1;
+        if (configured_compute_bf16()) return cached;
+        const char *text = getenv("H3_VAE_WEIGHT_MODE");
+        if (text && *text && strcmp(text, "f32") != 0) {
+            if (strcmp(text, "bf16") == 0) cached = WEIGHT_MODE_BF16;
+            else if (strcmp(text, "int8") == 0) cached = WEIGHT_MODE_INT8;
+            else fprintf(stderr, "h3_video_vae: ignoring unknown "
+                         "H3_VAE_WEIGHT_MODE '%s'\n", text);
+        }
+    }
+    return cached;
+}
+
+static float round_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    uint32_t upper = bits & 0xFFFF0000u;
+    uint32_t lower = bits & 0x0000FFFFu;
+    if (lower > 0x8000u || (lower == 0x8000u && (upper & 0x00010000u)))
+        upper += 0x00010000u;
+    float result;
+    memcpy(&result, &upper, sizeof(result));
+    return result;
+}
+
+static uint16_t bf16_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    uint32_t upper = bits & 0xFFFF0000u;
+    uint32_t lower = bits & 0x0000FFFFu;
+    if (lower > 0x8000u || (lower == 0x8000u && (upper & 0x00010000u)))
+        upper += 0x00010000u;
+    return (uint16_t)(upper >> 16);
+}
+
+/* Uploads host F32 values in the decoder's compute dtype. */
+static h3_gpu_tensor *upload_f32(vae_context *vae, const float *values,
+                                 size_t count) {
+    if (!vae->bf16) return h3_gpu_tensor_from_f32(vae->gpu, values, count);
+    uint16_t *packed = malloc(count * sizeof(*packed));
+    if (!packed) return NULL;
+    for (size_t index = 0; index < count; index++)
+        packed[index] = bf16_bits(values[index]);
+    h3_gpu_tensor *tensor = h3_gpu_tensor_from_bf16(vae->gpu, packed, count);
+    free(packed);
+    return tensor;
+}
+
+/* Rounds tensor (rows x columns, row-major) in place. Pass columns == 1 for
+ * flat tensors: BF16 still rounds them, int8 leaves them at F32. */
+static int quantize_weight(h3_gpu_tensor *tensor, uint64_t rows,
+                           uint64_t columns, char *error,
+                           size_t error_size) {
+    weight_mode mode = configured_weight_mode();
+    if (!tensor || mode == WEIGHT_MODE_F32) return 1;
+    size_t count = (size_t)rows * (size_t)columns;
+    float *values = malloc(count * sizeof(*values));
+    if (!values) {
+        fail(error, error_size, "out of memory quantizing VAE weights");
+        return 0;
+    }
+    if (!h3_gpu_tensor_read_f32(tensor, values, count)) {
+        free(values);
+        fail(error, error_size, "cannot read VAE weights for quantization");
+        return 0;
+    }
+    if (mode == WEIGHT_MODE_BF16) {
+        for (size_t index = 0; index < count; index++)
+            values[index] = round_bf16(values[index]);
+    } else if (columns > 1) {
+        for (uint64_t row = 0; row < rows; row++) {
+            float *line = values + (size_t)row * (size_t)columns;
+            float amax = 0.0f;
+            for (uint64_t column = 0; column < columns; column++) {
+                float magnitude = fabsf(line[column]);
+                if (magnitude > amax) amax = magnitude;
+            }
+            float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+            float inverse = 1.0f / scale;
+            for (uint64_t column = 0; column < columns; column++) {
+                float rounded = roundf(line[column] * inverse);
+                if (rounded > 127.0f) rounded = 127.0f;
+                if (rounded < -127.0f) rounded = -127.0f;
+                line[column] = rounded * scale;
+            }
+        }
+    }
+    int ok = h3_gpu_tensor_write_f32(tensor, values, count);
+    free(values);
+    if (!ok) {
+        fail(error, error_size, "cannot write quantized VAE weights");
+        return 0;
+    }
+    return 1;
 }
 
 static void free_block(vae_block *block) {
@@ -161,6 +302,8 @@ static void cleanup(vae_context *vae) {
     free_tensor(&vae->branch); free_tensor(&vae->ff1);
     free_tensor(&vae->activated); free_tensor(&vae->rope_cos);
     free_tensor(&vae->rope_sin); free_tensor(&vae->projected);
+    free_tensor(&vae->projected_bf);
+    free_tensor(&vae->suffix_zero);
     h3_gpu_free(vae->gpu);
     h3_weight_store_free(vae->weights);
     memset(vae, 0, sizeof(*vae));
@@ -340,9 +483,45 @@ static int prepare_input(vae_context *vae, const float *input,
                                   mean[channel];
                 }
     }
-    vae->latent = h3_gpu_tensor_from_f32(vae->gpu, rows, patch_elements);
+    vae->latent = upload_f32(vae, rows, patch_elements);
     free(rows);
     return vae->latent != NULL;
+}
+
+/* Same as prepare_input(), but hands the fresh input tensor to the caller
+ * instead of parking it in vae->latent. The pipelined tile path owns the
+ * tensor until the tile's GPU work completes, because releasing it earlier
+ * could recycle memory the queued commands still read. */
+static h3_gpu_tensor *prepare_input_alloc(vae_context *vae, const float *input,
+                                          const float *mean,
+                                          const float *deviation,
+                                          char *error, size_t error_size) {
+    size_t patch_elements = (size_t)vae->patches * LATENT_CHANNELS;
+    float *rows = malloc(patch_elements * sizeof(*rows));
+    if (!rows) {
+        fail(error, error_size, "out of memory padding video latent");
+        return NULL;
+    }
+    size_t row = 0;
+    for (int time = 0; time < CHUNK_LATENT_TIME; time++) {
+        int source_t = time < vae->latent_t ? time : vae->latent_t - 1;
+        for (int height = 0; height < vae->latent_h; height++)
+            for (int width = 0; width < vae->latent_w; width++)
+                for (int channel = 0; channel < LATENT_CHANNELS; channel++) {
+                    size_t source = (((size_t)channel * (size_t)vae->latent_t +
+                        (size_t)source_t) *
+                        (size_t)vae->latent_h + (size_t)height) *
+                        (size_t)vae->latent_w + (size_t)width;
+                    rows[row++] = input[source] * deviation[channel] +
+                                  mean[channel];
+                }
+    }
+    h3_gpu_tensor *latent = upload_f32(vae, rows, patch_elements);
+    free(rows);
+    if (!latent)
+        fail(error, error_size, "cannot allocate video VAE tile input: %s",
+             h3_gpu_error(vae->gpu));
+    return latent;
 }
 
 static int prepare_rope(vae_context *vae, char *error, size_t error_size) {
@@ -397,27 +576,50 @@ static int prepare_rope(vae_context *vae, char *error, size_t error_size) {
 static int allocate_activations(vae_context *vae, char *error,
                                 size_t error_size) {
     size_t patches = vae->patches, sequence = vae->sequence;
-#define F32(field, elements) (vae->field = h3_gpu_tensor_new_f32(vae->gpu, (elements)))
+#define ACT(elements) (vae->bf16 ? h3_gpu_tensor_new_bf16(vae->gpu, (elements)) \
+                                 : h3_gpu_tensor_new_f32(vae->gpu, (elements)))
     h3_gpu_tensor *all[] = {
-        F32(post, patches * LATENT_CHANNELS),
-        F32(patch_hidden, patches * HIDDEN),
-        F32(hidden, sequence * HIDDEN),
-        F32(norm, sequence * HIDDEN),
-        F32(qkv, sequence * INNER * 3),
-        F32(query, sequence * INNER), F32(key, sequence * INNER),
-        F32(value, sequence * INNER), F32(heads, sequence * INNER),
-        F32(branch, sequence * HIDDEN), F32(ff1, sequence * FFN * 2),
-        F32(activated, sequence * FFN),
-        F32(projected, sequence * OUTPUT_PATCH)
+        (vae->post = ACT(patches * LATENT_CHANNELS)),
+        (vae->patch_hidden = ACT(patches * HIDDEN)),
+        (vae->hidden = ACT(sequence * HIDDEN)),
+        (vae->norm = ACT(sequence * HIDDEN)),
+        (vae->qkv = ACT(sequence * INNER * 3)),
+        (vae->query = ACT(sequence * INNER)),
+        (vae->key = ACT(sequence * INNER)),
+        (vae->value = ACT(sequence * INNER)),
+        (vae->heads = ACT(sequence * INNER)),
+        (vae->branch = ACT(sequence * HIDDEN)),
+        (vae->ff1 = ACT(sequence * FFN * 2)),
+        (vae->activated = ACT(sequence * FFN)),
+        (vae->projected = h3_gpu_tensor_new_f32(
+            vae->gpu, sequence * OUTPUT_PATCH)),
+        (vae->suffix_zero = ACT(HIDDEN))
     };
-#undef F32
+#undef ACT
+    if (vae->bf16)
+        vae->projected_bf = h3_gpu_tensor_new_bf16(
+            vae->gpu, sequence * OUTPUT_PATCH);
     for (size_t index = 0; index < sizeof(all) / sizeof(*all); index++)
         if (!all[index]) {
             fail(error, error_size, "cannot allocate video VAE activations: %s",
                  h3_gpu_error(vae->gpu));
             return 0;
         }
-    return 1;
+    if (vae->bf16 && !vae->projected_bf) {
+        fail(error, error_size, "cannot allocate video VAE activations: %s",
+             h3_gpu_error(vae->gpu));
+        return 0;
+    }
+    /* The suffix token is a constant zero row; newBuffer contents are
+     * undefined until explicitly written. */
+    float zeros[HIDDEN];
+    memset(zeros, 0, sizeof(zeros));
+    if (vae->bf16) {
+        uint16_t packed[HIDDEN];
+        memset(packed, 0, sizeof(packed));
+        return h3_gpu_tensor_write_bf16(vae->suffix_zero, packed, HIDDEN);
+    }
+    return h3_gpu_tensor_write_f32(vae->suffix_zero, zeros, HIDDEN);
 }
 
 static int run_block(vae_context *vae, int index, char *error,
@@ -427,6 +629,37 @@ static int run_block(vae_context *vae, int index, char *error,
 #define OP(call, label) do {                                                    \
     if (!gpu_op(vae, (call), error, error_size, label)) return 0;               \
 } while (0)
+    if (vae->bf16) {
+        OP(h3_gpu_rms_norm_bf16(vae->gpu, vae->norm, vae->hidden,
+            weight->norm1, rows, HIDDEN, 1e-5f), "video VAE attention norm");
+        OP(h3_gpu_linear_bf16(vae->gpu, vae->qkv, vae->norm, weight->qkv_w,
+            weight->qkv_b, rows, HIDDEN, INNER * 3), "video VAE QKV");
+        OP(h3_gpu_video_qkv_rope_bf16(vae->gpu, vae->query, vae->key,
+            vae->value, vae->qkv, vae->rope_cos, vae->rope_sin, rows, HEADS,
+            HEAD_DIM, ROPE_HALF, 1e-5f), "video VAE QK norm/RoPE");
+        OP(h3_gpu_sdpa_bf16(vae->gpu, vae->heads, vae->query, vae->key,
+            vae->value, rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+           "video VAE attention");
+        OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->heads,
+            weight->out_w, weight->out_b, rows, INNER, HIDDEN),
+           "video VAE attention output");
+        OP(h3_gpu_scale_add_bf16(vae->gpu, vae->hidden, vae->hidden,
+            vae->branch, weight->scale1, rows, HIDDEN),
+           "video VAE attention residual");
+        OP(h3_gpu_rms_norm_bf16(vae->gpu, vae->norm, vae->hidden,
+            weight->norm2, rows, HIDDEN, 1e-5f), "video VAE MLP norm");
+        OP(h3_gpu_linear_bf16(vae->gpu, vae->ff1, vae->norm, weight->w1,
+            weight->w1_b, rows, HIDDEN, FFN * 2), "video VAE MLP input");
+        OP(h3_gpu_swiglu_bf16(vae->gpu, vae->activated, vae->ff1, rows, FFN),
+           "video VAE SwiGLU");
+        OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->activated,
+            weight->w2, weight->w2_b, rows, FFN, HIDDEN),
+           "video VAE MLP output");
+        OP(h3_gpu_scale_add_bf16(vae->gpu, vae->hidden, vae->hidden,
+            vae->branch, weight->scale2, rows, HIDDEN),
+           "video VAE MLP residual");
+        return 1;
+    }
     OP(h3_gpu_rms_norm_f32(vae->gpu, vae->norm, vae->hidden, weight->norm1,
         rows, HIDDEN, 1e-5f), "video VAE attention norm");
     OP(h3_gpu_linear_f32(vae->gpu, vae->qkv, vae->norm, weight->qkv_w,
@@ -458,35 +691,53 @@ static int run_block(vae_context *vae, int index, char *error,
 static int run_decoder(vae_context *vae, h3_video_vae_progress progress,
                        void *progress_opaque, char *error,
                        size_t error_size) {
+    h3_gpu_tensor *zero = vae->bf16 ? vae->suffix_zero : NULL;
     float zeros[HIDDEN];
-    memset(zeros, 0, sizeof(zeros));
-    h3_gpu_tensor *zero = h3_gpu_tensor_from_f32(vae->gpu, zeros, HIDDEN);
     if (!zero) {
-        fail(error, error_size, "cannot allocate video VAE suffix token");
-        return 0;
+        memset(zeros, 0, sizeof(zeros));
+        zero = h3_gpu_tensor_from_f32(vae->gpu, zeros, HIDDEN);
+        if (!zero) {
+            fail(error, error_size, "cannot allocate video VAE suffix token");
+            return 0;
+        }
     }
+    int owns_zero = !vae->bf16;
 #define OP(call, label) do {                                                    \
     if (!gpu_op(vae, (call), error, error_size, label)) {                       \
-        h3_gpu_tensor_free(zero); return 0;                                    \
+        if (owns_zero) h3_gpu_tensor_free(zero);                               \
+        return 0;                                                              \
     }                                                                           \
 } while (0)
+#define COPY(destination, destination_offset, source, source_offset, count) \
+    (vae->bf16 ? h3_gpu_copy_bf16(vae->gpu, destination, destination_offset,  \
+                                  source, source_offset, count)               \
+               : h3_gpu_copy_f32(vae->gpu, destination, destination_offset,   \
+                                  source, source_offset, count))
+#define LINEAR(destination, input, weight, bias, rows, input_dim, output_dim) \
+    (vae->bf16 ? h3_gpu_linear_bf16(vae->gpu, destination, input, weight, bias, \
+                                    rows, input_dim, output_dim)              \
+               : h3_gpu_linear_f32(vae->gpu, destination, input, weight, bias, \
+                                   rows, input_dim, output_dim))
+#define NORM(destination, input, weight, bias, rows, width) \
+    (vae->bf16 ? h3_gpu_layer_norm_bf16(vae->gpu, destination, input, weight,  \
+                                        bias, rows, width, 1e-5f)             \
+               : h3_gpu_layer_norm_f32(vae->gpu, destination, input, weight,  \
+                                       bias, rows, width, 1e-5f))
     OP(h3_gpu_begin(vae->gpu), "begin video VAE decoder");
-    OP(h3_gpu_linear_f32(vae->gpu, vae->post, vae->latent, vae->post_w,
-        vae->post_b, vae->patches, LATENT_CHANNELS, LATENT_CHANNELS),
+    OP(LINEAR(vae->post, vae->latent, vae->post_w, vae->post_b, vae->patches,
+              LATENT_CHANNELS, LATENT_CHANNELS),
        "video VAE post-quant projection");
-    OP(h3_gpu_linear_f32(vae->gpu, vae->patch_hidden, vae->post, vae->embed_w,
-        vae->embed_b, vae->patches, LATENT_CHANNELS, HIDDEN),
+    OP(LINEAR(vae->patch_hidden, vae->post, vae->embed_w, vae->embed_b,
+              vae->patches, LATENT_CHANNELS, HIDDEN),
        "video VAE latent embedding");
-    OP(h3_gpu_copy_f32(vae->gpu, vae->hidden, 0, vae->patch_hidden, 0,
-        (size_t)vae->patches * HIDDEN), "pack video VAE patches");
-    OP(h3_gpu_copy_f32(vae->gpu, vae->hidden,
-        (size_t)vae->patches * HIDDEN, vae->registers, 0,
-        REGISTERS * HIDDEN), "pack video VAE registers");
-    OP(h3_gpu_copy_f32(vae->gpu, vae->hidden,
-        (size_t)(vae->patches + REGISTERS) * HIDDEN, zero, 0, HIDDEN),
-       "pack video VAE suffix");
+    OP(COPY(vae->hidden, 0, vae->patch_hidden, 0,
+            (size_t)vae->patches * HIDDEN), "pack video VAE patches");
+    OP(COPY(vae->hidden, (size_t)vae->patches * HIDDEN, vae->registers, 0,
+            REGISTERS * HIDDEN), "pack video VAE registers");
+    OP(COPY(vae->hidden, (size_t)(vae->patches + REGISTERS) * HIDDEN, zero, 0,
+            HIDDEN), "pack video VAE suffix");
     OP(h3_gpu_submit(vae->gpu), "submit video VAE input projection");
-    h3_gpu_tensor_free(zero);
+    if (owns_zero) h3_gpu_tensor_free(zero);
     zero = NULL;
     free_tensor(&vae->post_w); free_tensor(&vae->post_b);
     free_tensor(&vae->embed_w); free_tensor(&vae->embed_b);
@@ -502,16 +753,22 @@ static int run_decoder(vae_context *vae, h3_video_vae_progress progress,
     }
     if (!load_output_weights(vae, error, error_size)) return 0;
     OP(h3_gpu_begin(vae->gpu), "begin video VAE output projection");
-    OP(h3_gpu_layer_norm_f32(vae->gpu, vae->norm, vae->hidden,
-        vae->norm_out_w, vae->norm_out_b, vae->sequence, HIDDEN, 1e-5f),
-       "video VAE output LayerNorm");
-    OP(h3_gpu_linear_f32(vae->gpu, vae->projected, vae->norm, vae->proj_w,
-        vae->proj_b, vae->sequence, HIDDEN, OUTPUT_PATCH),
+    OP(NORM(vae->norm, vae->hidden, vae->norm_out_w, vae->norm_out_b,
+            vae->sequence, HIDDEN), "video VAE output LayerNorm");
+    OP(LINEAR(vae->bf16 ? vae->projected_bf : vae->projected, vae->norm,
+              vae->proj_w, vae->proj_b, vae->sequence, HIDDEN, OUTPUT_PATCH),
        "video VAE output projection");
+    if (vae->bf16)
+        OP(h3_gpu_cast_bf16_to_f32(vae->gpu, vae->projected, vae->projected_bf,
+            (uint32_t)((size_t)vae->sequence * OUTPUT_PATCH)),
+           "video VAE output cast");
     OP(h3_gpu_submit(vae->gpu), "submit video VAE decoder");
     free_tensor(&vae->norm_out_w); free_tensor(&vae->norm_out_b);
     free_tensor(&vae->proj_w); free_tensor(&vae->proj_b);
 #undef OP
+#undef COPY
+#undef LINEAR
+#undef NORM
     return 1;
 }
 
@@ -529,54 +786,67 @@ static int load_resident_weights(vae_context *vae,
 
 /* Tiled decoding keeps every VAE weight resident for the duration of the phase.
  * This uses about 9 GiB after the DiT has been retired, avoids rereading 9 GiB
- * per spatial tile, and permits one command-buffer chain per tile. */
-static int run_resident_tile(vae_context *vae, char *error,
-                             size_t error_size) {
-    float zeros[HIDDEN];
-    memset(zeros, 0, sizeof(zeros));
-    h3_gpu_tensor *zero = h3_gpu_tensor_from_f32(vae->gpu, zeros, HIDDEN);
-    if (!zero) {
-        fail(error, error_size, "cannot allocate video VAE suffix token");
-        return 0;
-    }
+ * per spatial tile, and permits one command-buffer chain per tile.
+ *
+ * encode_resident_tile() only encodes commands into the already-open chain;
+ * the caller decides when to commit (h3_gpu_continue_signal for the pipelined
+ * path, h3_gpu_submit for the serial fallback). All persistent activations are
+ * reused across tiles, which the single ordered Metal queue makes safe: tile
+ * N+1's kernels never run before tile N's have finished. */
+static int encode_resident_tile(vae_context *vae,
+                                const h3_gpu_tensor *latent,
+                                h3_gpu_tensor *projected,
+                                char *error, size_t error_size) {
 #define OP(call, label) do {                                                    \
-    if (!gpu_op(vae, (call), error, error_size, label)) {                       \
-        h3_gpu_tensor_free(zero); return 0;                                    \
-    }                                                                           \
+    if (!gpu_op(vae, (call), error, error_size, label)) return 0;               \
 } while (0)
-    OP(h3_gpu_begin(vae->gpu), "begin tiled video VAE decoder");
-    OP(h3_gpu_linear_f32(vae->gpu, vae->post, vae->latent, vae->post_w,
-        vae->post_b, vae->patches, LATENT_CHANNELS, LATENT_CHANNELS),
+#define COPY(destination, destination_offset, source, source_offset, count) \
+    (vae->bf16 ? h3_gpu_copy_bf16(vae->gpu, destination, destination_offset,  \
+                                  source, source_offset, count)               \
+               : h3_gpu_copy_f32(vae->gpu, destination, destination_offset,   \
+                                  source, source_offset, count))
+#define LINEAR(destination, input, weight, bias, rows, input_dim, output_dim) \
+    (vae->bf16 ? h3_gpu_linear_bf16(vae->gpu, destination, input, weight, bias, \
+                                    rows, input_dim, output_dim)              \
+               : h3_gpu_linear_f32(vae->gpu, destination, input, weight, bias, \
+                                   rows, input_dim, output_dim))
+#define NORM(destination, input, weight, bias, rows, width) \
+    (vae->bf16 ? h3_gpu_layer_norm_bf16(vae->gpu, destination, input, weight,  \
+                                        bias, rows, width, 1e-5f)             \
+               : h3_gpu_layer_norm_f32(vae->gpu, destination, input, weight,  \
+                                       bias, rows, width, 1e-5f))
+    OP(LINEAR(vae->post, latent, vae->post_w, vae->post_b, vae->patches,
+              LATENT_CHANNELS, LATENT_CHANNELS),
        "tiled video VAE post-quant projection");
-    OP(h3_gpu_linear_f32(vae->gpu, vae->patch_hidden, vae->post, vae->embed_w,
-        vae->embed_b, vae->patches, LATENT_CHANNELS, HIDDEN),
+    OP(LINEAR(vae->patch_hidden, vae->post, vae->embed_w, vae->embed_b,
+              vae->patches, LATENT_CHANNELS, HIDDEN),
        "tiled video VAE latent embedding");
-    OP(h3_gpu_copy_f32(vae->gpu, vae->hidden, 0, vae->patch_hidden, 0,
-        (size_t)vae->patches * HIDDEN), "pack tiled video VAE patches");
-    OP(h3_gpu_copy_f32(vae->gpu, vae->hidden,
-        (size_t)vae->patches * HIDDEN, vae->registers, 0,
-        REGISTERS * HIDDEN), "pack tiled video VAE registers");
-    OP(h3_gpu_copy_f32(vae->gpu, vae->hidden,
-        (size_t)(vae->patches + REGISTERS) * HIDDEN, zero, 0, HIDDEN),
-       "pack tiled video VAE suffix");
+    OP(COPY(vae->hidden, 0, vae->patch_hidden, 0,
+            (size_t)vae->patches * HIDDEN), "pack tiled video VAE patches");
+    OP(COPY(vae->hidden, (size_t)vae->patches * HIDDEN, vae->registers, 0,
+            REGISTERS * HIDDEN), "pack tiled video VAE registers");
+    OP(COPY(vae->hidden, (size_t)(vae->patches + REGISTERS) * HIDDEN,
+            vae->suffix_zero, 0, HIDDEN), "pack tiled video VAE suffix");
     for (int index = 0; index < LAYERS; index++)
-        if (!run_block(vae, index, error, error_size)) {
-            h3_gpu_tensor_free(zero);
-            return 0;
-        }
-    OP(h3_gpu_layer_norm_f32(vae->gpu, vae->norm, vae->hidden,
-        vae->norm_out_w, vae->norm_out_b, vae->sequence, HIDDEN, 1e-5f),
-       "tiled video VAE output LayerNorm");
-    OP(h3_gpu_linear_f32(vae->gpu, vae->projected, vae->norm, vae->proj_w,
-        vae->proj_b, vae->sequence, HIDDEN, OUTPUT_PATCH),
+        if (!run_block(vae, index, error, error_size)) return 0;
+    OP(NORM(vae->norm, vae->hidden, vae->norm_out_w, vae->norm_out_b,
+            vae->sequence, HIDDEN), "tiled video VAE output LayerNorm");
+    OP(LINEAR(vae->bf16 ? vae->projected_bf : projected, vae->norm,
+              vae->proj_w, vae->proj_b, vae->sequence, HIDDEN, OUTPUT_PATCH),
        "tiled video VAE output projection");
-    OP(h3_gpu_submit(vae->gpu), "submit tiled video VAE decoder");
-    h3_gpu_tensor_free(zero);
+    if (vae->bf16)
+        OP(h3_gpu_cast_bf16_to_f32(vae->gpu, projected, vae->projected_bf,
+            (uint32_t)((size_t)vae->sequence * OUTPUT_PATCH)),
+           "tiled video VAE output cast");
 #undef OP
+#undef COPY
+#undef LINEAR
+#undef NORM
     return 1;
 }
 
-static int unpack_frame_range(vae_context *vae, int first_frame,
+static int unpack_frame_range(vae_context *vae,
+                              const h3_gpu_tensor *projected, int first_frame,
                               int frame_count, h3_video_frames *output,
                               char *error, size_t error_size) {
     if (first_frame < 0 || frame_count < 1 ||
@@ -828,6 +1098,415 @@ static int stitch_tiles(float **tiles, const tile_axis *y_axis,
     return 1;
 }
 
+/* Pipelined tiled decode. One tile is kept in flight: the CPU encodes tile
+ * N+1's commands while the GPU still executes tile N's committed buffer, and
+ * only then waits for tile N to read its patches back. Command encoding is a
+ * small fraction of GPU time, so depth 1 hides it almost completely.
+ *
+ * Correctness notes:
+ * - Every per-tile tensor (input latent, output patches) is freshly allocated
+ *   and owned by the job until drained, so no queued command can observe a
+ *   recycled buffer.
+ * - The persistent activations are shared across tiles; the single ordered
+ *   Metal queue guarantees tile N+1's kernels run after tile N's finish.
+ * - h3_gpu_signal_wait() observes the command buffer's completed handler, so
+ *   the shared-memory readback afterwards is coherent.
+ * Set H3_VAE_PIPELINE=0 to restore the serial per-tile submit/wait order. */
+typedef struct {
+    h3_gpu_tensor *latent;
+    h3_gpu_tensor *projected;
+    h3_gpu_signal *signal;
+    float *rgb;
+    int index;
+} vae_tile_job;
+
+/* Where the tiled decode actually spends its wall clock. Accumulated per tile
+ * and printed once when H3_PROFILE is set, because the pipelined path commits
+ * through h3_gpu_continue_signal() and the GPU totals reported by
+ * h3_gpu_submit() only cover the final buffer. */
+typedef struct {
+    double host_prepare;   /* extract, normalize, allocate tile tensors */
+    double encode;         /* MPSGraph encode into the open chain */
+    double signal_wait;    /* blocked on the previous tile's GPU work */
+    double readback;       /* unpack patches into RGB on the host */
+    unsigned long tiles;
+} vae_tile_clock;
+
+static vae_tile_clock vae_clock;
+
+static double vae_now(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return 0.0;
+    return (double)time.tv_sec + (double)time.tv_nsec * 1e-9;
+}
+
+static int vae_clock_enabled(void) { return getenv("H3_PROFILE") != NULL; }
+
+static void vae_clock_report(void) {
+    if (!vae_clock_enabled() || !vae_clock.tiles) return;
+    double total = vae_clock.host_prepare + vae_clock.encode +
+        vae_clock.signal_wait + vae_clock.readback;
+    fprintf(stderr, "h3: video VAE %lu tiles: host prepare %.2fs, encode %.2fs, "
+            "signal wait %.2fs, readback %.2fs (sum %.2fs)\n",
+            vae_clock.tiles, vae_clock.host_prepare, vae_clock.encode,
+            vae_clock.signal_wait, vae_clock.readback, total);
+    memset(&vae_clock, 0, sizeof(vae_clock));
+}
+
+static int vae_pipeline_enabled(void) {
+    const char *value = getenv("H3_VAE_PIPELINE");
+    return !(value && *value && (!strcmp(value, "0") ||
+                                 !strcasecmp(value, "off") ||
+                                 !strcasecmp(value, "no")));
+}
+
+static void tile_job_release_tensors(vae_tile_job *job) {
+    if (!job) return;
+    h3_gpu_tensor_free(job->latent);
+    h3_gpu_tensor_free(job->projected);
+    h3_gpu_signal_free(job->signal);
+    job->latent = NULL;
+    job->projected = NULL;
+    job->signal = NULL;
+}
+
+static void tile_job_release(vae_tile_job *job) {
+    if (!job) return;
+    tile_job_release_tensors(job);
+    free(job->rgb);
+    memset(job, 0, sizeof(*job));
+}
+
+static int tile_job_drain(vae_context *vae, vae_tile_job *job,
+                          int selected_frame, char *error,
+                          size_t error_size) {
+    if (job->signal) {
+        double started = vae_clock_enabled() ? vae_now() : 0.0;
+        int signalled = h3_gpu_signal_wait(vae->gpu, job->signal);
+        if (vae_clock_enabled()) vae_clock.signal_wait += vae_now() - started;
+        if (!signalled) {
+            fail(error, error_size, "video VAE tile command buffer failed");
+            return 0;
+        }
+    }
+    double readback_started = vae_clock_enabled() ? vae_now() : 0.0;
+    h3_video_frames tile;
+    memset(&tile, 0, sizeof(tile));
+    int ok = unpack_frame_range(vae, job->projected,
+                                selected_frame >= 0 ? selected_frame : 0,
+                                selected_frame >= 0 ? 1 : vae->output_frames,
+                                &tile, error, error_size);
+    if (ok) {
+        job->rgb = tile.rgb;
+    } else {
+        h3_video_frames_free(&tile);
+    }
+    if (vae_clock_enabled()) {
+        vae_clock.readback += vae_now() - readback_started;
+        vae_clock.tiles++;
+    }
+    h3_gpu_tensor_free(job->latent);
+    h3_gpu_tensor_free(job->projected);
+    h3_gpu_signal_free(job->signal);
+    job->latent = NULL;
+    job->projected = NULL;
+    job->signal = NULL;
+    return ok;
+}
+
+/* Decode every spatial tile of one chunk into per-tile RGB buffers. */
+static int decode_chunk_tiles(vae_context *vae, const tile_axis *y_axis,
+                              const tile_axis *x_axis, int full_latent_h,
+                              int full_latent_w, const float *normalized_latent,
+                              int latent_time, int chunk, const float *mean,
+                              const float *deviation, int selected_frame,
+                              float **tiles, char *error, size_t error_size) {
+    int pipelined = vae_pipeline_enabled();
+    int chain_open = 0;
+    vae_tile_job pending;
+    memset(&pending, 0, sizeof(pending));
+    int ok = 1;
+    for (int tile_y = 0; tile_y < y_axis->count && ok; tile_y++)
+        for (int tile_x = 0; tile_x < x_axis->count && ok; tile_x++) {
+            int index = tile_y * x_axis->count + tile_x;
+            double prepare_started = vae_clock_enabled() ? vae_now() : 0.0;
+            float *input = extract_latent_tile(
+                normalized_latent, latent_time, full_latent_h, full_latent_w,
+                chunk * 5, y_axis->starts[tile_y] / SPATIAL_RATIO,
+                x_axis->starts[tile_x] / SPATIAL_RATIO, CHUNK_LATENT_TIME,
+                vae->latent_h, vae->latent_w, error, error_size);
+            if (!input) {
+                ok = 0;
+                break;
+            }
+            h3_gpu_tensor *latent = prepare_input_alloc(vae, input, mean,
+                                                        deviation, error,
+                                                        error_size);
+            free(input);
+            if (!latent) {
+                ok = 0;
+                break;
+            }
+            h3_gpu_tensor *projected = h3_gpu_tensor_new_f32(
+                vae->gpu, (size_t)vae->sequence * OUTPUT_PATCH);
+            if (!projected) {
+                fail(error, error_size,
+                     "cannot allocate video VAE tile output: %s",
+                     h3_gpu_error(vae->gpu));
+                h3_gpu_tensor_free(latent);
+                ok = 0;
+                break;
+            }
+            if (!chain_open) {
+                ok = gpu_op(vae, h3_gpu_begin(vae->gpu), error, error_size,
+                            "begin tiled video VAE decoder");
+                chain_open = ok;
+                if (!ok) break;
+            }
+            if (vae_clock_enabled()) vae_clock.host_prepare +=
+                vae_now() - prepare_started;
+            double encode_started = vae_clock_enabled() ? vae_now() : 0.0;
+            ok = encode_resident_tile(vae, latent, projected, error, error_size);
+            if (vae_clock_enabled()) vae_clock.encode +=
+                vae_now() - encode_started;
+            if (!ok) {
+                h3_gpu_tensor_free(latent);
+                h3_gpu_tensor_free(projected);
+                break;
+            }
+            vae_tile_job job = {latent, projected, NULL, NULL, index};
+            if (pipelined) {
+                job.signal = h3_gpu_signal_create();
+                if (!job.signal) {
+                    fail(error, error_size,
+                         "cannot create video VAE tile signal");
+                    ok = 0;
+                    break;
+                }
+                if (!h3_gpu_continue_signal(vae->gpu, job.signal)) {
+                    fail(error, error_size,
+                         "cannot commit video VAE tile: %s",
+                         h3_gpu_error(vae->gpu));
+                    tile_job_release(&job);
+                    ok = 0;
+                    break;
+                }
+                /* Commit before draining: the previous tile's wait now
+                 * overlaps with this tile's GPU execution. */
+                if (pending.projected) {
+                    vae_tile_job drained = pending;
+                    memset(&pending, 0, sizeof(pending));
+                    ok = tile_job_drain(vae, &drained, selected_frame, error,
+                                        error_size);
+                    if (ok) tiles[drained.index] = drained.rgb;
+                    else tile_job_release(&drained);
+                    if (!ok) {
+                        tile_job_release(&job);
+                        break;
+                    }
+                }
+                pending = job;
+            } else {
+                ok = gpu_op(vae, h3_gpu_submit(vae->gpu), error, error_size,
+                            "submit tiled video VAE decoder");
+                chain_open = 0;
+                if (ok) {
+                    ok = tile_job_drain(vae, &job, selected_frame, error,
+                                        error_size);
+                    if (ok) tiles[index] = job.rgb;
+                }
+                tile_job_release_tensors(&job);
+                if (!ok) break;
+            }
+        }
+    if (ok && pipelined && pending.projected) {
+        vae_tile_job drained = pending;
+        memset(&pending, 0, sizeof(pending));
+        ok = tile_job_drain(vae, &drained, selected_frame, error, error_size);
+        if (ok) tiles[drained.index] = drained.rgb;
+        else tile_job_release(&drained);
+    }
+    if (!ok) tile_job_release(&pending);
+    /* A failed pipeline must not leave an open chain behind: the decoder is
+     * cached across generations and h3_gpu_begin() refuses to start while
+     * command buffers are still in flight. */
+    if (chain_open) (void)h3_gpu_submit(vae->gpu);
+    vae_clock_report();
+    return ok;
+}
+
+static void tile_axis_free(tile_axis *axis) {
+    if (!axis) return;
+    free(axis->starts);
+    free(axis->overlaps);
+    memset(axis, 0, sizeof(*axis));
+}
+
+static int tile_count_for_extent(int extent, int tile_pixels) {
+    if (extent <= tile_pixels) return 1;
+    int count = (extent + tile_pixels - 1) / tile_pixels;
+    while (tile_pixels * count - TILE_OVERLAP_MIN * (count - 1) < extent)
+        count++;
+    return count;
+}
+
+static int parse_int_field(const char *json, const char *key, int *value) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *cursor = strstr(json, pattern);
+    if (!cursor || !(cursor = strchr(cursor + strlen(pattern), ':'))) return 0;
+    cursor++;
+    while (*cursor == ' ' || *cursor == '\n' || *cursor == '\r' ||
+           *cursor == '\t') cursor++;
+    char *end = NULL;
+    long parsed = strtol(cursor, &end, 10);
+    if (end == cursor || parsed < 0 || parsed > INT_MAX) return 0;
+    *value = (int)parsed;
+    return 1;
+}
+
+/* The released video VAE ships its tiling geometry in config.json. It matters
+ * because the decoder's RoPE is normalized over the tile extent, so decoding
+ * with a tile that is not the declared one changes the positional frequency of
+ * every cell. Measured on a real 768p latent against the declared 256: 320
+ * differs by 4.2% of signal, 512 by 13.2%, a single 1536 tile by 21.6%, and the
+ * per-cell mesh gets visibly worse along with that deviation. */
+static int read_vae_tiling_spec(const char *weight_directory, int *tile_pixels,
+                                 int *overlap_min) {
+    if (!weight_directory || !*weight_directory) return 0;
+    size_t path_size = strlen(weight_directory) + strlen("/../config.json") + 1;
+    char *path = malloc(path_size);
+    if (!path) return 0;
+    snprintf(path, path_size, "%s/../config.json", weight_directory);
+    FILE *file = fopen(path, "rb");
+    free(path);
+    if (!file) return 0;
+    if (fseek(file, 0, SEEK_END)) { fclose(file); return 0; }
+    long end = ftell(file);
+    if (end < 1 || end > 1024 * 1024 || fseek(file, 0, SEEK_SET)) {
+        fclose(file); return 0;
+    }
+    char *json = malloc((size_t)end + 1);
+    if (!json || fread(json, 1, (size_t)end, file) != (size_t)end) {
+        free(json); fclose(file); return 0;
+    }
+    json[end] = '\0';
+    fclose(file);
+    int ok = parse_int_field(json, "vae_tile_size", tile_pixels) &&
+        (!overlap_min ||
+         parse_int_field(json, "vae_tile_overlap_min", overlap_min));
+    free(json);
+    return ok;
+}
+
+static int configured_tile_pixels(const char *weight_directory,
+                                  int pixel_height, int pixel_width) {
+    const char *value = getenv("H3_VAE_TILE_PIXELS");
+    if (value && *value) {
+        char *end = NULL;
+        long pixels = strtol(value, &end, 10);
+        /* The cap used to be 512 and rejected anything larger without a word,
+         * which made a single-tile decode untestable at 768p and silently
+         * returned the planner's answer instead. Larger tiles turn out to be
+         * the wrong direction - they deviate from the declared vae_tile_size,
+         * which the decoder's per-tile RoPE is sensitive to - but a knob that
+         * is ignored is worse than one that is wrong, so the request is
+         * honoured up to a full frame and rejected out loud. */
+        if (end && !*end && pixels >= TILE_PIXELS && pixels <= 4096 &&
+            pixels % SPATIAL_RATIO == 0) return (int)pixels;
+        fprintf(stderr, "h3: warning: ignoring H3_VAE_TILE_PIXELS=%s; it must "
+                "be a multiple of %d in [%d, 4096]\n", value, SPATIAL_RATIO,
+                TILE_PIXELS);
+    }
+    /* The released config declares the geometry the decoder was built for, and
+     * the tile size is not cosmetic: RoPE is normalized over the tile, so a
+     * bigger tile changes the positional frequency of every cell and shows up
+     * as a screen-fixed mesh that only flickers in motion. Measured against the
+     * declared 256 on a real 768p latent, 320 differs by 4.2% of signal, 512 by
+     * 13.2% and a single 1536 tile by 21.6%, and the in-band temporal flicker
+     * goes from +1.13 sigma at 320 to +0.15 sigma at 256. The video encoder
+     * already tiles at 256 unconditionally, so honouring the declaration also
+     * makes encode and decode agree. `H3_VAE_SPEC_TILING=0` restores the old
+     * cost planner for diagnosis. */
+    const char *spec_env = getenv("H3_VAE_SPEC_TILING");
+    if (!spec_env || strcmp(spec_env, "0") != 0) {
+        int spec = 0, overlap = 0;
+        if (read_vae_tiling_spec(weight_directory, &spec, &overlap) &&
+            spec >= SPATIAL_RATIO && spec % SPATIAL_RATIO == 0) {
+            if (overlap && overlap != TILE_OVERLAP_MIN)
+                fprintf(stderr, "h3: warning: config asks "
+                        "vae_tile_overlap_min=%d, the engine uses %d\n",
+                        overlap, TILE_OVERLAP_MIN);
+            if (getenv("H3_PROFILE"))
+                fprintf(stderr, "h3: video VAE using the declared "
+                        "vae_tile_size=%d\n", spec);
+            return spec;
+        }
+        fprintf(stderr, "h3: warning: %s declares no usable vae_tile_size; "
+                "falling back to the cost planner\n",
+                weight_directory ? weight_directory : "(no model directory)");
+    }
+    int best = TILE_PIXELS;
+    uint64_t best_score = UINT64_MAX;
+    for (int pixels = TILE_PIXELS; pixels <= 320;
+         pixels += SPATIAL_RATIO) {
+        uint64_t tiles = (uint64_t)tile_count_for_extent(pixel_height, pixels) *
+            (uint64_t)tile_count_for_extent(pixel_width, pixels);
+        /* The resident VAE is dominated by linears and activation traffic;
+         * measured tile cost follows area more closely than cubic sequence
+         * growth at these shapes. Attention is still included in each tile.
+         * This is a cost model only: it never consulted the declared geometry,
+         * which is why it used to pick 320 at 768p. */
+        uint64_t score = tiles * (uint64_t)pixels * (uint64_t)pixels;
+        if (score < best_score) {
+            best = pixels;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+static int tile_axis_build(int extent, int tile_pixels, tile_axis *axis,
+                           char *error,
+                           size_t error_size) {
+    memset(axis, 0, sizeof(*axis));
+    if (extent < 1 || extent % SPATIAL_RATIO) {
+        fail(error, error_size, "video VAE tile extent must be a multiple of %d",
+             SPATIAL_RATIO);
+        return 0;
+    }
+    if (extent <= tile_pixels) {
+        axis->count = 1;
+        axis->length = extent;
+        axis->starts = calloc(1, sizeof(*axis->starts));
+        if (!axis->starts) {
+            fail(error, error_size, "out of memory constructing VAE tile plan");
+            return 0;
+        }
+        return 1;
+    }
+    int count = tile_count_for_extent(extent, tile_pixels);
+    axis->starts = calloc((size_t)count, sizeof(*axis->starts));
+    axis->overlaps = malloc((size_t)(count - 1) * sizeof(*axis->overlaps));
+    if (!axis->starts || !axis->overlaps) {
+        tile_axis_free(axis);
+        fail(error, error_size, "out of memory constructing VAE tile plan");
+        return 0;
+    }
+    for (int index = 0; index < count - 1; index++)
+        axis->overlaps[index] = TILE_OVERLAP_MIN;
+    int remaining = tile_pixels * count - TILE_OVERLAP_MIN * (count - 1) -
+                    extent;
+    for (int unit = 0; unit < remaining / SPATIAL_RATIO; unit++)
+        axis->overlaps[unit % (count - 1)] += SPATIAL_RATIO;
+    for (int index = 1; index < count; index++)
+        axis->starts[index] = axis->starts[index - 1] + tile_pixels -
+                              axis->overlaps[index - 1];
+    axis->count = count;
+    axis->length = tile_pixels;
+    return 1;
+}
+
 static int decoder_decode_chunk(h3_video_vae_decoder *decoder,
                                 const float *normalized_latent,
                                 int latent_time, int chunk,
@@ -848,38 +1527,12 @@ static int decoder_decode_chunk(h3_video_vae_decoder *decoder,
         return 0;
     }
     int frame_count = selected_frame >= 0 ? 1 : FIRST_CHUNK_FRAMES;
-    int ok = 1;
-    for (int tile_y = 0; tile_y < decoder->y_axis.count && ok; tile_y++)
-        for (int tile_x = 0; tile_x < decoder->x_axis.count && ok; tile_x++) {
-            float *input = extract_latent_tile(
-                normalized_latent, latent_time, decoder->latent_h,
-                decoder->latent_w, chunk * 5,
-                decoder->y_axis.starts[tile_y] / SPATIAL_RATIO,
-                decoder->x_axis.starts[tile_x] / SPATIAL_RATIO,
-                CHUNK_LATENT_TIME, decoder->vae.latent_h,
-                decoder->vae.latent_w, error, error_size);
-            if (!input) {
-                ok = 0;
-                break;
-            }
-            free_tensor(&decoder->vae.latent);
-            ok = prepare_input(&decoder->vae, input,
-                               decoder->latent_mean, decoder->latent_std,
-                               error, error_size) &&
-                 run_resident_tile(&decoder->vae, error, error_size);
-            free(input);
-            if (!ok) break;
-            h3_video_frames tile;
-            memset(&tile, 0, sizeof(tile));
-            ok = selected_frame >= 0 ?
-                unpack_frame_range(&decoder->vae, selected_frame, 1, &tile,
-                                   error, error_size) :
-                unpack_frames(&decoder->vae, &tile, error, error_size);
-            if (ok) {
-                int index = tile_y * decoder->x_axis.count + tile_x;
-                tiles[index] = tile.rgb;
-            }
-        }
+    int ok = decode_chunk_tiles(&decoder->vae, &decoder->y_axis,
+                                &decoder->x_axis, decoder->latent_h,
+                                decoder->latent_w, normalized_latent,
+                                latent_time, chunk, decoder->latent_mean,
+                                decoder->latent_std, selected_frame, tiles,
+                                error, error_size);
     if (ok) ok = stitch_tiles(tiles, &decoder->y_axis, &decoder->x_axis,
                               frame_count, output, error, error_size);
     for (int index = 0; index < tile_count; index++) free(tiles[index]);
@@ -924,6 +1577,7 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
                 decoder->x_axis.count, decoder->y_axis.count, tile_pixels);
     vae_context *vae = &decoder->vae;
     if (ok) {
+        vae->bf16 = configured_compute_bf16();
         vae->latent_h = decoder->y_axis.length / SPATIAL_RATIO;
         vae->latent_w = decoder->x_axis.length / SPATIAL_RATIO;
         vae->latent_t = CHUNK_LATENT_TIME;
@@ -1071,6 +1725,7 @@ static int decode_chunked(const char *weight_directory,
                 x_axis.count, y_axis.count, tile_pixels);
     vae_context vae;
     memset(&vae, 0, sizeof(vae));
+    vae.bf16 = configured_compute_bf16();
     vae.latent_h = y_axis.length / SPATIAL_RATIO;
     vae.latent_w = x_axis.length / SPATIAL_RATIO;
     vae.latent_t = CHUNK_LATENT_TIME;
@@ -1108,32 +1763,10 @@ static int decode_chunked(const char *weight_directory,
             ok = 0;
             break;
         }
-        for (int tile_y = 0; tile_y < y_axis.count && ok; tile_y++)
-            for (int tile_x = 0; tile_x < x_axis.count && ok; tile_x++) {
-                float *input = extract_latent_tile(normalized_latent,
-                    latent_time, latent_height, latent_width, chunk * 5,
-                    y_axis.starts[tile_y] / SPATIAL_RATIO,
-                    x_axis.starts[tile_x] / SPATIAL_RATIO,
-                    CHUNK_LATENT_TIME, vae.latent_h, vae.latent_w,
-                    error, error_size);
-                if (!input) {
-                    ok = 0;
-                    break;
-                }
-                free_tensor(&vae.latent);
-                ok = prepare_input(&vae, input, latent_mean, latent_std,
-                                   error, error_size) &&
-                     run_resident_tile(&vae, error, error_size);
-                free(input);
-                if (!ok) break;
-                h3_video_frames tile;
-                memset(&tile, 0, sizeof(tile));
-                ok = unpack_frames(&vae, &tile, error, error_size);
-                if (ok) {
-                    int index = tile_y * x_axis.count + tile_x;
-                    tiles[index] = tile.rgb;
-                }
-            }
+        ok = decode_chunk_tiles(&vae, &y_axis, &x_axis, latent_height,
+                                latent_width, normalized_latent, latent_time,
+                                chunk, latent_mean, latent_std, -1, tiles,
+                                error, error_size);
         h3_video_frames decoded;
         memset(&decoded, 0, sizeof(decoded));
         if (ok) ok = stitch_tiles(tiles, &y_axis, &x_axis,
@@ -1204,6 +1837,7 @@ int h3_video_vae_decode(const char *weight_directory,
     }
     vae_context vae;
     memset(&vae, 0, sizeof(vae));
+    vae.bf16 = configured_compute_bf16();
     vae.latent_h = latent_height;
     vae.latent_w = latent_width;
     vae.latent_t = latent_time;

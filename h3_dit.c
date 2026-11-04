@@ -1847,22 +1847,38 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
         size_t attention_capacity = sequence * HIDDEN;
         size_t attention_used =
             (size_t)dit->reduced_sequence * HIDDEN;
-        dit->token_original_in_qkv =
-            qkv_used <= qkv_capacity &&
-            full_elements <= qkv_capacity - qkv_used &&
-            qkv_used <= UINT32_MAX &&
-            full_elements <= UINT32_MAX - qkv_used;
-        if (dit->token_original_in_qkv)
-            dit->token_original_offset = qkv_used;
-        else
-            dit->token_original = h3_gpu_tensor_new_bf16(
-                dit->gpu, full_elements);
+        int state_ok = 1;
+        if (mode == 2) {
+            dit->token_original_in_qkv = 0;
+            dit->token_key_pool = h3_gpu_tensor_new_bf16(
+                dit->gpu, (size_t)dit->reduced_sequence * INNER);
+            dit->token_value_pool = h3_gpu_tensor_new_bf16(
+                dit->gpu, (size_t)dit->reduced_sequence * INNER);
+            state_ok = dit->token_key_pool && dit->token_value_pool;
+        } else {
+            dit->token_original_in_qkv =
+                mode == 0 &&
+                qkv_used <= qkv_capacity &&
+                full_elements <= qkv_capacity - qkv_used &&
+                qkv_used <= UINT32_MAX &&
+                full_elements <= UINT32_MAX - qkv_used;
+            if (dit->token_original_in_qkv)
+                dit->token_original_offset = qkv_used;
+            else
+                dit->token_original = h3_gpu_tensor_new_bf16(
+                    dit->gpu, full_elements);
+            if (mode == 1)
+                dit->token_branch = h3_gpu_tensor_new_bf16(
+                    dit->gpu, full_elements);
+            state_ok = (dit->token_original_in_qkv || dit->token_original) &&
+                       (mode != 1 || dit->token_branch);
+        }
         dit->token_baseline_offset = attention_used;
         if (attention_used > attention_capacity ||
             baseline_elements > attention_capacity - attention_used ||
             attention_used > UINT32_MAX ||
             baseline_elements > UINT32_MAX - attention_used ||
-            (!dit->token_original_in_qkv && !dit->token_original)) {
+            !state_ok) {
             fail(error, error_size,
                  "cannot allocate token-reduction residual state: %s",
                  h3_gpu_error(dit->gpu));
@@ -2272,13 +2288,35 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             rope_cos, rope_sin, rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF,
             1e-5f), "DiT QKV projection/norm/RoPE");
     }
+    /* Keys/values only: pool after RoPE so the query grid, the residual
+     * stream and the MLP stay full. The pending layout flag is consumed by
+     * the SDPA call below, so read it here. */
+    if (kv_pool) {
+        int head_major_inputs =
+            h3_gpu_head_major_attention_inputs(dit->gpu);
+        OP(h3_gpu_token_pool_avg_bf16(
+            dit->gpu, dit->token_key_pool, dit->key, dit->token_pool_pairs,
+            rows, dit->reduced_sequence, INNER, HEAD_DIM,
+            head_major_inputs), "pool attention keys");
+        OP(h3_gpu_token_pool_avg_bf16(
+            dit->gpu, dit->token_value_pool, dit->value,
+            dit->token_pool_pairs, rows, dit->reduced_sequence, INNER,
+            HEAD_DIM, head_major_inputs), "pool attention values");
+    }
     int int8_attention_output = dit->int8_attention_out &&
         !getenv("H3_DISABLE_INT8_ATTENTION_OUT");
     int head_major_attention_output = int8_attention_output &&
         !dit->use_slower_row_major_attention_output &&
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
-    if (head_major_attention_output)
+    if (kv_pool)
+        OP(h3_gpu_sdpa_bf16_split(
+            dit->gpu, dit->attention_heads, dit->query, dit->token_key_pool,
+            dit->token_value_pool, rows, dit->reduced_sequence, HEADS,
+            HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM),
+            head_major_attention_output),
+           "DiT pooled-key attention");
+    else if (head_major_attention_output)
         OP(h3_gpu_sdpa_bf16_head_major_output(
             dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
             rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
@@ -2307,6 +2345,25 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             dit->attention_heads, weight->out, NULL, rows, INNER, HIDDEN),
            "DiT attention output");
     }
+    if (dit->broadcast_attention) {
+        OP(h3_gpu_copy_bf16(dit->gpu, dit->broadcast_cache,
+            (size_t)index * rows * HIDDEN, dit->attention_output, 0,
+            (size_t)rows * HIDDEN), "store attention broadcast");
+        dit->broadcast_valid[index] = 1;
+    }
+    }
+    if (attention_only) {
+        OP(h3_gpu_token_gather_bf16(
+            dit->gpu, dit->token_branch, dit->attention_output,
+            dit->token_expand_parents, dit->sequence, HIDDEN),
+           "broadcast attention update onto full tokens");
+        rows = dit->sequence;
+        row_map = dit->row_maps[step];
+    }
+    h3_gpu_tensor *attention_branch = attention_only ?
+        dit->token_branch : dit->attention_output;
+    h3_gpu_tensor *attention_residual = attention_only ?
+        dit->token_original : dit->hidden;
     int fused_int8_mlp_input = dit->int8_mlp &&
         !dit->use_slower_unfused_int8_inputs &&
         !getenv("H3_DISABLE_FUSED_INT8_MLP_INPUT") &&
@@ -2315,20 +2372,20 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         uint32_t padded_rows = (rows + 127u) & ~127u;
         OP(h3_gpu_gate_adaln_quantize_int8(
             dit->gpu, dit->hidden, dit->int8_activation,
-            dit->int8_activation_scales, dit->hidden,
-            dit->attention_output, weight->norm2, modulation, modulation,
+            dit->int8_activation_scales, attention_residual,
+            attention_branch, weight->norm2, modulation, modulation,
             row_map, rows, padded_rows, HIDDEN, SLOTS, 2, 3, 4, 1e-5f),
            "DiT fused attention gate, MLP AdaLN and int8 quantization");
     } else if (!getenv("H3_DISABLE_FUSED_GATE_ADALN")) {
         OP(h3_gpu_gate_adaln_bf16(
-            dit->gpu, dit->hidden, dit->mod_mlp, dit->hidden,
-            dit->attention_output, weight->norm2, modulation, modulation,
+            dit->gpu, dit->hidden, dit->mod_mlp, attention_residual,
+            attention_branch, weight->norm2, modulation, modulation,
             row_map,
             rows, HIDDEN, SLOTS, 2, 3, 4, 1e-5f),
            "DiT fused attention gate and MLP AdaLN");
     } else {
-        OP(h3_gpu_gate_bf16(dit->gpu, dit->hidden, dit->hidden,
-            dit->attention_output, modulation, row_map, rows, HIDDEN,
+        OP(h3_gpu_gate_bf16(dit->gpu, dit->hidden, attention_residual,
+            attention_branch, modulation, row_map, rows, HIDDEN,
             SLOTS, 2), "DiT attention gate");
         OP(h3_gpu_adaln_bf16(
             dit->gpu, dit->mod_mlp, dit->hidden, weight->norm2,
@@ -3086,37 +3143,214 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
             if (ok) {
                 last_evaluated = step;
                 pending_evaluations++;
+                if (step_cache) {
+                    ok = gpu_op(dit, h3_gpu_copy_bf16(
+                        dit->gpu, dit->previous_video_velocity, 0,
+                        dit->video_output_bf16, 0, video_count),
+                        error, error_size, "refresh cached video velocity") &&
+                        gpu_op(dit, h3_gpu_copy_bf16(
+                        dit->gpu, dit->previous_audio_velocity, 0,
+                        dit->audio_output_bf16, 0, audio_count),
+                        error, error_size, "refresh cached audio velocity");
+                    if (ok) {
+                        previous_evaluated = step;
+                        cache_consecutive = 0;
+                        cache_accumulated = 0.0;
+                        cache_valid = 1;
+                    }
+                }
+                if (ok && heun) {
+                    if (step > 0 && heun_prev_valid) {
+                        float previous_delta = dit->sigmas.video[step - 1] -
+                                               dit->sigmas.video[step];
+                        float previous_audio_delta =
+                            dit->sigmas.audio[step - 1] -
+                            dit->sigmas.audio[step];
+                        ok = gpu_op(dit, h3_gpu_heun_correct_f32(
+                                dit->gpu, dit->video_input, video_offset,
+                                dit->heun_video_x, dit->previous_video_velocity,
+                                dit->video_output_bf16,
+                                (uint32_t)video_count, previous_delta),
+                                error, error_size,
+                                "Heun video correction") &&
+                             gpu_op(dit, h3_gpu_heun_correct_f32(
+                                dit->gpu, dit->audio_input, audio_offset,
+                                dit->heun_audio_x, dit->previous_audio_velocity,
+                                dit->audio_output_bf16,
+                                (uint32_t)audio_count, previous_audio_delta),
+                                error, error_size,
+                                "Heun audio correction");
+                    }
+                    if (ok) {
+                        ok = gpu_op(dit, h3_gpu_copy_f32(
+                                dit->gpu, dit->heun_video_x, 0,
+                                dit->video_input, video_offset, video_count),
+                                error, error_size,
+                                "save Heun video sample") &&
+                             gpu_op(dit, h3_gpu_copy_f32(
+                                dit->gpu, dit->heun_audio_x, 0,
+                                dit->audio_input, audio_offset, audio_count),
+                                error, error_size,
+                                "save Heun audio sample") &&
+                             gpu_op(dit, h3_gpu_copy_bf16(
+                                dit->gpu, dit->previous_video_velocity, 0,
+                                dit->video_output_bf16, 0, video_count),
+                                error, error_size,
+                                "save Heun video velocity") &&
+                             gpu_op(dit, h3_gpu_copy_bf16(
+                                dit->gpu, dit->previous_audio_velocity, 0,
+                                dit->audio_output_bf16, 0, audio_count),
+                                error, error_size,
+                                "save Heun audio velocity");
+                        if (ok) {
+                            previous_evaluated = step;
+                            heun_prev_valid = 1;
+                        }
+                    }
+                }
             }
         }
         if (!ok) break;
 
-        float video_ratio = evaluate ? 0.0f : extrapolation_ratio(
-            dit->sigmas.video[step], dit->sigmas.video[last_evaluated],
-            previous_evaluated >= 0
-                ? dit->sigmas.video[previous_evaluated] : 0.0f,
-            previous_evaluated >= 0);
-        float audio_ratio = evaluate ? 0.0f : extrapolation_ratio(
-            dit->sigmas.audio[step], dit->sigmas.audio[last_evaluated],
-            previous_evaluated >= 0
-                ? dit->sigmas.audio[previous_evaluated] : 0.0f,
-            previous_evaluated >= 0);
-        const h3_gpu_tensor *previous_video = previous_evaluated >= 0
-            ? dit->previous_video_velocity : dit->video_output_bf16;
-        const h3_gpu_tensor *previous_audio = previous_evaluated >= 0
-            ? dit->previous_audio_velocity : dit->audio_output_bf16;
-        ok = gpu_op(dit, h3_gpu_euler_bf16(
-                dit->gpu, dit->video_input, video_offset,
-                dit->video_output_bf16, previous_video, (uint32_t)video_count,
-                dit->sigmas.video[step] - dit->sigmas.video[step + 1],
-                video_ratio), error, error_size, "GPU video Euler step") &&
-             gpu_op(dit, h3_gpu_euler_bf16(
-                dit->gpu, dit->audio_input, audio_offset,
-                dit->audio_output_bf16, previous_audio, (uint32_t)audio_count,
-                dit->sigmas.audio[step] - dit->sigmas.audio[step + 1],
-                audio_ratio), error, error_size, "GPU audio Euler step");
-        if (ok && (evaluate || preview)) {
+        float video_ratio = 0.0f, audio_ratio = 0.0f;
+        if (!evaluate && !skip) {
+            video_ratio = extrapolation_ratio(
+                dit->sigmas.video[step], dit->sigmas.video[last_evaluated],
+                previous_evaluated >= 0
+                    ? dit->sigmas.video[previous_evaluated] : 0.0f,
+                previous_evaluated >= 0);
+            audio_ratio = extrapolation_ratio(
+                dit->sigmas.audio[step], dit->sigmas.audio[last_evaluated],
+                previous_evaluated >= 0
+                    ? dit->sigmas.audio[previous_evaluated] : 0.0f,
+                previous_evaluated >= 0);
+        } else if (ab2 && previous_evaluated >= 0) {
+            float previous_video_delta =
+                dit->sigmas.video[previous_evaluated] -
+                dit->sigmas.video[previous_evaluated + 1];
+            float previous_audio_delta =
+                dit->sigmas.audio[previous_evaluated] -
+                dit->sigmas.audio[previous_evaluated + 1];
+            float clamp = 1.0f;
+            const char *clamp_env = getenv("H3_AB2_CLAMP");
+            if (clamp_env && *clamp_env) {
+                float parsed_clamp = strtof(clamp_env, NULL);
+                if (parsed_clamp > 0.0f && parsed_clamp <= 4.0f)
+                    clamp = parsed_clamp;
+            }
+            if (previous_video_delta != 0.0f) {
+                video_ratio = 0.5f * video_delta / previous_video_delta;
+                if (video_ratio > clamp) video_ratio = clamp;
+                if (video_ratio < -clamp) video_ratio = -clamp;
+            }
+            if (previous_audio_delta != 0.0f) {
+                audio_ratio = 0.5f * audio_delta / previous_audio_delta;
+                if (audio_ratio > clamp) audio_ratio = clamp;
+                if (audio_ratio < -clamp) audio_ratio = -clamp;
+            }
+        }
+        const h3_gpu_tensor *last_video = skip ?
+            dit->previous_video_velocity : dit->video_output_bf16;
+        const h3_gpu_tensor *last_audio = skip ?
+            dit->previous_audio_velocity : dit->audio_output_bf16;
+        const h3_gpu_tensor *previous_video = skip ? dit->previous_video_velocity :
+            (previous_evaluated >= 0 ? dit->previous_video_velocity :
+                                       dit->video_output_bf16);
+        const h3_gpu_tensor *previous_audio = skip ? dit->previous_audio_velocity :
+            (previous_evaluated >= 0 ? dit->previous_audio_velocity :
+                                       dit->audio_output_bf16);
+        if (partial_pass && step + 1 == dit->sigmas.steps) {
+            if (!evaluate) {
+                ok = 0;
+                fail(error, error_size,
+                     "a partial pass cannot project a skipped final step");
+            } else {
+                /* Euler with delta = the current sigma and ratio 0 evaluates
+                 * exactly x0 = x + sigma * velocity. */
+                ok = gpu_op(dit, h3_gpu_euler_bf16(
+                        dit->gpu, dit->video_input, video_offset,
+                        dit->video_output_bf16, dit->video_output_bf16,
+                        (uint32_t)video_count, dit->sigmas.video[step], 0.0f),
+                        error, error_size,
+                        "project the final video step to the clean latent") &&
+                    gpu_op(dit, h3_gpu_euler_bf16(
+                        dit->gpu, dit->audio_input, audio_offset,
+                        dit->audio_output_bf16, dit->audio_output_bf16,
+                        (uint32_t)audio_count, dit->sigmas.audio[step], 0.0f),
+                        error, error_size,
+                        "project the final audio step to the clean latent");
+            }
+        } else if (renoise) {
+            h3_rng_fill_normal(&dit->renoise_video_rng,
+                               dit->renoise_host_video, video_count);
+            h3_rng_fill_normal(&dit->renoise_audio_rng,
+                               dit->renoise_host_audio, audio_count);
+            ok = gpu_op(dit, h3_gpu_tensor_write_f32_range(
+                    dit->renoise_video_noise, 0, dit->renoise_host_video,
+                    (uint32_t)video_count), error, error_size,
+                    "upload renoise video noise") &&
+                gpu_op(dit, h3_gpu_tensor_write_f32_range(
+                    dit->renoise_audio_noise, 0, dit->renoise_host_audio,
+                    (uint32_t)audio_count), error, error_size,
+                    "upload renoise audio noise") &&
+                gpu_op(dit, h3_gpu_renoise_bf16(
+                    dit->gpu, dit->video_input, video_offset,
+                    dit->video_output_bf16, dit->renoise_video_noise,
+                    (uint32_t)video_count, dit->sigmas.video[step],
+                    dit->sigmas.video[step + 1]), error, error_size,
+                    "GPU video renoise step") &&
+                gpu_op(dit, h3_gpu_renoise_bf16(
+                    dit->gpu, dit->audio_input, audio_offset,
+                    dit->audio_output_bf16, dit->renoise_audio_noise,
+                    (uint32_t)audio_count, dit->sigmas.audio[step],
+                    dit->sigmas.audio[step + 1]), error, error_size,
+                    "GPU audio renoise step");
+        } else {
+            ok = gpu_op(dit, h3_gpu_euler_bf16(
+                    dit->gpu, dit->video_input, video_offset,
+                    last_video, previous_video, (uint32_t)video_count,
+                    video_delta, video_ratio), error, error_size,
+                    "GPU video Euler step") &&
+                gpu_op(dit, h3_gpu_euler_bf16(
+                    dit->gpu, dit->audio_input, audio_offset,
+                    last_audio, previous_audio, (uint32_t)audio_count,
+                    audio_delta, audio_ratio), error, error_size,
+                    "GPU audio Euler step");
+        }
+        if (ok && skip_cache) {
+            ok = gpu_op(dit, h3_gpu_copy_f32(
+                    dit->gpu, dit->skip_cur_x, 0, dit->video_input,
+                    video_offset, video_count), error, error_size,
+                    "save adaptive-skip current sample") &&
+                 gpu_op(dit, h3_gpu_norm2_f32(
+                    dit->gpu, dit->skip_prev_x, dit->skip_partials_a, 0,
+                    (uint32_t)video_count, &skip_groups_a),
+                    error, error_size, "adaptive-skip previous norm") &&
+                 gpu_op(dit, h3_gpu_diff_norm2_f32(
+                    dit->gpu, dit->skip_cur_x, dit->skip_prev_x,
+                    dit->skip_partials_b, 0, (uint32_t)video_count,
+                    &skip_groups_b), error, error_size,
+                    "adaptive-skip delta norm");
+        }
+        if (ok && step_cache) {
+            /* The packed layout may place fixed conditioning rows before the
+             * denoised video; measure only the video slice. */
+            ok = gpu_op(dit, h3_gpu_mean_abs_f32(
+                    dit->gpu, dit->video_input, dit->step_cache_partials_x,
+                    (uint32_t)video_offset, (uint32_t)video_count,
+                    &partial_groups_x),
+                    error, error_size, "GPU step-cache sample metric") &&
+                 gpu_op(dit, h3_gpu_mean_abs_bf16(
+                    dit->gpu, dit->previous_video_velocity,
+                    dit->step_cache_partials_v, 0, (uint32_t)video_count,
+                    &partial_groups_v), error, error_size,
+                    "GPU step-cache velocity metric");
+        }
+        int finished = 0;
+        if (ok && (evaluate || preview || skip)) {
             int finish = preview || step + 1 == dit->sigmas.steps ||
-                         (window && pending_evaluations >= window);
+                         (window && pending_evaluations >= window) ||
+                         skip || step_cache || skip_cache;
             ok = gpu_op(dit, finish ? h3_gpu_submit(dit->gpu)
                                     : h3_gpu_continue(dit->gpu),
                         error, error_size,

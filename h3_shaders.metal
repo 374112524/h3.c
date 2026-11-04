@@ -286,6 +286,21 @@ kernel void h3_scale_add_f32(device const float *residual [[buffer(0)]],
     output[index] = residual[index] + branch[index] * scale[column];
 }
 
+kernel void h3_scale_add_bf16(device const ushort *residual [[buffer(0)]],
+                              device const ushort *branch [[buffer(1)]],
+                              device const ushort *scale [[buffer(2)]],
+                              device ushort *output [[buffer(3)]],
+                              constant scale_add_args &args [[buffer(4)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint index = row * args.width + column;
+    float value = h3_bf16_to_f32(residual[index]) +
+        h3_bf16_to_f32(branch[index]) * h3_bf16_to_f32(scale[column]);
+    output[index] = h3_f32_to_bf16(value);
+}
+
 kernel void h3_layer_norm_f32(device const float *input [[buffer(0)]],
                               device const float *weight [[buffer(1)]],
                               device const float *bias [[buffer(2)]],
@@ -372,6 +387,54 @@ kernel void h3_video_qkv_rope_f32(
     uint output_index = (row * args.heads + head) * args.head_dim + dimension;
     query[output_index] = q0;
     key[output_index] = k0;
+    value[output_index] = qkv[base + args.head_dim * 2 + dimension];
+}
+
+kernel void h3_video_qkv_rope_bf16(
+                            device const ushort *qkv [[buffer(0)]],
+                            device const ushort *rope_cos [[buffer(1)]],
+                            device const ushort *rope_sin [[buffer(2)]],
+                            device ushort *query [[buffer(3)]],
+                            device ushort *key [[buffer(4)]],
+                            device ushort *value [[buffer(5)]],
+                            constant qkv_args &args [[buffer(6)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+    uint dimension = gid.x;
+    uint head = gid.y;
+    uint row = gid.z;
+    if (dimension >= args.head_dim || head >= args.heads || row >= args.sequence) return;
+    uint base = (row * args.heads + head) * args.head_dim * 3;
+    float q_sum = 0.0f, k_sum = 0.0f;
+    for (uint d = 0; d < args.head_dim; d++) {
+        float q = h3_bf16_to_f32(qkv[base + d]);
+        float k = h3_bf16_to_f32(qkv[base + args.head_dim + d]);
+        q_sum = fma(q, q, q_sum);
+        k_sum = fma(k, k, k_sum);
+    }
+    float qi = rsqrt(q_sum / float(args.head_dim) + args.epsilon);
+    float ki = rsqrt(k_sum / float(args.head_dim) + args.epsilon);
+    float q0 = h3_bf16_to_f32(qkv[base + dimension]) * qi;
+    float k0 = h3_bf16_to_f32(qkv[base + args.head_dim + dimension]) * ki;
+    if (dimension < args.rope_half) {
+        uint pair = dimension + args.rope_half;
+        float q1 = h3_bf16_to_f32(qkv[base + pair]) * qi;
+        float k1 = h3_bf16_to_f32(qkv[base + args.head_dim + pair]) * ki;
+        float c = h3_bf16_to_f32(rope_cos[row * args.rope_half + dimension]);
+        float s = h3_bf16_to_f32(rope_sin[row * args.rope_half + dimension]);
+        q0 = q0 * c - q1 * s;
+        k0 = k0 * c - k1 * s;
+    } else if (dimension < args.rope_half * 2) {
+        uint pair = dimension - args.rope_half;
+        float q1 = h3_bf16_to_f32(qkv[base + pair]) * qi;
+        float k1 = h3_bf16_to_f32(qkv[base + args.head_dim + pair]) * ki;
+        float c = h3_bf16_to_f32(rope_cos[row * args.rope_half + pair]);
+        float s = h3_bf16_to_f32(rope_sin[row * args.rope_half + pair]);
+        q0 = q0 * c + q1 * s;
+        k0 = k0 * c + k1 * s;
+    }
+    uint output_index = (row * args.heads + head) * args.head_dim + dimension;
+    query[output_index] = h3_f32_to_bf16(q0);
+    key[output_index] = h3_f32_to_bf16(k0);
     value[output_index] = qkv[base + args.head_dim * 2 + dimension];
 }
 
@@ -653,6 +716,42 @@ kernel void h3_weight_norm_f32(device const float *vector [[buffer(0)]],
     float scale = magnitude[row] * rsqrt(square_sum);
     for (uint index = 0; index < args.inner; index++)
         output[base + index] = vector[base + index] * scale;
+}
+
+/* Weight-precision screening: round an F32 tensor in place onto the BF16 grid
+ * (round-to-nearest-even, same rule as the host-side round_bf16). */
+kernel void h3_weight_bf16_round_f32(device float *values [[buffer(0)]],
+                                     constant uint &count [[buffer(1)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    if (gid < count)
+        values[gid] = h3_bf16_to_f32(h3_f32_to_bf16(values[gid]));
+}
+
+struct weight_int8_round_args {
+    uint outer;
+    uint inner;
+};
+
+/* Weight-precision screening: round each row of an F32 tensor in place onto
+ * that row's symmetric int8 grid (scale = amax/127, clamp to [-127, 127]).
+ * One thread per row keeps the two passes over the row in program order. */
+kernel void h3_weight_int8_round_f32(device float *values [[buffer(0)]],
+                                     constant weight_int8_round_args &args [[buffer(1)]],
+                                     uint row [[thread_position_in_grid]]) {
+    if (row >= args.outer) return;
+    uint base = row * args.inner;
+    float amax = 0.0f;
+    for (uint index = 0; index < args.inner; index++) {
+        float magnitude = fabs(values[base + index]);
+        if (magnitude > amax) amax = magnitude;
+    }
+    float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+    float inverse = 1.0f / scale;
+    for (uint index = 0; index < args.inner; index++) {
+        float rounded = round(values[base + index] * inverse);
+        rounded = clamp(rounded, -127.0f, 127.0f);
+        values[base + index] = rounded * scale;
+    }
 }
 
 struct add_scaled_args {
@@ -4118,6 +4217,69 @@ kernel void h3_token_pool_bf16(
             pooled;
 }
 
+struct h3_token_gather_args {
+    uint rows;
+    uint width;
+};
+
+/* Attention-only merging runs the attention branch on pooled rows; broadcast
+ * that row's update to every full-resolution child. */
+kernel void h3_token_gather_bf16(
+                         device const ushort *reduced [[buffer(0)]],
+                         device const uint *parents [[buffer(1)]],
+                         device ushort *output [[buffer(2)]],
+                         constant h3_token_gather_args &args [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    output[row * args.width + column] =
+        reduced[parents[row] * args.width + column];
+}
+
+struct h3_token_pool_avg_args {
+    uint rows;
+    uint width;
+    uint input_rows;
+    uint head_dim;
+    uint head_major;
+};
+
+/* Average paired rows without snapshot or baseline side effects. Head-major
+ * buffers store [head][row][dimension], so the token axis is the middle one. */
+kernel void h3_token_pool_avg_bf16(
+                         device const ushort *input [[buffer(0)]],
+                         device const uint2 *pairs [[buffer(1)]],
+                         device ushort *output [[buffer(2)]],
+                         constant h3_token_pool_avg_args &args
+                             [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint2 pair = pairs[row];
+    uint first_index, second_index, destination;
+    if (args.head_major) {
+        uint head = column / args.head_dim;
+        uint lane = column % args.head_dim;
+        first_index = (head * args.input_rows + pair.x) * args.head_dim + lane;
+        second_index = (head * args.input_rows + pair.y) * args.head_dim + lane;
+        destination = (head * args.rows + row) * args.head_dim + lane;
+    } else {
+        first_index = pair.x * args.width + column;
+        second_index = pair.y * args.width + column;
+        destination = row * args.width + column;
+    }
+    ushort first = input[first_index];
+    if (pair.x == pair.y) {
+        output[destination] = first;
+        return;
+    }
+    ushort second = input[second_index];
+    output[destination] = h3_f32_to_bf16(
+        (h3_bf16_to_f32(first) + h3_bf16_to_f32(second)) * 0.5f);
+}
+
 struct h3_token_pool_adaln_args {
     uint input_offset;
     uint original_offset;
@@ -4350,6 +4512,33 @@ kernel void h3_euler_bf16(device float *sample [[buffer(0)]],
     sample[sample_index] = fma(args.delta, velocity, sample[sample_index]);
 }
 
+struct h3_renoise_args {
+    uint sample_offset;
+    uint elements;
+    float sigma;
+    float sigma_next;
+};
+
+/* Stochastic renoise step. The transformer velocity is defined so that the
+ * Euler update sample += (sigma - sigma_next) * velocity keeps the original
+ * noise field; this variant instead projects to the clean estimate
+ * x0 = sample + sigma * velocity and re-noises it with fresh noise at
+ * sigma_next, which is the released renoise schedule. With sigma_next = 0 it
+ * degenerates to the final Euler jump, and with sigma = sigma_next = 0 the
+ * sample passes through untouched. */
+kernel void h3_renoise_bf16(device float *sample [[buffer(0)]],
+                            device const ushort *velocity [[buffer(1)]],
+                            device const float *noise [[buffer(2)]],
+                            constant h3_renoise_args &args [[buffer(3)]],
+                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.elements) return;
+    float v = h3_bf16_to_f32(velocity[gid]);
+    uint sample_index = args.sample_offset + gid;
+    float clean = fma(args.sigma, v, sample[sample_index]);
+    sample[sample_index] = fma(args.sigma_next, noise[gid],
+                               (1.0f - args.sigma_next) * clean);
+}
+
 kernel void h3_silu_mul_bf16(device const ushort *gate [[buffer(0)]],
                               device const ushort *up [[buffer(1)]],
                               device ushort *output [[buffer(2)]],
@@ -4360,3 +4549,104 @@ kernel void h3_silu_mul_bf16(device const ushort *gate [[buffer(0)]],
     float other = h3_bf16_to_f32(up[gid]);
     output[gid] = h3_f32_to_bf16(value / (1.0f + exp(-value)) * other);
 }
+
+struct mean_args { uint offset; uint elements; };
+
+kernel void h3_mean_abs_f32(device const float *x [[buffer(0)]],
+                            device float *partials [[buffer(1)]],
+                            constant mean_args &args [[buffer(2)]],
+                            uint gid [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sums[256];
+    uint base = gid * 2048u;
+    uint end = min(base + 2048u, args.elements);
+    float sum = 0.0f;
+    for (uint i = base + tid; i < end; i += 256)
+        sum += fabs(x[args.offset + i]);
+    sums[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) partials[gid] = sums[0];
+}
+
+kernel void h3_mean_abs_bf16(device const ushort *x [[buffer(0)]],
+                             device float *partials [[buffer(1)]],
+                             constant mean_args &args [[buffer(2)]],
+                             uint gid [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sums[256];
+    uint base = gid * 2048u;
+    uint end = min(base + 2048u, args.elements);
+    float sum = 0.0f;
+    for (uint i = base + tid; i < end; i += 256)
+        sum += fabs(h3_bf16_to_f32(x[args.offset + i]));
+    sums[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) partials[gid] = sums[0];
+}
+
+struct heun_args { uint offset; uint elements; float delta; };
+
+kernel void h3_heun_correct_f32(device float *sample [[buffer(0)]],
+                                device const float *previous [[buffer(1)]],
+                                device const ushort *v_previous [[buffer(2)]],
+                                device const ushort *v_current [[buffer(3)]],
+                                constant heun_args &args [[buffer(4)]],
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.elements) return;
+    float velocity = 0.5f * (h3_bf16_to_f32(v_previous[gid]) +
+                             h3_bf16_to_f32(v_current[gid]));
+    sample[args.offset + gid] = fma(args.delta, velocity, previous[gid]);
+}
+
+kernel void h3_norm2_f32(device const float *x [[buffer(0)]],
+                         device const float *unused [[buffer(1)]],
+                         device float *partials [[buffer(2)]],
+                         constant mean_args &args [[buffer(3)]],
+                         uint gid [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sums[256];
+    uint base = gid * 2048u;
+    uint end = min(base + 2048u, args.elements);
+    float sum = 0.0f;
+    for (uint i = base + tid; i < end; i += 256)
+        sum = fma(x[args.offset + i], x[args.offset + i], sum);
+    sums[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) partials[gid] = sums[0];
+}
+
+kernel void h3_diff_norm2_f32(device const float *current [[buffer(0)]],
+                              device const float *previous [[buffer(1)]],
+                              device float *partials [[buffer(2)]],
+                              constant mean_args &args [[buffer(3)]],
+                              uint gid [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sums[256];
+    uint base = gid * 2048u;
+    uint end = min(base + 2048u, args.elements);
+    float sum = 0.0f;
+    for (uint i = base + tid; i < end; i += 256) {
+        float delta = current[args.offset + i] - previous[args.offset + i];
+        sum = fma(delta, delta, sum);
+    }
+    sums[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) partials[gid] = sums[0];
+}
+

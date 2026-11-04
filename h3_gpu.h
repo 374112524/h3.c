@@ -25,11 +25,16 @@ typedef struct {
     uint64_t mps_sdpa_dispatches;
     uint64_t blit_copies;
     uint64_t submissions;
+    uint64_t signal_waits;
     double command_encode_seconds;
     double command_wait_seconds;
     /* Root MTLCommandBuffer timestamps; MPSGraph may schedule child buffers,
      * so command_wait_seconds is the complete turnaround measurement. */
     double gpu_seconds;
+    /* Time spent blocked in h3_gpu_signal_wait. The pipelined tile path
+     * commits with continue_signal and never submits per tile, so this is the
+     * only place its unhidden GPU stall is visible. */
+    double signal_wait_seconds;
 } h3_gpu_stats;
 
 h3_gpu *h3_gpu_create(const char *shader_source_path,
@@ -100,6 +105,17 @@ int h3_gpu_begin(h3_gpu *gpu);
 /* Commit the current command buffer without waiting, then continue encoding on
  * the same ordered queue. h3_gpu_submit() waits and validates the whole chain. */
 int h3_gpu_continue(h3_gpu *gpu);
+/* Completion signal for pipelined consumers. A tile-sized producer commits with
+ * h3_gpu_continue_signal() and a consumer thread waits on the returned signal
+ * while the producer keeps encoding further command buffers. */
+typedef struct h3_gpu_signal h3_gpu_signal;
+h3_gpu_signal *h3_gpu_signal_create(void);
+void h3_gpu_signal_free(h3_gpu_signal *signal);
+/* Blocks until the signaled command buffer finishes; returns 0 on GPU error. */
+int h3_gpu_signal_wait(h3_gpu *gpu, h3_gpu_signal *signal);
+/* Like h3_gpu_continue(), but posts the signal once the committed buffer (and
+ * any MPSGraph children it scheduled) has completed. */
+int h3_gpu_continue_signal(h3_gpu *gpu, h3_gpu_signal *signal);
 int h3_gpu_submit(h3_gpu *gpu);
 const char *h3_gpu_error(const h3_gpu *gpu);
 int h3_gpu_get_stats(const h3_gpu *gpu, h3_gpu_stats *stats);
@@ -145,6 +161,14 @@ int h3_gpu_cast_f32_to_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                             const h3_gpu_tensor *input, uint32_t elements);
 int h3_gpu_cast_bf16_to_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                             const h3_gpu_tensor *input, uint32_t elements);
+/* Weight-precision screening: round an F32 tensor in place onto the BF16 grid
+ * (round-to-nearest-even) or, for int8, onto each row's symmetric int8 grid.
+ * Encoded in order, so callers may round a tensor that earlier kernels in the
+ * same command buffer just produced. */
+int h3_gpu_weight_bf16_round_f32(h3_gpu *gpu, h3_gpu_tensor *tensor,
+                                 uint32_t elements);
+int h3_gpu_weight_int8_round_f32(h3_gpu *gpu, h3_gpu_tensor *tensor,
+                                 uint32_t rows, uint32_t columns);
 int h3_gpu_copy_bf16(h3_gpu *gpu, h3_gpu_tensor *destination,
                      size_t destination_offset,
                      const h3_gpu_tensor *source, size_t source_offset,
@@ -204,6 +228,19 @@ int h3_gpu_video_qkv_rope_f32(h3_gpu *gpu, h3_gpu_tensor *query,
                               uint32_t sequence, uint32_t heads,
                               uint32_t head_dim, uint32_t rope_half,
                               float epsilon);
+int h3_gpu_video_qkv_rope_bf16(h3_gpu *gpu, h3_gpu_tensor *query,
+                               h3_gpu_tensor *key, h3_gpu_tensor *value,
+                               const h3_gpu_tensor *qkv,
+                               const h3_gpu_tensor *rope_cos,
+                               const h3_gpu_tensor *rope_sin,
+                               uint32_t sequence, uint32_t heads,
+                               uint32_t head_dim, uint32_t rope_half,
+                               float epsilon);
+int h3_gpu_scale_add_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                          const h3_gpu_tensor *residual,
+                          const h3_gpu_tensor *branch,
+                          const h3_gpu_tensor *scale, uint32_t rows,
+                          uint32_t width);
 
 /* H3 AudioVAE uses time-major [batch,length,channels] activations and stores
  * Conv1d/ConvTranspose1d weights in PyTorch OIK/IOK order respectively. */
@@ -518,6 +555,24 @@ int h3_gpu_sdpa_bf16_head_major_output(
                      const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                      const h3_gpu_tensor *value, uint32_t sequence,
                      uint32_t heads, uint32_t head_dim, float scale);
+/* Full-length queries against a shorter pooled key/value set. */
+int h3_gpu_sdpa_bf16_split(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t query_rows,
+                           uint32_t key_rows, uint32_t heads,
+                           uint32_t head_dim, float scale,
+                           int output_head_major);
+/* Step-cache metrics: mean |x| over an F32 sample or a BF16 tensor,
+ * written as per-threadgroup partials for a cheap CPU sum. The offset selects
+ * the denoised slice; the packed layout may precede it with conditioning
+ * rows that are constant across steps and must not dilute the metric. */
+int h3_gpu_mean_abs_f32(h3_gpu *gpu, const h3_gpu_tensor *x,
+                        h3_gpu_tensor *partials, uint32_t offset,
+                        uint32_t elements, uint32_t *groups);
+int h3_gpu_mean_abs_bf16(h3_gpu *gpu, const h3_gpu_tensor *x,
+                         h3_gpu_tensor *partials, uint32_t offset,
+                         uint32_t elements, uint32_t *groups);
 int h3_gpu_swiglu_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *fused, uint32_t rows,
                        uint32_t width);
@@ -571,6 +626,18 @@ int h3_gpu_token_pool_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                            const h3_gpu_tensor *pairs, uint32_t input_rows,
                            uint32_t rows, uint32_t baseline_rows,
                            uint32_t width);
+int h3_gpu_token_gather_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                             const h3_gpu_tensor *reduced,
+                             const h3_gpu_tensor *parents, uint32_t rows,
+                             uint32_t width);
+int h3_gpu_token_pool_avg_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                               const h3_gpu_tensor *input,
+                               const h3_gpu_tensor *pairs,
+                               uint32_t input_rows, uint32_t rows,
+                               uint32_t width, uint32_t head_dim,
+                               int head_major);
+/* Layout of the pending BF16 Q/K/V written by the last QKV projection. */
+int h3_gpu_head_major_attention_inputs(h3_gpu *gpu);
 int h3_gpu_token_pool_adaln_bf16(
                            h3_gpu *gpu, h3_gpu_tensor *residual,
                            h3_gpu_tensor *output,
@@ -623,6 +690,12 @@ int h3_gpu_euler_bf16(h3_gpu *gpu, h3_gpu_tensor *sample,
                       size_t sample_offset, const h3_gpu_tensor *last,
                       const h3_gpu_tensor *previous, uint32_t elements,
                       float delta, float ratio);
+/* Stochastic renoise step: project to the clean estimate with the current
+ * sigma, then re-noise it to sigma_next with the supplied fresh noise. */
+int h3_gpu_renoise_bf16(h3_gpu *gpu, h3_gpu_tensor *sample,
+                        size_t sample_offset, const h3_gpu_tensor *velocity,
+                        const h3_gpu_tensor *noise, uint32_t elements,
+                        float sigma, float sigma_next);
 int h3_gpu_silu_mul_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                          const h3_gpu_tensor *gate,
                          const h3_gpu_tensor *up, uint32_t elements);

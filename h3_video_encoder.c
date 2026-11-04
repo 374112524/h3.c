@@ -787,7 +787,7 @@ int h3_video_vae_encode(const char *weight_directory,
                 y_axis.length, x_axis.length, error, error_size);
             int current_time = 0;
             if (tile) tiles[completed] = encode_tile(
-                &encoder, tile, frames, y_axis.length, x_axis.length,
+                encoder, tile, frames, y_axis.length, x_axis.length,
                 &current_time, error, error_size);
             free(tile);
             ok = tiles[completed] != NULL &&

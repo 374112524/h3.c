@@ -634,8 +634,84 @@ same-cost spatial-RoPE adaptation described above; it remains a fast composition
 preview rather than a substitute for a 512- or 768-class final render.
 The video VAE automatically chooses a 256-320 pixel spatial tile from the
 requested canvas geometry, minimizing repeated overlap work while keeping peak
-storage bounded. `H3_VAE_TILE_PIXELS=256` restores the original conservative
-tile plan for close-reference diagnosis.
+storage bounded. That choice is a cost heuristic, not the model's own spec: the
+released `video_vae/config.json` declares `vae_tile_size = 256` (with
+`vae_tile_overlap_min = 64`), and it matters because the decoder's RoPE
+normalizes coordinates over the **tile** extent, so every tile is decoded as if
+it were the whole picture and a tile that is not the declared one changes the
+positional frequency of every cell.
+
+Measured on a real 1344x768 latent, decoding the same bytes with different tile
+plans (raw f32 output, no encoder in the loop), difference against the declared
+256 as a share of signal: **320 = 4.2%, 512 = 13.2%, a single 1536 tile =
+21.6%** - and a per-cell mesh grows visibly in exactly that order, with colour
+fringing at 1x1. The cost also runs the wrong way for "bigger is better" at this
+canvas: 73 s (5x3), 113 s (3x2), 131 s (1x1), peak 4.87 / 5.43 / 7.80 GiB. The
+earlier 512-pixel-tile speed win was measured at 512x512x22 in F32, where a
+single tile does fit the frame; it does not generalize.
+
+The artifact is best seen **in motion**, not in a still: the frame-to-frame
+standard deviation of the high-pass map, measured inside each plan's own blend
+bands, is **+1.13 sigma** in the y bands at the default 320 plan - the bands
+flicker far more than the rest of the frame, which is what reads as a grid that
+stays put while content moves through it. With the declared tile size it drops
+to **+0.15 sigma**, a 7.8x reduction, for no end-to-end cost (two identical
+768p/56f two-step tails: 298 s versus 299 s).
+
+`H3_VAE_SPEC_TILING=0` restores the old cost planner. The planner is now the
+fallback, used only when a checkpoint's config declares no usable
+`vae_tile_size` (in which case the run says so on stderr). Making the declared
+geometry the default changes the decoded pixels - about 9% of signal on the
+768p tail measured above - and it is the reason the video encoder and decoder
+finally agree, since the encoder already tiled at 256 unconditionally.
+`H3_VAE_TILE_PIXELS` still overrides everything (accepted up to 4096, rejected
+out loud beyond that) for diagnosis. A frame-normalized RoPE with per-tile
+offsets was tried first and **rejected by measurement**: it moved the 320 plan
+17.3% *away* from the declared reference and produced a visible grid where the
+crop had been smooth, so tile-local normalization is the trained convention and
+the tile size is the knob.
+
+Regression anchor for this change (exact command, because a fingerprint without
+its command line is worthless):
+
+```sh
+./h3 -d ./MiniMax-H3 \
+  -p "A red fox walks through fresh snow in a pine forest. Medium tracking shot, natural winter light, realistic fur, soft footsteps and wind." \
+  --width 512 --height 512 --frames 22 --steps 4 --seed 42
+```
+
+which yields `2047c792433a29fdc3b424c26e4d53fe` with the declared tiling and
+`663184144589f65c882806f5db2420ad` with `H3_VAE_SPEC_TILING=0` (87 s versus
+70 s).
+
+The time axis of the same RoPE normalizes over the 7-latent-frame decode window,
+which looks like the temporal twin of that spatial bug and is not. A test that
+switched the denominator to the 17-frame clip length (5 latent frames) on two
+otherwise identical 124-frame renders - conditioning pinned, same seed, same
+sampling, joins at frames 17/34/51/68/85/102 - made the joins *worse*: the
+join-to-interior per-frame high-pass ratio went from **1.06 to 2.33** and the
+period-17 component of the per-frame high-pass energy from **1.5x to 52.2x** the
+in-band median, at the same mean texture level (56.2 vs 56.0). The window
+normalization is therefore correct as implemented, and `vae_clip_length = 17`
+describes the output stride - which the engine already matches - not the
+normalization extent. That also closes the temporal-halo question: the
+2-latent-frame halo is the declared structure, so the 17.9% redundant frames at
+56 and 26.7% at 243 are not recoverable without deviating from the reference
+geometry.
+The resident decoder runs in F32 by default. `H3_VAE_COMPUTE_MODE=bf16` stores
+its weights and activations as BF16 and runs the whole block stack (RMSNorm,
+QKV, QK-norm/RoPE, attention, MLP, residuals) in BF16, casting only the final
+patches back to F32. Against an F32 reference the decoded frames measure
+44.2-44.9 dB PSNR (worst single frame 43.6 dB, abs-max 0.057 on 0-1 pixels) at
+256, 512 and 1280x704; resident Metal storage drops from 9.45 to 4.75 GiB and
+one-chunk decode wall time drops 2.6x at 256, 3.4x at 512 and 3.9x at
+1280x704. BF16 mode reads the F32 checkpoint payload and converts on the host
+before uploading, so the weights never exist in F32 on the GPU and the load
+does not pay one cast round-trip per tensor. The default F32 path is
+bit-identical to earlier releases.
+Pass `--vae-bf16` (equivalent to `H3_VAE_COMPUTE_MODE=bf16`) to select it for a
+run; the mode is fixed for the life of the process, so it cannot be toggled
+from the interactive `!` commands after the video decoder exists.
 
 ### Weight residency and streamed prompt encoding
 

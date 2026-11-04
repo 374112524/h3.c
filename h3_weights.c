@@ -141,47 +141,130 @@ const h3_st_tensor *h3_weight_find(const h3_weight_store *store,
     return NULL;
 }
 
-static h3_gpu_tensor *load_tensor(const h3_weight_store *store, h3_gpu *gpu,
-                                  const char *name, int ndim,
-                                  const uint64_t *shape, h3_dtype dtype,
-                                  char *error, size_t error_size) {
-    const h3_st_header *header = NULL;
-    const h3_st_tensor *tensor = h3_weight_find(store, name, &header);
-    if (!tensor) {
+const char *h3_weight_store_path(const h3_weight_store *store, size_t index) {
+    if (!store || index >= store->count || !store->headers[index].path)
+        return NULL;
+    return store->headers[index].path;
+}
+
+/* Finds a tensor and validates its dtype, rank and shape. */
+static int find_validated(const h3_weight_store *store, const char *name,
+                          int ndim, const uint64_t *shape, h3_dtype dtype,
+                          const h3_st_header **header,
+                          const h3_st_tensor **tensor, size_t *elements_out,
+                          char *error, size_t error_size) {
+    *header = NULL;
+    *tensor = h3_weight_find(store, name, header);
+    if (!*tensor) {
         fail(error, error_size, "required weight is absent: %s", name);
-        return NULL;
+        return 0;
     }
-    if (tensor->dtype != dtype || tensor->ndim != ndim) {
+    if ((*tensor)->dtype != dtype || (*tensor)->ndim != ndim) {
         fail(error, error_size, "weight %s has dtype/rank %s/%d, expected %s/%d",
-             name, h3_dtype_name(tensor->dtype), tensor->ndim,
+             name, h3_dtype_name((*tensor)->dtype), (*tensor)->ndim,
              h3_dtype_name(dtype), ndim);
-        return NULL;
+        return 0;
     }
     uint64_t elements = 1;
     for (int dimension = 0; dimension < ndim; dimension++) {
-        if (tensor->shape[dimension] != shape[dimension]) {
+        if ((*tensor)->shape[dimension] != shape[dimension]) {
             fail(error, error_size, "weight %s shape mismatch at dimension %d",
                  name, dimension);
-            return NULL;
+            return 0;
         }
         if (shape[dimension] && elements > UINT64_MAX / shape[dimension]) {
             fail(error, error_size, "weight %s shape overflows", name);
-            return NULL;
+            return 0;
         }
         elements *= shape[dimension];
     }
     if (elements > SIZE_MAX) {
         fail(error, error_size, "weight %s is too large for this process", name);
-        return NULL;
+        return 0;
     }
+    *elements_out = (size_t)elements;
+    return 1;
+}
+
+static h3_gpu_tensor *load_tensor(const h3_weight_store *store, h3_gpu *gpu,
+                                  const char *name, int ndim,
+                                  const uint64_t *shape, h3_dtype dtype,
+                                  char *error, size_t error_size) {
+    const h3_st_header *header = NULL;
+    const h3_st_tensor *tensor = NULL;
+    size_t elements = 0;
+    if (!find_validated(store, name, ndim, shape, dtype, &header, &tensor,
+                        &elements, error, error_size))
+        return NULL;
     h3_gpu_tensor *result = dtype == H3_DTYPE_BF16 ?
         h3_gpu_tensor_load_bf16(gpu, header->path, tensor->file_offset,
-                                (size_t)elements) :
+                                elements) :
         h3_gpu_tensor_load_f32(gpu, header->path, tensor->file_offset,
-                               (size_t)elements);
+                               elements);
     if (!result) {
         fail(error, error_size, "cannot load %s: %s", name, h3_gpu_error(gpu));
     }
+    return result;
+}
+
+/* Round-to-nearest-even, matching h3_f32_to_bf16 in the shaders. */
+static uint16_t f32_to_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return (uint16_t)(bits >> 16);
+}
+
+/* Reads an F32 payload straight into a BF16 shared buffer. The conversion runs
+ * on the host in fixed-size chunks, so a large weight never occupies both an
+ * F32 and a BF16 buffer on the GPU, and the round-to-nearest-even rule is the
+ * same one the Metal cast kernel applies. */
+h3_gpu_tensor *h3_weight_load_f32_as_bf16(const h3_weight_store *store,
+                                          h3_gpu *gpu, const char *name,
+                                          int ndim, const uint64_t *shape,
+                                          char *error, size_t error_size) {
+    const h3_st_header *header = NULL;
+    const h3_st_tensor *tensor = NULL;
+    size_t elements = 0;
+    if (!find_validated(store, name, ndim, shape, H3_DTYPE_F32, &header,
+                        &tensor, &elements, error, error_size))
+        return NULL;
+    if (elements > SIZE_MAX / sizeof(uint16_t)) {
+        fail(error, error_size, "weight %s is too large to convert", name);
+        return NULL;
+    }
+    enum { CHUNK_ELEMENTS = 1u << 23 };
+    uint16_t *values = malloc(elements * sizeof(*values));
+    float *scratch = malloc((size_t)CHUNK_ELEMENTS * sizeof(*scratch));
+    if (!values || !scratch) {
+        free(values);
+        free(scratch);
+        fail(error, error_size, "out of memory converting %s to BF16", name);
+        return NULL;
+    }
+    if (!elements) {
+        free(values);
+        free(scratch);
+        fail(error, error_size, "weight %s is empty", name);
+        return NULL;
+    }
+    int ok = 1;
+    for (size_t done = 0; ok && done < elements; ) {
+        size_t count = elements - done < (size_t)CHUNK_ELEMENTS ?
+            elements - done : (size_t)CHUNK_ELEMENTS;
+        ok = h3_st_read_data_range(header, tensor,
+                                   (uint64_t)done * sizeof(float), scratch,
+                                   count * sizeof(float), error, error_size);
+        for (size_t index = 0; ok && index < count; index++)
+            values[done + index] = f32_to_bf16(scratch[index]);
+        done += count;
+    }
+    free(scratch);
+    h3_gpu_tensor *result = ok ?
+        h3_gpu_tensor_from_bf16(gpu, values, elements) : NULL;
+    free(values);
+    if (!result && ok)
+        fail(error, error_size, "cannot upload %s: %s", name, h3_gpu_error(gpu));
     return result;
 }
 

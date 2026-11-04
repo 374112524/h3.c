@@ -111,6 +111,24 @@
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
 @property(nonatomic, strong) MPSCommandBuffer *mpsCommand;
 @property(nonatomic) BOOL reuseMPSCommandDefault;
+/* CPU seconds spent inside each MPSGraph encode family, to find out which one
+ * makes the tiled video VAE decoder host-bound. */
+@property(nonatomic) double encodeLinearSeconds;
+@property(nonatomic) unsigned long long encodeLinearCalls;
+/* Distribution, not just the mean: the tiled decoder accumulates hundreds of
+ * encodes into one command buffer before committing, so a rising profile means
+ * the buffer is growing rather than the graph being expensive. */
+@property(nonatomic) double encodeLinearFastest;
+@property(nonatomic) double encodeLinearSlowest;
+@property(nonatomic) double encodeSdpaSeconds;
+@property(nonatomic) unsigned long long encodeSdpaCalls;
+/* Distinguishes "every encode is slow" from "the first encode of each shape
+ * specializes the graph and is slow". */
+@property(nonatomic) double encodeFirstSeconds;
+@property(nonatomic) unsigned long long encodeFirstCalls;
+@property(nonatomic) unsigned long long linearGraphs;
+@property(nonatomic) double encodeConvSeconds;
+@property(nonatomic) unsigned long long encodeConvCalls;
 @property(nonatomic, copy) NSString *lastError;
 @property(nonatomic) h3_gpu_stats stats;
 @property(nonatomic, copy) NSString *profileLabel;
@@ -409,7 +427,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_cast_bf16_to_f32",
             @"h3_rms_norm_f32",
             @"h3_scale_add_f32", @"h3_layer_norm_f32",
-            @"h3_video_qkv_rope_f32",
+            @"h3_video_qkv_rope_f32", @"h3_video_qkv_rope_bf16",
+            @"h3_scale_add_bf16",
             @"h3_adaln_f32", @"h3_gate_f32", @"h3_qkv_rope_f32",
             @"h3_swiglu_f32", @"h3_linear_bf16", @"h3_silu_bf16",
             @"h3_rms_norm_bf16", @"h3_adaln_bf16", @"h3_gate_bf16",
@@ -1357,6 +1376,34 @@ int h3_gpu_cast_bf16_to_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
+int h3_gpu_weight_bf16_round_f32(h3_gpu *opaque, h3_gpu_tensor *tensor,
+                                 uint32_t elements) {
+    H3GPU *gpu = GPU(opaque);
+    if (!h3_gpu_require_elements(gpu, tensor, elements,
+                                 @"bf16 weight rounding") ||
+        TENSOR(tensor).dtype != H3_GPU_F32) return 0;
+    return h3_gpu_dispatch_1d(gpu, @"h3_weight_bf16_round_f32", elements,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(tensor).buffer offset:0 atIndex:0];
+            [encoder setBytes:&elements length:sizeof(elements) atIndex:1];
+        });
+}
+
+int h3_gpu_weight_int8_round_f32(h3_gpu *opaque, h3_gpu_tensor *tensor,
+                                 uint32_t rows, uint32_t columns) {
+    H3GPU *gpu = GPU(opaque);
+    if (!rows || !columns ||
+        !h3_gpu_require_elements(gpu, tensor, (size_t)rows * (size_t)columns,
+                                 @"int8 weight rounding") ||
+        TENSOR(tensor).dtype != H3_GPU_F32) return 0;
+    weight_int8_round_args args = {rows, columns};
+    return h3_gpu_dispatch_1d(gpu, @"h3_weight_int8_round_f32", rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(tensor).buffer offset:0 atIndex:0];
+            [encoder setBytes:&args length:sizeof(args) atIndex:1];
+        });
+}
+
 int h3_gpu_copy_bf16(h3_gpu *opaque, h3_gpu_tensor *destination,
                      size_t destination_offset,
                      const h3_gpu_tensor *source, size_t source_offset,
@@ -1678,9 +1725,9 @@ int h3_gpu_sdpa_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                      const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                      const h3_gpu_tensor *value, uint32_t sequence,
                      uint32_t heads, uint32_t head_dim, float scale) {
-    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence, heads,
-                       head_dim, scale, H3_GPU_BF16, MPSDataTypeBFloat16, 0,
-                       0);
+    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence,
+                       sequence, heads, head_dim, scale, H3_GPU_BF16,
+                       MPSDataTypeBFloat16, 0, 0);
 }
 
 int h3_gpu_sdpa_bf16_head_major_output(
@@ -1688,9 +1735,21 @@ int h3_gpu_sdpa_bf16_head_major_output(
                      const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                      const h3_gpu_tensor *value, uint32_t sequence,
                      uint32_t heads, uint32_t head_dim, float scale) {
-    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence, heads,
-                       head_dim, scale, H3_GPU_BF16, MPSDataTypeBFloat16, 0,
-                       1);
+    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence,
+                       sequence, heads, head_dim, scale, H3_GPU_BF16,
+                       MPSDataTypeBFloat16, 0, 1);
+}
+
+int h3_gpu_sdpa_bf16_split(h3_gpu *opaque, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t query_rows,
+                           uint32_t key_rows, uint32_t heads,
+                           uint32_t head_dim, float scale,
+                           int output_head_major) {
+    return h3_gpu_sdpa(opaque, output, query, key, value, 1, query_rows,
+                       key_rows, heads, head_dim, scale, H3_GPU_BF16,
+                       MPSDataTypeBFloat16, 0, output_head_major);
 }
 
 int h3_gpu_swiglu_f32(h3_gpu *opaque, h3_gpu_tensor *output,
@@ -1705,6 +1764,96 @@ int h3_gpu_swiglu_f32(h3_gpu *opaque, h3_gpu_tensor *output,
             [encoder setBuffer:TENSOR(fused).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
             [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
+}
+
+static int h3_gpu_require_f32(H3GPU *gpu, const h3_gpu_tensor *tensor,
+                              size_t elements, NSString *label);
+
+/* Matches struct mean_args in the shaders; offset selects the slice after any
+ * packed conditioning rows. */
+typedef struct { uint32_t offset; uint32_t elements; } mean_args;
+
+static int h3_gpu_reduce_f32(H3GPU *gpu, NSString *kernel,
+                             const h3_gpu_tensor *a, const h3_gpu_tensor *b,
+                             h3_gpu_tensor *partials, uint32_t offset,
+                             uint32_t elements, uint32_t *groups) {
+    uint32_t count = (elements + 2047u) / 2048u;
+    if (!elements || count > 8192 ||
+        !h3_gpu_require_elements(gpu, a, (size_t)offset + elements,
+                                 @"skip metric input") ||
+        (b && !h3_gpu_require_elements(gpu, b, (size_t)offset + elements,
+                                       @"skip metric previous")) ||
+        !h3_gpu_require_f32(gpu, partials, count, @"skip metric partials") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, kernel);
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) return 0;
+    mean_args args = {offset, elements};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(a).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(b ? b : a).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(partials).buffer offset:0 atIndex:2];
+        [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)count, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    if (groups) *groups = count;
+    return 1;
+}
+
+int h3_gpu_norm2_f32(h3_gpu *opaque, const h3_gpu_tensor *x,
+                     h3_gpu_tensor *partials, uint32_t offset,
+                     uint32_t elements, uint32_t *groups) {
+    return h3_gpu_reduce_f32(GPU(opaque), @"h3_norm2_f32", x, NULL, partials,
+                             offset, elements, groups);
+}
+
+int h3_gpu_diff_norm2_f32(h3_gpu *opaque, const h3_gpu_tensor *current,
+                          const h3_gpu_tensor *previous,
+                          h3_gpu_tensor *partials, uint32_t offset,
+                          uint32_t elements, uint32_t *groups) {
+    return h3_gpu_reduce_f32(GPU(opaque), @"h3_diff_norm2_f32", current,
+                             previous, partials, offset, elements, groups);
+}
+
+typedef struct { uint32_t offset; uint32_t elements; float delta; } heun_args;
+static int h3_gpu_require_bf16(H3GPU *gpu, const h3_gpu_tensor *tensor,
+                               size_t elements, NSString *label);
+
+
+int h3_gpu_heun_correct_f32(h3_gpu *opaque, h3_gpu_tensor *sample,
+                            size_t sample_offset,
+                            const h3_gpu_tensor *previous,
+                            const h3_gpu_tensor *v_previous,
+                            const h3_gpu_tensor *v_current,
+                            uint32_t elements, float delta) {
+    H3GPU *gpu = GPU(opaque);
+    if (!sample || TENSOR(sample).dtype != H3_GPU_F32 ||
+        !previous || TENSOR(previous).dtype != H3_GPU_F32 ||
+        sample_offset > TENSOR(sample).elements ||
+        elements > TENSOR(sample).elements - sample_offset ||
+        sample_offset > UINT32_MAX || elements > UINT32_MAX - sample_offset ||
+        !h3_gpu_require_elements(gpu, previous, elements,
+                                 @"heun previous sample") ||
+        !h3_gpu_require_bf16(gpu, v_previous, elements,
+                             @"heun previous velocity") ||
+        !h3_gpu_require_bf16(gpu, v_current, elements,
+                             @"heun current velocity")) return 0;
+    heun_args args = {(uint32_t)sample_offset, elements, delta};
+    return h3_gpu_dispatch_1d(gpu, @"h3_heun_correct_f32", elements,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(sample).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(previous).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(v_previous).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(v_current).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
         });
 }
 
@@ -1725,6 +1874,31 @@ int h3_gpu_scale_add_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         TENSOR(output).dtype != H3_GPU_F32) return 0;
     swiglu_args args = {rows, width};
     return h3_gpu_dispatch_2d(gpu, @"h3_scale_add_f32", width, rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(branch).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(scale).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+static int h3_gpu_require_bf16(H3GPU *gpu, const h3_gpu_tensor *tensor,
+                               size_t elements, NSString *label);
+
+int h3_gpu_scale_add_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                          const h3_gpu_tensor *residual,
+                          const h3_gpu_tensor *branch,
+                          const h3_gpu_tensor *scale, uint32_t rows,
+                          uint32_t width) {
+    H3GPU *gpu = GPU(opaque);
+    size_t count = (size_t)rows * width;
+    if (!h3_gpu_require_bf16(gpu, residual, count, @"scale-add residual") ||
+        !h3_gpu_require_bf16(gpu, branch, count, @"scale-add branch") ||
+        !h3_gpu_require_bf16(gpu, scale, width, @"scale-add scale") ||
+        !h3_gpu_require_bf16(gpu, output, count, @"scale-add output")) return 0;
+    swiglu_args args = {rows, width};
+    return h3_gpu_dispatch_2d(gpu, @"h3_scale_add_bf16", width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(branch).buffer offset:0 atIndex:1];
@@ -1786,6 +1960,39 @@ int h3_gpu_video_qkv_rope_f32(h3_gpu *opaque, h3_gpu_tensor *query,
         TENSOR(value).dtype != H3_GPU_F32 || rope_half * 2 > head_dim) return 0;
     qkv_args args = {sequence, heads, head_dim, rope_half, 0, epsilon};
     return h3_gpu_dispatch_3d(gpu, @"h3_video_qkv_rope_f32",
+        MTLSizeMake(head_dim, heads, sequence),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(qkv).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(rope_cos).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(rope_sin).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:5];
+            [encoder setBytes:&args length:sizeof(args) atIndex:6];
+        });
+}
+
+int h3_gpu_video_qkv_rope_bf16(h3_gpu *opaque, h3_gpu_tensor *query,
+                               h3_gpu_tensor *key, h3_gpu_tensor *value,
+                               const h3_gpu_tensor *qkv,
+                               const h3_gpu_tensor *rope_cos,
+                               const h3_gpu_tensor *rope_sin,
+                               uint32_t sequence, uint32_t heads,
+                               uint32_t head_dim, uint32_t rope_half,
+                               float epsilon) {
+    H3GPU *gpu = GPU(opaque);
+    size_t inner = (size_t)heads * head_dim;
+    size_t count = (size_t)sequence * inner;
+    size_t rope_count = (size_t)sequence * rope_half;
+    if (!h3_gpu_require_bf16(gpu, qkv, count * 3, @"video QKV") ||
+        !h3_gpu_require_bf16(gpu, rope_cos, rope_count, @"video RoPE cosine") ||
+        !h3_gpu_require_bf16(gpu, rope_sin, rope_count, @"video RoPE sine") ||
+        !h3_gpu_require_bf16(gpu, query, count, @"video query") ||
+        !h3_gpu_require_bf16(gpu, key, count, @"video key") ||
+        !h3_gpu_require_bf16(gpu, value, count, @"video value") ||
+        rope_half * 2 > head_dim) return 0;
+    qkv_args args = {sequence, heads, head_dim, rope_half, 0, epsilon};
+    return h3_gpu_dispatch_3d(gpu, @"h3_video_qkv_rope_bf16",
         MTLSizeMake(head_dim, heads, sequence),
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(qkv).buffer offset:0 atIndex:0];
@@ -2479,12 +2686,17 @@ static int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
     if (!linear) return 0;
     @autoreleasepool {
         MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
+        /* The decoder's activation tensors are persistent across tiles, so the
+         * feed wrappers can be cached on them too; H3_LINEAR_STABLE_FEEDS=0
+         * restores the per-call allocation for A/B. */
+        const char *stableFeeds = getenv("H3_LINEAR_STABLE_FEEDS");
+        int stable = !(stableFeeds && *stableFeeds && !strcmp(stableFeeds, "0"));
         MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, linear.inputShape, dataType, 0);
+            input, linear.inputShape, dataType, stable);
         MPSGraphTensorData *weight_data = h3_gpu_graph_data(
             weight, linear.weightShape, dataType, 1);
         MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, linear.outputShape, dataType, 0);
+            output, linear.outputShape, dataType, stable);
         NSMutableDictionary *feeds = [@{linear.input: input_data,
                                          linear.weight: weight_data} mutableCopy];
         if (bias) {
@@ -4105,6 +4317,51 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     return 1;
 }
 
+static int h3_gpu_mean_abs(h3_gpu *opaque, const h3_gpu_tensor *x,
+                           h3_gpu_tensor *partials, uint32_t offset,
+                           uint32_t elements, uint32_t *groups, int bf16) {
+    H3GPU *gpu = GPU(opaque);
+    uint32_t count = (elements + 2047u) / 2048u;
+    if (!elements || count > 8192 ||
+        !h3_gpu_require_elements(gpu, x, (size_t)offset + elements,
+                                 @"mean input") ||
+        (bf16 ? TENSOR(x).dtype != H3_GPU_BF16 : TENSOR(x).dtype != H3_GPU_F32) ||
+        !h3_gpu_require_f32(gpu, partials, count, @"mean partials") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
+        gpu, bf16 ? @"h3_mean_abs_bf16" : @"h3_mean_abs_f32");
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) return 0;
+    mean_args args = {offset, elements};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(x).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(partials).buffer offset:0 atIndex:1];
+        [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)count, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    if (groups) *groups = count;
+    return 1;
+}
+
+int h3_gpu_mean_abs_f32(h3_gpu *opaque, const h3_gpu_tensor *x,
+                        h3_gpu_tensor *partials, uint32_t offset,
+                        uint32_t elements, uint32_t *groups) {
+    return h3_gpu_mean_abs(opaque, x, partials, offset, elements, groups, 0);
+}
+
+int h3_gpu_mean_abs_bf16(h3_gpu *opaque, const h3_gpu_tensor *x,
+                         h3_gpu_tensor *partials, uint32_t offset,
+                         uint32_t elements, uint32_t *groups) {
+    return h3_gpu_mean_abs(opaque, x, partials, offset, elements, groups, 1);
+}
+
 int h3_gpu_swiglu_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                        const h3_gpu_tensor *fused, uint32_t rows,
                        uint32_t width) {
@@ -4494,6 +4751,68 @@ int h3_gpu_token_pool_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
+int h3_gpu_token_gather_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                             const h3_gpu_tensor *reduced,
+                             const h3_gpu_tensor *parents, uint32_t rows,
+                             uint32_t width) {
+    H3GPU *gpu = GPU(opaque);
+    size_t elements = (size_t)rows * width;
+    if (!rows || !width || elements > UINT32_MAX ||
+        !h3_gpu_require_bf16(gpu, reduced, elements,
+                             @"token gather reduced") ||
+        !h3_gpu_require_bf16(gpu, output, elements, @"token gather output") ||
+        !h3_gpu_require_elements(gpu, parents, rows, @"token gather parents") ||
+        TENSOR(parents).dtype != H3_GPU_U32) return 0;
+    typedef struct { uint32_t rows, width; } token_gather_args;
+    token_gather_args args = { rows, width };
+    return h3_gpu_dispatch_2d(gpu, @"h3_token_gather_bf16", width, rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(reduced).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(parents).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        });
+}
+
+int h3_gpu_token_pool_avg_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                               const h3_gpu_tensor *input,
+                               const h3_gpu_tensor *pairs,
+                               uint32_t input_rows, uint32_t rows,
+                               uint32_t width, uint32_t head_dim,
+                               int head_major) {
+    H3GPU *gpu = GPU(opaque);
+    size_t elements = (size_t)rows * width;
+    size_t input_elements = (size_t)input_rows * width;
+    if (!input_rows || !rows || rows > input_rows || !width ||
+        (head_major && (!head_dim || head_dim > width ||
+                        width % head_dim)) ||
+        elements > UINT32_MAX || input_elements > UINT32_MAX ||
+        !h3_gpu_require_bf16(gpu, input, input_elements,
+                             @"token pool avg input") ||
+        !h3_gpu_require_bf16(gpu, output, elements,
+                             @"token pool avg output") ||
+        !h3_gpu_require_elements(gpu, pairs, (size_t)rows * 2,
+                                 @"token pool avg pairs") ||
+        TENSOR(pairs).dtype != H3_GPU_U32) return 0;
+    typedef struct {
+        uint32_t rows, width, input_rows, head_dim, head_major;
+    } token_pool_avg_args;
+    token_pool_avg_args args = {
+        rows, width, input_rows, head_dim, head_major != 0
+    };
+    return h3_gpu_dispatch_2d(gpu, @"h3_token_pool_avg_bf16", width, rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(pairs).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        });
+}
+
+int h3_gpu_head_major_attention_inputs(h3_gpu *opaque) {
+    return GPU(opaque).headMajorSDPAInputs ? 1 : 0;
+}
+
 int h3_gpu_token_pool_adaln_bf16(
                            h3_gpu *opaque, h3_gpu_tensor *residual,
                            h3_gpu_tensor *output,
@@ -4772,6 +5091,28 @@ int h3_gpu_euler_bf16(h3_gpu *opaque, h3_gpu_tensor *sample,
             [encoder setBuffer:TENSOR(sample).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(last).buffer offset:0 atIndex:1];
             [encoder setBuffer:TENSOR(previous).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        });
+}
+
+int h3_gpu_renoise_bf16(h3_gpu *opaque, h3_gpu_tensor *sample,
+                        size_t sample_offset, const h3_gpu_tensor *velocity,
+                        const h3_gpu_tensor *noise, uint32_t elements,
+                        float sigma, float sigma_next) {
+    H3GPU *gpu = GPU(opaque);
+    if (!sample || TENSOR(sample).dtype != H3_GPU_F32 ||
+        sample_offset > TENSOR(sample).elements ||
+        elements > TENSOR(sample).elements - sample_offset ||
+        sample_offset > UINT32_MAX || elements > UINT32_MAX - sample_offset ||
+        !noise || TENSOR(noise).dtype != H3_GPU_F32 ||
+        TENSOR(noise).elements < elements ||
+        !h3_gpu_require_bf16(gpu, velocity, elements, @"Renoise velocity")) return 0;
+    renoise_args args = {(uint32_t)sample_offset, elements, sigma, sigma_next};
+    return h3_gpu_dispatch_1d(gpu, @"h3_renoise_bf16", elements,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(sample).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(velocity).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(noise).buffer offset:0 atIndex:2];
             [encoder setBytes:&args length:sizeof(args) atIndex:3];
         });
 }

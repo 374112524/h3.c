@@ -149,7 +149,175 @@ static h3_gpu_tensor *f2(audio_context *audio, const char *name,
                          uint64_t rows, uint64_t columns, char *error,
                          size_t error_size) {
     uint64_t shape[] = {rows, columns};
-    return load_f32(audio, name, 2, shape, error, error_size);
+    h3_gpu_tensor *tensor = load_f32(audio, name, 2, shape, error, error_size);
+    if (!tensor ||
+        !quantize_weight(tensor, rows, columns, error, error_size)) {
+        h3_gpu_tensor_free(tensor);
+        return NULL;
+    }
+    return tensor;
+}
+
+/* Weight-precision screening (H3_AUDIO_WEIGHT_MODE=f32|bf16|int8, default
+ * f32). Two injection mechanisms, both isolating storage error while compute
+ * stays F32:
+ *  - CPU-loaded tensors (biases, norms, linears, plain convs, filters) are
+ *    rounded on the host right after load.
+ *  - Weight-normalized convs store vector/magnitude in the checkpoint; the
+ *    effective weight is computed by h3_gpu_weight_norm_f32 on the GPU, so it
+ *    is rounded by h3_gpu_weight_*_round_f32 kernels encoded directly after
+ *    the normalization in the same command buffer (in-order execution makes
+ *    the read-after-write safe without an extra submit).
+ * BF16 rounds every tensor; int8 applies per-row (per output channel)
+ * symmetric quantization to weight matrices and leaves 1-D tensors at F32. */
+typedef enum {
+    WEIGHT_MODE_F32 = 0,
+    WEIGHT_MODE_BF16,
+    WEIGHT_MODE_INT8
+} weight_mode;
+
+/* Debug isolation for the screening: H3_AUDIO_WEIGHT_SCOPE=host|gpu|all
+ * (default all) restricts rounding to the host-loaded tensors or to the
+ * GPU-computed weight-normalized convs. */
+typedef enum {
+    WEIGHT_SCOPE_ALL = 0,
+    WEIGHT_SCOPE_HOST,
+    WEIGHT_SCOPE_GPU,
+    WEIGHT_SCOPE_ACT,
+    WEIGHT_SCOPE_FILTERS
+} weight_scope;
+
+static weight_scope configured_weight_scope(void) {
+    static weight_scope cached = WEIGHT_SCOPE_ALL;
+    static int initialized = 0;
+    if (!initialized) {
+        initialized = 1;
+        const char *text = getenv("H3_AUDIO_WEIGHT_SCOPE");
+        if (text && *text) {
+            if (strcmp(text, "host") == 0) cached = WEIGHT_SCOPE_HOST;
+            else if (strcmp(text, "gpu") == 0) cached = WEIGHT_SCOPE_GPU;
+            else if (strcmp(text, "act") == 0) cached = WEIGHT_SCOPE_ACT;
+            else if (strcmp(text, "filters") == 0)
+                cached = WEIGHT_SCOPE_FILTERS;
+            else if (strcmp(text, "all") != 0)
+                fprintf(stderr, "h3_audio_vae: ignoring unknown "
+                             "H3_AUDIO_WEIGHT_SCOPE '%s'\n", text);
+        }
+    }
+    return cached;
+}
+
+static weight_mode configured_weight_mode(void) {
+    static weight_mode cached = WEIGHT_MODE_F32;
+    static int initialized = 0;
+    if (!initialized) {
+        initialized = 1;
+        const char *text = getenv("H3_AUDIO_WEIGHT_MODE");
+        if (text && *text && strcmp(text, "f32") != 0) {
+            if (strcmp(text, "bf16") == 0) cached = WEIGHT_MODE_BF16;
+            else if (strcmp(text, "int8") == 0) cached = WEIGHT_MODE_INT8;
+            else fprintf(stderr, "h3_audio_vae: ignoring unknown "
+                         "H3_AUDIO_WEIGHT_MODE '%s'\n", text);
+        }
+    }
+    return cached;
+}
+
+static float round_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    uint32_t upper = bits & 0xFFFF0000u;
+    uint32_t lower = bits & 0x0000FFFFu;
+    if (lower > 0x8000u || (lower == 0x8000u && (upper & 0x00010000u)))
+        upper += 0x00010000u;
+    float result;
+    memcpy(&result, &upper, sizeof(result));
+    return result;
+}
+
+/* Rounds a CPU-loaded tensor (rows x columns, row-major) in place. Pass
+ * columns == 1 for flat tensors: BF16 still rounds them, int8 leaves them at
+ * F32. force bypasses the scope guard (used by the ACT isolation scope).
+ * Returns 0 on failure. */
+static int quantize_weight_forced(h3_gpu_tensor *tensor, uint64_t rows,
+                                  uint64_t columns, int force, char *error,
+                                  size_t error_size) {
+    weight_mode mode = configured_weight_mode();
+    weight_scope scope = configured_weight_scope();
+    if (!tensor || mode == WEIGHT_MODE_F32) return 1;
+    if (!force && (scope == WEIGHT_SCOPE_GPU || scope == WEIGHT_SCOPE_ACT ||
+                   scope == WEIGHT_SCOPE_FILTERS)) return 1;
+    size_t count = (size_t)rows * (size_t)columns;
+    float *values = malloc(count * sizeof(*values));
+    if (!values) {
+        fail(error, error_size, "out of memory quantizing AudioVAE weights");
+        return 0;
+    }
+    if (!h3_gpu_tensor_read_f32(tensor, values, count)) {
+        free(values);
+        fail(error, error_size, "cannot read AudioVAE weights for "
+             "quantization");
+        return 0;
+    }
+    if (getenv("H3_AUDIO_WEIGHT_TRACE"))
+        fprintf(stderr, "trace: quantize %s tensor=%p rows=%llu cols=%llu "
+                "first=%.9g\n", force ? "forced" : "hook",
+                (void *)tensor, (unsigned long long)rows,
+                (unsigned long long)columns, values[0]);
+    if (mode == WEIGHT_MODE_BF16) {
+        for (size_t index = 0; index < count; index++)
+            values[index] = round_bf16(values[index]);
+    } else if (columns > 1) {
+        for (uint64_t row = 0; row < rows; row++) {
+            float *line = values + (size_t)row * (size_t)columns;
+            float amax = 0.0f;
+            for (uint64_t column = 0; column < columns; column++) {
+                float magnitude = fabsf(line[column]);
+                if (magnitude > amax) amax = magnitude;
+            }
+            float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+            float inverse = 1.0f / scale;
+            for (uint64_t column = 0; column < columns; column++) {
+                float rounded = roundf(line[column] * inverse);
+                if (rounded > 127.0f) rounded = 127.0f;
+                if (rounded < -127.0f) rounded = -127.0f;
+                line[column] = rounded * scale;
+            }
+        }
+    }
+    int ok = h3_gpu_tensor_write_f32(tensor, values, count);
+    free(values);
+    if (!ok) {
+        fail(error, error_size, "cannot write quantized AudioVAE weights");
+        return 0;
+    }
+    return 1;
+}
+
+static int quantize_weight(h3_gpu_tensor *tensor, uint64_t rows,
+                           uint64_t columns, char *error,
+                           size_t error_size) {
+    return quantize_weight_forced(tensor, rows, columns, 0, error, error_size);
+}
+
+/* Rounds the effective weight of a weight-normalized conv on the GPU. Must be
+ * called inside the command buffer that computed conv->weight. */
+static int quantize_normalized_conv(audio_context *audio, audio_conv *conv,
+                                    uint32_t outer, uint32_t inner,
+                                    char *error, size_t error_size) {
+    weight_mode mode = configured_weight_mode();
+    weight_scope scope = configured_weight_scope();
+    if (mode == WEIGHT_MODE_F32 || scope == WEIGHT_SCOPE_HOST ||
+        scope == WEIGHT_SCOPE_ACT || scope == WEIGHT_SCOPE_FILTERS) return 1;
+    int ok = mode == WEIGHT_MODE_BF16 ?
+        h3_gpu_weight_bf16_round_f32(audio->gpu, conv->weight,
+                                     (uint32_t)((size_t)outer * inner)) :
+        h3_gpu_weight_int8_round_f32(audio->gpu, conv->weight, outer, inner);
+    if (ok && getenv("H3_AUDIO_WEIGHT_TRACE"))
+        fprintf(stderr, "trace: quantize gpu conv weight=%p rows=%u cols=%u\n",
+                (void *)conv->weight, outer, inner);
+    return gpu_op(audio, ok, error, error_size,
+                  "AudioVAE weight-precision rounding");
 }
 
 static int load_plain_conv(audio_context *audio, audio_conv *conv,
@@ -245,7 +413,17 @@ static int load_activation(audio_context *audio,
     if (!activation->alpha) return 0;
     snprintf(name, sizeof(name), "%s.act.beta", prefix);
     activation->beta = f1(audio, name, channels, error, error_size);
-    return activation->beta != NULL;
+    if (!activation->beta) return 0;
+    if (configured_weight_mode() != WEIGHT_MODE_F32 &&
+        configured_weight_scope() == WEIGHT_SCOPE_ACT) {
+        /* Re-round the just-loaded parameters: the f1 hook skipped them for
+         * every scope except ALL/HOST, so force them here. */
+        if (!quantize_weight_forced(activation->alpha, channels, 1, 1, error,
+                                    error_size) ||
+            !quantize_weight_forced(activation->beta, channels, 1, 1, error,
+                                    error_size)) return 0;
+    }
+    return 1;
 }
 
 static int load_filters(audio_context *audio, char *error,
@@ -256,7 +434,18 @@ static int load_filters(audio_context *audio, char *error,
     audio->downsample_filter = f3(
         audio, "decoder.activation_post.downsample.lowpass.filter", 1, 1,
         FILTER_SIZE, error, error_size);
-    return audio->upsample_filter && audio->downsample_filter;
+    if (configured_weight_mode() != WEIGHT_MODE_F32 &&
+        configured_weight_scope() == WEIGHT_SCOPE_FILTERS) {
+        if (!quantize_weight_forced(audio->upsample_filter, 1, FILTER_SIZE, 1,
+                                    error, error_size) ||
+            !quantize_weight_forced(audio->downsample_filter, 1, FILTER_SIZE,
+                                    1, error, error_size)) return 0;
+    }
+    return audio->upsample_filter && audio->downsample_filter &&
+           quantize_weight(audio->upsample_filter, 1, FILTER_SIZE, error,
+                          error_size) &&
+           quantize_weight(audio->downsample_filter, 1, FILTER_SIZE, error,
+                          error_size);
 }
 
 static int parse_float_array(const char *json, const char *key, float *values,
