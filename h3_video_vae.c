@@ -3,12 +3,14 @@
 #include "h3_weights.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum {
     LATENT_CHANNELS = 24,
@@ -1564,7 +1566,8 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
     decoder->latent_h = latent_height;
     decoder->latent_w = latent_width;
     int tile_pixels = configured_tile_pixels(
-        latent_height * SPATIAL_RATIO, latent_width * SPATIAL_RATIO);
+        weight_directory, latent_height * SPATIAL_RATIO,
+        latent_width * SPATIAL_RATIO);
     int ok = load_latent_normalization(
         weight_directory, decoder->latent_mean, decoder->latent_std,
         error, error_size) &&
@@ -1848,7 +1851,8 @@ int h3_video_vae_decode(const char *weight_directory,
     if (!load_latent_normalization(weight_directory, latent_mean, latent_std,
                                    error, error_size)) return 0;
     int tile_pixels = configured_tile_pixels(
-        latent_height * SPATIAL_RATIO, latent_width * SPATIAL_RATIO);
+        weight_directory, latent_height * SPATIAL_RATIO,
+        latent_width * SPATIAL_RATIO);
     if (latent_time == 2 &&
         (latent_height > TILE_PIXELS / SPATIAL_RATIO ||
          latent_width > TILE_PIXELS / SPATIAL_RATIO)) {
