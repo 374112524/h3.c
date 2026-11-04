@@ -473,6 +473,31 @@ the BF16 weight in place, so it costs one read and one write of the target
 matrix. In `--ssd-streaming` mode the merge repeats with every streamed layer
 read, which is the price of keeping only two block slots in memory.
 
+### 11. Drive it from a browser
+
+`python3 tools/web/h3_web.py` serves a one-page console on
+`http://127.0.0.1:8631` that exposes every option and env knob this README
+documents. It binds loopback only, runs `./h3` as a child process (one job at a
+time, because the GPU is not shared), and keeps all of its data outside the
+repository under `~/.h3-console`: logs, videos, history, custom presets.
+
+The form is rendered from the same table the server uses to build argv and env,
+so the command line in the preview is the command line that runs - copy it out
+and the terminal gets the identical job. Progress, per-phase timings, the output
+md5 and the `H3_PROFILE` lines come back from the job log. The presets are the
+measured recipes: the anchor regression (512x512/22f/4 steps, 84 s, which
+compares its md5 against the recorded anchor and prints 一致 or 不符), Pika Flex
+six steps at 768p, the 4-step 480p review draft (which also dumps the pass-1
+latent), the two-step 768p tail, and TaoMate three steps.
+
+Reference media, LoRA and latent paths are browsable inside the repo,
+`~/models`, `~/.h3-console`, Desktop, Downloads and Movies only; nothing reads
+outside those. `--port` and `--repo` move the listener, `H3_MODEL_ROOT` and
+`H3_CONSOLE_HOME` move the defaults. Terminal-only flags (`--show`, `--zoom`)
+are deliberately not exposed. The engine is untouched - it receives the same
+flags it already accepts; verified by running the anchor preset through the
+console, which reproduced `2047c792433a29fdc3b424c26e4d53fe` in 80.4 s.
+
 ## Tests and runtime requirements
 
 ```sh

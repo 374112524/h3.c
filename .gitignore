@@ -32,3 +32,4 @@ h3_semantic_vae_test
 libh3.a
 .DS_Store
 .workbuddy-ai/
+__pycache__/
