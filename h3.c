@@ -1415,14 +1415,21 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         goto cleanup;
     }
     prepared_key = h3_prepared_key(
-        conditioning_key, params, render_width, render_height);
+        conditioning_key, params, render_width, render_height, steps,
+        schedule_shift, audio_schedule_shift, sampler);
     if (!prepared_key) {
         h3_set_error(ctx, "out of memory constructing prepared-model cache key");
         goto cleanup;
     }
+    /* The decoder caches its weights in the requested compute mode. */
+    const char *vae_env = getenv("H3_VAE_COMPUTE_MODE");
+    const char *decoder_mode = vae_env && !strcmp(vae_env, "bf16") ?
+        "bf16" : "f32";
     h3_key decoder_cache_key = {0};
-    if (!h3_key_append(&decoder_cache_key, "%s|%dx%d", vae_path,
-                       latent_h, latent_w)) {
+    if (!h3_key_append(&decoder_cache_key, "%s|%dx%d|compute=%s", vae_path,
+                       latent_h, latent_w, decoder_mode) ||
+        !h3_structure_key(&decoder_cache_key)) {
+        free(decoder_cache_key.text);
         h3_set_error(ctx, "out of memory constructing decoder cache key");
         goto cleanup;
     }
@@ -1942,9 +1949,20 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         goto cleanup;
     }
     h3_sigma_schedule sigmas;
-    if (!h3_serving_schedule_build(params->steps, &sigmas)) {
+    if (!h3_serving_schedule_build_knots(steps, schedule_shift,
+                                         audio_schedule_shift,
+                                         has_knots ? knot_grid : NULL,
+                                         &sigmas)) {
         h3_set_error(ctx, "cannot construct the requested sigma schedule");
         goto cleanup;
+    }
+    /* Zeroing the audio grid makes every Euler delta zero, so a dumped audio
+     * stream survives the second pass untouched and the dialogue recorded by
+     * the first pass cannot drift. */
+    const char *frozen_audio = getenv("H3_AUDIO_FROZEN");
+    if (frozen_audio && *frozen_audio && strcmp(frozen_audio, "0")) {
+        for (int index = 0; index <= steps; index++) sigmas.audio[index] = 0.0f;
+        fprintf(stderr, "h3: audio stream frozen at the dumped latent\n");
     }
     float spatial_rope_scale = !params->use_reference_rope &&
         render_width == 256 && render_height == 256 ? 0.5f : 1.0f;
@@ -2063,6 +2081,15 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     h3_rng_seed(&audio_rng, params->seed);
     h3_rng_fill_normal(&video_rng, video, video_count);
     h3_rng_fill_normal(&audio_rng, audio, audio_count);
+    /* The stochastic solver needs the run seed to redraw noise per step. */
+    h3_dit_set_seed(dit, params->seed);
+    if (params->init_latent && !h3_seed_from_dump(
+            dit, params, sigmas.video[0], sigmas.audio[0], vae_path,
+            h3_vae_progress_bridge, &progress, video, video_count,
+            audio, audio_count, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
     if (!h3_dit_denoise_euler_preview(
             dit, video, audio, params->denoise_reuse,
             h3_dit_progress_bridge, &progress,

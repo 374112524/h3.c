@@ -136,6 +136,8 @@ int h3_schedule_build(int steps, h3_sigma_schedule *schedule) {
     if (!schedule || steps < 1 || steps > H3_MAX_STEPS) return 0;
     memset(schedule, 0, sizeof(*schedule));
     schedule->steps = steps;
+    schedule->video_shift = (float)H3_VIDEO_SIGMA_SHIFT;
+    schedule->audio_shift = (float)H3_AUDIO_SIGMA_SHIFT;
     for (int index = 0; index < steps; index++) {
         schedule->video[index] = h3_shifted_sigma(
             index, steps, (float)H3_VIDEO_SIGMA_SHIFT);
@@ -147,21 +149,88 @@ int h3_schedule_build(int steps, h3_sigma_schedule *schedule) {
     return 1;
 }
 
-int h3_serving_schedule_build(int evaluations, h3_sigma_schedule *schedule) {
-    if (!schedule || evaluations < 2 || evaluations > H3_MAX_STEPS) return 0;
+/* Fill a serving schedule from either the released linear base grid or an
+ * explicit knot grid given in timestep units. */
+static int serving_schedule_fill(int evaluations, float video_shift,
+                                 float audio_shift, const float *knots,
+                                 h3_sigma_schedule *schedule) {
+    /* One evaluation is legal only on an explicit knot grid: that is the
+     * refinement pass jumping a re-noised dump straight to the clean latent. */
+    if (!schedule || evaluations < (knots ? 1 : 2) ||
+        evaluations > H3_MAX_STEPS) return 0;
+    if (!(video_shift > 0.0f)) video_shift = (float)H3_VIDEO_SIGMA_SHIFT;
+    if (!(audio_shift > 0.0f)) audio_shift = (float)H3_AUDIO_SIGMA_SHIFT;
     memset(schedule, 0, sizeof(*schedule));
     schedule->steps = evaluations;
+    schedule->video_shift = video_shift;
+    schedule->audio_shift = audio_shift;
     float denominator = (float)evaluations;
     for (int index = 0; index <= evaluations; index++) {
-        float base = 1.0f - (float)index / denominator;
-        schedule->video[index] = (float)H3_VIDEO_SIGMA_SHIFT * base /
-            (1.0f + ((float)H3_VIDEO_SIGMA_SHIFT - 1.0f) * base);
-        schedule->audio[index] = (float)H3_AUDIO_SIGMA_SHIFT * base /
-            (1.0f + ((float)H3_AUDIO_SIGMA_SHIFT - 1.0f) * base);
+        float base = knots ? knots[index] / 1000.0f
+                           : 1.0f - (float)index / denominator;
+        schedule->video[index] = video_shift * base /
+            (1.0f + (video_shift - 1.0f) * base);
+        schedule->audio[index] = audio_shift * base /
+            (1.0f + (audio_shift - 1.0f) * base);
     }
-    schedule->video[evaluations] = 0.0f;
-    schedule->audio[evaluations] = 0.0f;
+    if (!knots) {
+        /* The released grid always ends on the clean latent; an explicit knot
+         * grid keeps whatever terminal sigma it declared. */
+        schedule->video[evaluations] = 0.0f;
+        schedule->audio[evaluations] = 0.0f;
+    }
     return 1;
+}
+
+int h3_serving_schedule_build_shift(int evaluations, float video_shift,
+                                     float audio_shift,
+                                     h3_sigma_schedule *schedule) {
+    return serving_schedule_fill(evaluations, video_shift, audio_shift,
+                                 NULL, schedule);
+}
+
+int h3_serving_schedule_build(int evaluations, h3_sigma_schedule *schedule) {
+    return serving_schedule_fill(evaluations, 0.0f, 0.0f, NULL, schedule);
+}
+
+/* Parse an explicit knot grid in released timestep units: 1000 is pure noise
+ * and 0 is the clean latent. The grid needs evaluations + 1 strictly
+ * descending entries, starting at 1000 and ending at 0. */
+int h3_schedule_parse_knots(const char *text, int evaluations, float *knots,
+                            size_t capacity) {
+    if (!text || !*text || !knots ||
+        capacity < (size_t)evaluations + 1u || evaluations < 1 ||
+        evaluations > H3_MAX_STEPS) return 0;
+    const char *cursor = text;
+    for (int index = 0;; index++) {
+        if (index > evaluations) return 0;
+        char *end = NULL;
+        double value = strtod(cursor, &end);
+        if (end == cursor || !isfinite(value) || value < 0.0 || value > 1000.0)
+            return 0;
+        /* The grid may start below pure noise (a re-noised dump) and may stop
+         * above zero (a partial pass that lifts a still-noisy sample into the
+         * next canvas). Both are validated by the caller, which is the only
+         * place that knows what the sample actually holds. */
+        if (index && (float)value >= knots[index - 1]) return 0;
+        knots[index] = (float)value;
+        while (*end == ' ' || *end == '\t') end++;
+        if (!*end) return index == evaluations ? 1 : 0;
+        if (*end != ',') return 0;
+        cursor = end + 1;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        if (!*cursor) return 0;
+    }
+}
+
+int h3_serving_schedule_build_knots(int evaluations, float video_shift,
+                                     float audio_shift, const float *knots,
+                                     h3_sigma_schedule *schedule) {
+    if (!knots)
+        return serving_schedule_fill(evaluations, video_shift, audio_shift,
+                                     NULL, schedule);
+    return serving_schedule_fill(evaluations, video_shift, audio_shift,
+                                 knots, schedule);
 }
 
 typedef struct {

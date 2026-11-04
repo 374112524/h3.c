@@ -118,6 +118,21 @@ double h3_time_shift_slope(double sigma, double from_shift, double to_shift);
 int h3_schedule_build(int steps, h3_sigma_schedule *schedule);
 /* Released linear base grid: evaluations model forwards plus terminal zero. */
 int h3_serving_schedule_build(int evaluations, h3_sigma_schedule *schedule);
+/* Serving schedule with explicit flow shifts. A shift of zero or less keeps
+ * the released checkpoint shifts. */
+int h3_serving_schedule_build_shift(int evaluations, float video_shift,
+                                     float audio_shift,
+                                     h3_sigma_schedule *schedule);
+/* Same schedule from an explicit knot grid in timestep units (see
+ * h3_schedule_parse_knots). A null grid keeps the released linear grid. */
+int h3_serving_schedule_build_knots(int evaluations, float video_shift,
+                                     float audio_shift, const float *knots,
+                                     h3_sigma_schedule *schedule);
+/* Validate and parse evaluations + 1 strictly descending timesteps. The first
+ * entry may sit below 1000 (a re-noised dump) and the last above 0 (a partial
+ * pass that hands a still-noisy sample on); the caller owns both rules. */
+int h3_schedule_parse_knots(const char *text, int evaluations, float *knots,
+                            size_t capacity);
 
 int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
                     char *error, size_t error_size);

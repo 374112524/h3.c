@@ -210,6 +210,23 @@ int h3_gpu_sdpa_f32(h3_gpu *gpu, h3_gpu_tensor *output,
 int h3_gpu_swiglu_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *fused, uint32_t rows,
                       uint32_t width);
+/* Heun PEC corrector: sample = previous + delta * 0.5 * (v_prev + v_now). */
+int h3_gpu_heun_correct_f32(h3_gpu *gpu, h3_gpu_tensor *sample,
+                            size_t sample_offset,
+                            const h3_gpu_tensor *previous,
+                            const h3_gpu_tensor *v_previous,
+                            const h3_gpu_tensor *v_current,
+                            uint32_t elements, float delta);
+/* Adaptive-skip metrics: squared norm of an F32 buffer, and squared norm of
+ * the difference of two F32 buffers, as per-threadgroup partials. The offset
+ * selects the slice that starts after any packed conditioning rows. */
+int h3_gpu_norm2_f32(h3_gpu *gpu, const h3_gpu_tensor *x,
+                     h3_gpu_tensor *partials, uint32_t offset,
+                     uint32_t elements, uint32_t *groups);
+int h3_gpu_diff_norm2_f32(h3_gpu *gpu, const h3_gpu_tensor *current,
+                          const h3_gpu_tensor *previous,
+                          h3_gpu_tensor *partials, uint32_t offset,
+                          uint32_t elements, uint32_t *groups);
 int h3_gpu_scale_add_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                          const h3_gpu_tensor *residual,
                          const h3_gpu_tensor *branch,

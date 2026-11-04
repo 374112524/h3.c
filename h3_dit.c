@@ -2576,9 +2576,14 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         step == h3_dit_schedule_steps(dit->schedule) - 1;
     int use_token_reduction = evaluate_core && dit->token_reduction &&
         !getenv("H3_DISABLE_TOKEN_REDUCTION");
+    unsigned early_steps = dit->token_reduction_early_steps;
+    /* The deeper early stack was tuned on 20-step runs; at <16 steps it
+     * otherwise covers the whole schedule and costs detail. Explicit
+     * H3_TOKEN_REDUCTION_EARLY still wins for experiments. */
+    if (dit->sigmas.steps < 16 && !getenv("H3_TOKEN_REDUCTION_EARLY"))
+        early_steps = 0;
     unsigned token_reduction_end =
-        dit->token_reduction_early_steps &&
-        (unsigned)step < dit->token_reduction_early_steps ?
+        early_steps && (unsigned)step < early_steps ?
             dit->token_reduction_early_end : dit->token_reduction_end;
     uint32_t hidden_elements = dit->sequence * HIDDEN;
     if (evaluate_core && dit->core_reuse_interval > 1)
@@ -2588,6 +2593,16 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         unsigned command_blocks = disable_command_split
             ? 0 : command_block_interval(dit);
         if (dit->ssd_streaming) command_blocks = 0;
+        /* Batched command buffers by default on M5 (see
+         * command_block_interval): the GPU runs one group of blocks while the
+         * CPU encodes the next. H3_DIT_CONTINUE_EVERY_BLOCK=1 restores one
+         * buffer per block. Streaming already submits one buffer per block,
+         * and a multi-step sampler window keeps one buffer open across
+         * evaluations, so the per-block continue is skipped in both cases. */
+        const char *continue_env = getenv("H3_DIT_CONTINUE_EVERY_BLOCK");
+        int continue_every_block = disable_command_split &&
+            !dit->ssd_streaming &&
+            !(continue_env && !strcmp(continue_env, "0"));
         unsigned completed_blocks = 0;
         int carried_attention_adaln = 0;
         int carried_attention_input_quantized = 0;
@@ -3024,6 +3039,9 @@ static int parse_reuse_steps(int steps, uint8_t *selected) {
 static int gpu_sampler_requested(const h3_dit *dit) {
     const char *cpu = getenv("H3_CPU_SAMPLER");
     if (cpu && *cpu && strcmp(cpu, "0")) return 0;
+    /* Renoise only exists on the GPU sampler; forcing it here beats the
+     * per-device default rather than silently falling back to Euler. */
+    if (dit->renoise_sampler) return 1;
     const char *value = getenv("H3_GPU_SAMPLER");
     if (value) return *value && strcmp(value, "0");
     return h3_gpu_is_m5(dit->gpu);
@@ -3036,6 +3054,15 @@ static unsigned gpu_sampler_window(void) {
     long parsed = strtol(value, &end, 10);
     return end != value && !*end && parsed >= 0 && parsed <= H3_MAX_STEPS
         ? (unsigned)parsed : 1;
+}
+
+/* H3_SAMPLER=ab2 switches the serving Euler step to a second-order
+ * Adams-Bashforth update. It reuses the previous evaluation's velocity with
+ * the step-size-ratio weight, costs no extra model evaluations, and reduces
+ * the integration error that a plain Euler step accumulates. */
+static int multistep_sampler_enabled(void) {
+    const char *value = getenv("H3_SAMPLER");
+    return value && !strcmp(value, "ab2");
 }
 
 static int ensure_previous_velocities(h3_dit *dit, char *error,
@@ -3076,8 +3103,14 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
         fprintf(stderr, "h3: %s GPU reuse schedule has %d evaluations\n",
                 custom_count > 0 ? "custom" : "selected", selected_count);
     unsigned window = gpu_sampler_window();
-    int disable_command_split = window == 1 &&
-                                getenv("H3_DIT_COMMAND_BLOCKS") == NULL;
+    /* Batched command buffers (see command_block_interval) are the default on
+     * M5. H3_DIT_CONTINUE_EVERY_BLOCK=1 restores one buffer per block; other
+     * GPUs keep the per-block default. A multi-step sampler window keeps one
+     * buffer open across evaluations, so per-block continues are skipped. */
+    const char *continue_env = getenv("H3_DIT_CONTINUE_EVERY_BLOCK");
+    int per_block_command = !h3_gpu_is_m5(dit->gpu) ||
+        (continue_env && *continue_env && strcmp(continue_env, "0") != 0);
+    int disable_command_split = window == 1 && per_block_command;
     if (getenv("H3_PROFILE"))
         fprintf(stderr, "h3: GPU sampler encode window is %s; internal split "
                 "%s\n", window ? "bounded" : "unbounded",
@@ -3087,10 +3120,41 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
     size_t audio_count = (size_t)dit->audio_rows * AUDIO_CHANNELS;
     size_t video_offset = (size_t)dit->video_condition_rows * VIDEO_PATCH;
     size_t audio_offset = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+    int ab2 = multistep_sampler_enabled() && reuse_interval == 1;
+    int step_cache = 0;
+    float step_cache_threshold = 0.0f;
+    const char *sc_env = getenv("H3_STEP_CACHE");
+    if (sc_env && *sc_env && reuse_interval == 1) {
+        float parsed_sc = strtof(sc_env, NULL);
+        if (parsed_sc > 0.0f && parsed_sc < 1.0f) {
+            step_cache = 1;
+            step_cache_threshold = parsed_sc;
+        }
+    }
+    if (step_cache) ab2 = 0;
+    int skip_cache = dit->skip_cache_sampler && reuse_interval == 1;
+    if (skip_cache) step_cache = 0;
+    int heun = dit->heun_sampler && reuse_interval == 1;
+    if (heun) { ab2 = 0; step_cache = 0; }
+    /* Renoise replaces the whole update, so every other multistep or caching
+     * solver stands down while it is active. */
+    /* A schedule that stops above zero is a partial pass handing its sample to
+     * another canvas: the handoff is the clean endpoint the model predicts at the
+     * transition, because interpolating a noisy state corrupts the noise field
+     * and projecting after a renoise step counts the fresh noise twice. */
+    int partial_pass = dit->sigmas.video[dit->sigmas.steps] > 0.0f ||
+                       dit->sigmas.audio[dit->sigmas.steps] > 0.0f;
+    int renoise = dit->renoise_sampler && reuse_interval == 1;
+    if (renoise) {
+        ab2 = 0; step_cache = 0; skip_cache = 0; heun = 0;
+        /* Re-seeded per run so the same seed repeats the same trajectory. */
+        h3_rng_seed(&dit->renoise_video_rng, dit->run_seed);
+        h3_rng_seed(&dit->renoise_audio_rng, dit->run_seed);
+    }
     if (video_count > UINT32_MAX || audio_count > UINT32_MAX ||
         video_offset > UINT32_MAX - video_count ||
         audio_offset > UINT32_MAX - audio_count ||
-        (reuse_interval > 1 &&
+        ((reuse_interval > 1 || ab2 || step_cache || heun || skip_cache) &&
          !ensure_previous_velocities(dit, error, error_size))) return 0;
 
     float *video_rows = malloc(video_count * sizeof(*video_rows));
@@ -3115,6 +3179,27 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
     int previous_evaluated = -1;
     unsigned pending_evaluations = 0;
     int command_active = 0;
+    int skip_valid = 0;
+    double skip_ratio = 0.0;
+    int skip_consecutive = 0;
+    unsigned skip_skips = 0;
+    uint32_t skip_groups_a = 0, skip_groups_b = 0;
+    int heun_prev_valid = 0;
+    int cache_valid = 0;
+    int cache_consecutive = 0;
+    double cache_accumulated = 0.0;
+    unsigned cache_skips = 0;
+    double cache_vmag = 0.0, cache_xmag = 0.0;
+    unsigned cache_warmup = (unsigned)dit->sigmas.steps * 2u / 30u;
+    if (cache_warmup < 1) cache_warmup = 1;
+    if (cache_warmup > 2) cache_warmup = 2;
+    const char *cache_warm_env = getenv("H3_STEP_CACHE_WARMUP");
+    if (cache_warm_env && *cache_warm_env) {
+        long parsed_warm = strtol(cache_warm_env, NULL, 10);
+        if (parsed_warm >= 0 && parsed_warm < dit->sigmas.steps)
+            cache_warmup = (unsigned)parsed_warm;
+    }
+    uint32_t partial_groups_x = 0, partial_groups_v = 0;
     for (int step = 0; step < dit->sigmas.steps && ok; step++) {
         report(progress, progress_opaque, "denoise enqueue", step,
                dit->sigmas.steps);
@@ -3124,9 +3209,43 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
             command_active = ok;
         }
         if (!ok) break;
-        int evaluate = selected[step];
+        float video_delta = dit->sigmas.video[step] -
+                            dit->sigmas.video[step + 1];
+        float audio_delta = dit->sigmas.audio[step] -
+                            dit->sigmas.audio[step + 1];
+        /* TeaCache-style gate: reuse the cached velocity while the
+         * accumulated relative sample move stays under the threshold. */
+        int skip = 0;
+        if (step_cache && cache_valid && (unsigned)step >= cache_warmup &&
+            step + 1 < dit->sigmas.steps && cache_consecutive < 2) {
+            double relative = fabs((double)video_delta) * cache_vmag /
+                              fmax(cache_xmag, 1e-8);
+            if (cache_accumulated + relative < (double)step_cache_threshold) {
+                cache_accumulated += relative;
+                cache_consecutive++;
+                cache_skips++;
+                skip = 1;
+            }
+        }
+        if (!skip && skip_cache && skip_valid &&
+            (unsigned)step >= dit->skip_cache_warmup &&
+            (unsigned)step + dit->skip_cache_tail < (unsigned)dit->sigmas.steps &&
+            skip_consecutive < 2 &&
+            skip_ratio < (double)dit->skip_cache_threshold) {
+            skip = 1;
+            skip_consecutive++;
+            skip_skips++;
+        } else if (skip_cache && !skip) {
+            skip_consecutive = 0;
+        }
+        int evaluate = selected[step] && !skip;
+        if (skip_cache && ok)
+            ok = gpu_op(dit, h3_gpu_copy_f32(
+                    dit->gpu, dit->skip_prev_x, 0, dit->video_input,
+                    video_offset, video_count), error, error_size,
+                    "save adaptive-skip previous sample");
         if (evaluate) {
-            if (last_evaluated >= 0 && reuse_interval > 1) {
+            if (last_evaluated >= 0 && (reuse_interval > 1 || ab2)) {
                 ok = gpu_op(dit, h3_gpu_copy_bf16(
                     dit->gpu, dit->previous_video_velocity, 0,
                     dit->video_output_bf16, 0, video_count),
@@ -3359,6 +3478,48 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
             if (ok && finish) {
                 command_active = 0;
                 pending_evaluations = 0;
+                finished = 1;
+            }
+        }
+        if (ok && skip_cache && finished) {
+            float norm_prev = 0.0f, norm_diff = 0.0f;
+            if (skip_groups_a &&
+                h3_gpu_tensor_read_f32(dit->skip_partials_a, dit->skip_host_a,
+                                       skip_groups_a) &&
+                skip_groups_b &&
+                h3_gpu_tensor_read_f32(dit->skip_partials_b, dit->skip_host_b,
+                                       skip_groups_b)) {
+                for (uint32_t g = 0; g < skip_groups_a; g++)
+                    norm_prev += dit->skip_host_a[g];
+                for (uint32_t g = 0; g < skip_groups_b; g++)
+                    norm_diff += dit->skip_host_b[g];
+                if (norm_prev > 0.0f) {
+                    skip_ratio = sqrt((double)norm_diff / (double)norm_prev);
+                    skip_valid = 1;
+                }
+                if (getenv("H3_PROFILE"))
+                    fprintf(stderr, "h3: skip step %d ratio %.5f "
+                            "(norm %.4g diff %.4g)\n", step, skip_ratio,
+                            norm_prev, norm_diff);
+            }
+        }
+        if (ok && step_cache && finished) {
+            float sum_x = 0.0f, sum_v = 0.0f;
+            if (partial_groups_x &&
+                h3_gpu_tensor_read_f32(dit->step_cache_partials_x,
+                                       dit->step_cache_host_x,
+                                       partial_groups_x) &&
+                partial_groups_v &&
+                h3_gpu_tensor_read_f32(dit->step_cache_partials_v,
+                                       dit->step_cache_host_v,
+                                       partial_groups_v)) {
+                for (uint32_t g = 0; g < partial_groups_x; g++)
+                    sum_x += dit->step_cache_host_x[g];
+                for (uint32_t g = 0; g < partial_groups_v; g++)
+                    sum_v += dit->step_cache_host_v[g];
+                cache_xmag = sum_x / (double)video_count;
+                cache_vmag = sum_v / (double)video_count;
+                cache_valid = 1;
             }
         }
         if (ok && preview) {
@@ -3381,6 +3542,12 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
         if (ok) report(progress, progress_opaque, "denoise enqueue", step + 1,
                        dit->sigmas.steps);
     }
+    if (skip_cache && getenv("H3_PROFILE"))
+        fprintf(stderr, "h3: adaptive skip cached %u of %d evaluations\n",
+                skip_skips, dit->sigmas.steps);
+    if (step_cache && getenv("H3_PROFILE"))
+        fprintf(stderr, "h3: step cache skipped %u of %d evaluations\n",
+                cache_skips, dit->sigmas.steps);
     if (ok && command_active)
         ok = gpu_op(dit, h3_gpu_submit(dit->gpu), error, error_size,
                     "submit GPU Euler denoise");
@@ -3444,7 +3611,10 @@ int h3_dit_denoise(h3_dit *dit, float *video_latent, float *audio_latent,
         float timestep = 1.0f - sigma;
         float sigma_from_timestep = 1.0f - timestep;
         float audio_slope = (float)h3_time_shift_slope(
-            sigma, H3_VIDEO_SIGMA_SHIFT, H3_AUDIO_SIGMA_SHIFT);
+            sigma, dit->sigmas.video_shift > 0.0f ?
+                dit->sigmas.video_shift : (float)H3_VIDEO_SIGMA_SHIFT,
+            dit->sigmas.audio_shift > 0.0f ?
+                dit->sigmas.audio_shift : (float)H3_AUDIO_SIGMA_SHIFT);
         if (ok) {
             for (size_t index = 0; index < video_count; index++)
                 video_denoised[index] = video_latent[index] +
@@ -3616,7 +3786,9 @@ int h3_dit_denoise_euler(h3_dit *dit, float *video_latent,
 
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;
-    int steps = h3_dit_schedule_steps(dit->schedule);
+    /* Everything whose size comes from the packed layout, the sequence or the
+     * sigma schedule. */
+    const int steps = h3_dit_schedule_steps(dit->schedule);
     if (dit->row_maps) for (int step = 0; step < steps; step++)
         h3_gpu_tensor_free(dit->row_maps[step]);
     if (dit->reduced_row_maps) for (int step = 0; step < steps; step++)
@@ -3655,8 +3827,31 @@ void h3_dit_free(h3_dit *dit) {
     FREE(core_input); FREE(core_residual);
     FREE(mod_attention); FREE(qkv); FREE(query); FREE(key); FREE(value);
     FREE(attention_heads); FREE(attention_output);
+    FREE(skip_prev_x); FREE(skip_cur_x);
+    FREE(skip_partials_a); FREE(skip_partials_b);
+    free(dit->skip_host_a); dit->skip_host_a = NULL;
+    free(dit->skip_host_b); dit->skip_host_b = NULL;
+    dit->skip_cache_sampler = 0;
+    FREE(heun_video_x); FREE(heun_audio_x);
+    dit->heun_sampler = 0;
+    FREE(renoise_video_noise); FREE(renoise_audio_noise);
+    free(dit->renoise_host_video); dit->renoise_host_video = NULL;
+    free(dit->renoise_host_audio); dit->renoise_host_audio = NULL;
+    dit->renoise_sampler = 0;
+    FREE(broadcast_cache);
+    free(dit->broadcast_valid); dit->broadcast_valid = NULL;
+    dit->broadcast_attention = 0;
+    dit->broadcast_k = 0;
+    FREE(step_cache_partials_x); FREE(step_cache_partials_v);
+    free(dit->step_cache_host_x); dit->step_cache_host_x = NULL;
+    free(dit->step_cache_host_v); dit->step_cache_host_v = NULL;
     FREE(token_pool_pairs); FREE(token_baseline_indices);
-    FREE(token_expand_parents); FREE(token_original); FREE(mod_mlp); FREE(fc1);
+    FREE(token_expand_parents); FREE(token_branch); FREE(token_key_pool);
+    FREE(token_value_pool); FREE(token_original);
+    dit->token_original_in_qkv = 0;
+    dit->token_original_offset = 0;
+    dit->token_baseline_offset = 0;
+    FREE(mod_mlp); FREE(fc1);
     FREE(activated); FREE(mlp_output); FREE(int8_activation);
     FREE(int8_activation_scales); FREE(final_audio_input);
     FREE(final_video_input); FREE(final_audio_inverse);

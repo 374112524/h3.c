@@ -117,6 +117,68 @@ static void test_schedule(void) {
     }
     CHECK(!h3_serving_schedule_build(1, &schedule));
     CHECK(!h3_serving_schedule_build(H3_MAX_STEPS + 1, &schedule));
+
+    /* An explicit knot grid maps each timestep through the same shifts. */
+    float knots[H3_MAX_STEPS + 1];
+    CHECK(h3_schedule_parse_knots("1000,750,500,250,100,40,0", 6, knots,
+                                  H3_MAX_STEPS + 1));
+    CHECK(h3_serving_schedule_build_knots(6, 12.0f, 3.0f, knots, &schedule));
+    CHECK(schedule.video[0] == 1.0f && schedule.audio[0] == 1.0f);
+    CHECK(close_enough(schedule.video[1],
+        12.0f * 0.75f / (1.0f + 11.0f * 0.75f), 1e-7));
+    CHECK(close_enough(schedule.audio[1],
+        3.0f * 0.75f / (1.0f + 2.0f * 0.75f), 1e-7));
+    CHECK(schedule.video[6] == 0.0f && schedule.audio[6] == 0.0f);
+    for (int index = 0; index < schedule.steps; index++)
+        CHECK(schedule.video[index] > schedule.video[index + 1]);
+
+    /* A null grid is the released linear path, value for value. */
+    h3_sigma_schedule linear;
+    CHECK(h3_serving_schedule_build_knots(6, 12.0f, 3.0f, NULL, &schedule));
+    CHECK(h3_serving_schedule_build_shift(6, 12.0f, 3.0f, &linear));
+    int identical = 1;
+    for (int index = 0; index <= 6; index++)
+        if (schedule.video[index] != linear.video[index] ||
+            schedule.audio[index] != linear.audio[index]) identical = 0;
+    CHECK(identical);
+
+    CHECK(!h3_schedule_parse_knots("1000,750,500,250,100,40", 6, knots,
+                                   H3_MAX_STEPS + 1));
+    CHECK(!h3_schedule_parse_knots("1000,750,500,250,100,40,0,1", 6, knots,
+                                   H3_MAX_STEPS + 1));
+    CHECK(!h3_schedule_parse_knots("1000,750,800,250,100,40,0", 6, knots,
+                                   H3_MAX_STEPS + 1));
+    /* A grid may stop above zero: that is a partial pass handing a still
+     * noisy sample to the next canvas, and the schedule keeps that sigma. */
+    CHECK(h3_schedule_parse_knots("1000,750,500,250,100", 4, knots,
+                                  H3_MAX_STEPS + 1));
+    CHECK(h3_serving_schedule_build_knots(4, 12.0f, 3.0f, knots, &schedule));
+    CHECK(close_enough(schedule.video[4],
+        12.0f * 0.1f / (1.0f + 11.0f * 0.1f), 1e-7));
+    CHECK(close_enough(schedule.audio[4],
+        3.0f * 0.1f / (1.0f + 2.0f * 0.1f), 1e-7));
+    CHECK(!h3_schedule_parse_knots("1000,750,500,250,100,40,60", 6, knots,
+                                   H3_MAX_STEPS + 1));
+    /* A grid may start below pure noise: that is the second pass re-noising a
+     * dumped latent. The terminal zero is still mandatory. */
+    CHECK(h3_schedule_parse_knots("500,350,200,100,40,20,0", 6, knots,
+                                  H3_MAX_STEPS + 1));
+    CHECK(knots[0] == 500.0f && knots[6] == 0.0f);
+    CHECK(!h3_schedule_parse_knots("1000,750,500,250,100,40;", 6, knots,
+                                   H3_MAX_STEPS + 1));
+    CHECK(h3_schedule_parse_knots("1000, 750, 500, 250, 100, 40, 0", 6, knots,
+                                  H3_MAX_STEPS + 1));
+    /* A single evaluation is legal only on a knot grid: the refinement pass
+     * that jumps a re-noised dump straight to the clean latent. */
+    CHECK(!h3_serving_schedule_build_knots(1, 12.0f, 3.0f, NULL, &schedule));
+    CHECK(h3_schedule_parse_knots("40,0", 1, knots, H3_MAX_STEPS + 1));
+    CHECK(h3_serving_schedule_build_knots(1, 12.0f, 3.0f, knots, &schedule));
+    CHECK(schedule.steps == 1);
+    CHECK(close_enough(schedule.video[0],
+        12.0f * 0.04f / (1.0f + 11.0f * 0.04f), 1e-7));
+    CHECK(close_enough(schedule.audio[0],
+        3.0f * 0.04f / (1.0f + 2.0f * 0.04f), 1e-7));
+    CHECK(schedule.video[1] == 0.0f && schedule.audio[1] == 0.0f);
 }
 
 static void test_dit_reuse_schedule(void) {
@@ -371,6 +433,89 @@ static void test_dit_row_conversions(void) {
     CHECK(memcmp(packed, expected, sizeof(expected)) == 0);
     CHECK(h3_dit_unpack_audio(packed, AC, AT, unpacked, AUDIO));
     CHECK(memcmp(audio, unpacked, sizeof(audio)) == 0);
+}
+
+static void test_latent_io(void) {
+    h3_latent_grid grid = {2, 1, 2, 2, 1, 2, 3};
+    CHECK(h3_latent_video_elements(&grid) == 8);
+    CHECK(h3_latent_audio_elements(&grid) == 6);
+    CHECK(h3_latent_grid_valid(&grid));
+
+    float video[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    float audio[6] = {0.5f, -1.0f, 2.0f, -2.0f, 3.0f, 0.0f};
+    const char *path = "/tmp/h3_latent_roundtrip.bin";
+    char error[256] = "";
+    remove(path);
+    CHECK(h3_latent_dump(path, &grid, video, audio, 0.9231f, 0.75f, error,
+                         sizeof(error)));
+
+    h3_latent_grid back;
+    float *loaded_video = NULL, *loaded_audio = NULL;
+    CHECK(h3_latent_load(path, &back, &loaded_video, &loaded_audio, error,
+                         sizeof(error)));
+    CHECK(back.video_channels == grid.video_channels &&
+          back.video_t == grid.video_t && back.video_h == grid.video_h &&
+          back.video_w == grid.video_w && back.audio_t == grid.audio_t &&
+          back.audio_channels == grid.audio_channels &&
+          back.audio_streams == grid.audio_streams);
+    CHECK(loaded_video && loaded_audio &&
+          memcmp(loaded_video, video, sizeof(video)) == 0 &&
+          memcmp(loaded_audio, audio, sizeof(audio)) == 0);
+    free(loaded_video);
+    free(loaded_audio);
+
+    /* A truncated dump must be refused, never half-applied. */
+    FILE *stream = fopen(path, "r+b");
+    if (stream) {
+        truncate(path, 40);
+        fclose(stream);
+    }
+    loaded_video = loaded_audio = NULL;
+    CHECK(!h3_latent_load(path, &back, &loaded_video, &loaded_audio, error,
+                          sizeof(error)));
+    CHECK(loaded_video == NULL && loaded_audio == NULL);
+
+    /* Identity resample copies every plane. */
+    float *copy = h3_latent_resample_video(video, &grid, 2, 2);
+    CHECK(copy && memcmp(copy, video, sizeof(video)) == 0);
+    free(copy);
+
+    /* Half-pixel centres on a 1x2 ramp widened to 4. */
+    h3_latent_grid ramp = {1, 1, 1, 2, 1, 1, 1};
+    float edge[2] = {0.0f, 1.0f};
+    float *wide = h3_latent_resample_video(edge, &ramp, 1, 4);
+    CHECK(wide && wide[0] == 0.0f && close_enough(wide[1], 0.25f, 1e-6) &&
+          close_enough(wide[2], 0.75f, 1e-6) && wide[3] == 1.0f);
+    free(wide);
+    /* A constant plane stays constant under any scale. */
+    h3_latent_grid flat = {1, 1, 3, 3, 1, 1, 1};
+    float constant[9];
+    for (int index = 0; index < 9; index++) constant[index] = 2.5f;
+    float *grown = h3_latent_resample_video(constant, &flat, 6, 7);
+    int holds = grown != NULL;
+    for (int index = 0; holds && index < 42; index++)
+        holds = close_enough(grown[index], 2.5f, 1e-6);
+    CHECK(holds);
+    free(grown);
+    CHECK(h3_latent_resample_video(video, &grid, 0, 2) == NULL);
+
+    /* Re-noising endpoints, including the aliased destination the sampler
+     * uses when the noise buffer is also the output. */
+    float destination[4] = {9, 9, 9, 9};
+    float clean[4] = {1, 2, 3, 4}, noise[4] = {5, 6, 7, 8};
+    h3_latent_mix_noise(destination, clean, noise, 4, 0.0f);
+    CHECK(memcmp(destination, clean, sizeof(clean)) == 0);
+    h3_latent_mix_noise(destination, clean, noise, 4, 1.0f);
+    CHECK(memcmp(destination, noise, sizeof(noise)) == 0);
+    h3_latent_mix_noise(destination, clean, destination, 4, 0.5f);
+    CHECK(close_enough(destination[0], 3.0f, 1e-6) &&
+          close_enough(destination[3], 6.0f, 1e-6));
+
+    /* An out-of-range sigma is clamped by the caller's schedule, so a full
+     * sigma still reproduces the released pure-noise start. */
+    h3_latent_mix_noise(destination, clean, noise, 4, 1.5f);
+    CHECK(memcmp(destination, noise, sizeof(noise)) == 0);
+    remove(path);
 }
 
 static void test_metal_probe(void) {

@@ -92,7 +92,15 @@ int h3_dit_reset_run(h3_dit *dit,
                      char *error, size_t error_size);
 
 size_t h3_dit_video_elements(const h3_dit *dit);
+/* Seed the stochastic sampler's per-run noise generators. */
+void h3_dit_set_seed(h3_dit *dit, uint64_t seed);
+/* The sigma a pass leaves its samples at: zero once the schedule has run to
+ * completion, above zero for a partial pass handing off mid-trajectory. */
+void h3_dit_sigma_end(const h3_dit *dit, float *video, float *audio);
 size_t h3_dit_audio_elements(const h3_dit *dit);
+/* Describe the host latent buffers the sampler runs on, so a two-pass run can
+ * dump and re-seed them without hard-coding the channel counts. */
+void h3_dit_latent_grid(const h3_dit *dit, h3_latent_grid *grid);
 
 /* One raw data-ward velocity evaluation. Input/output video layout is
  * [24,T,H,W], audio is [32,2,T], all F32 on the host boundary. */
