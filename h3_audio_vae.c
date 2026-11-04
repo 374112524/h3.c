@@ -132,10 +132,19 @@ static h3_gpu_tensor *load_f32(audio_context *audio, const char *name,
                               error, error_size);
 }
 
+/* Defined below with the weight-precision screening helpers. */
+static int quantize_weight(h3_gpu_tensor *tensor, uint64_t rows,
+                           uint64_t columns, char *error, size_t error_size);
+
 static h3_gpu_tensor *f1(audio_context *audio, const char *name,
                          uint64_t width, char *error, size_t error_size) {
     uint64_t shape[] = {width};
-    return load_f32(audio, name, 1, shape, error, error_size);
+    h3_gpu_tensor *tensor = load_f32(audio, name, 1, shape, error, error_size);
+    if (!tensor || !quantize_weight(tensor, width, 1, error, error_size)) {
+        h3_gpu_tensor_free(tensor);
+        return NULL;
+    }
+    return tensor;
 }
 
 static h3_gpu_tensor *f3(audio_context *audio, const char *name,
@@ -336,6 +345,9 @@ static int load_plain_conv(audio_context *audio, audio_conv *conv,
     conv->weight = f3(audio, name, output_channels, input_channels, kernel,
                       error, error_size);
     if (!conv->weight) return 0;
+    if (!quantize_weight(conv->weight, output_channels,
+                         (uint64_t)input_channels * kernel, error,
+                         error_size)) return 0;
     if (has_bias) {
         snprintf(name, sizeof(name), "%s.bias", prefix);
         conv->bias = f1(audio, name, output_channels, error, error_size);
@@ -394,9 +406,16 @@ static int normalize_conv(audio_context *audio, audio_conv *conv,
         fail(error, error_size, "audio convolution weight is too large");
         return 0;
     }
-    return gpu_op(audio, h3_gpu_weight_norm_f32(
-        audio->gpu, conv->weight, conv->vector, conv->magnitude, outer,
-        (uint32_t)inner), error, error_size, "AudioVAE weight normalization");
+    if (!gpu_op(audio, h3_gpu_weight_norm_f32(
+            audio->gpu, conv->weight, conv->vector, conv->magnitude, outer,
+            (uint32_t)inner), error, error_size,
+            "AudioVAE weight normalization")) return 0;
+    /* The effective weight only exists on the GPU once the normalization
+     * kernel has run; rounding it here encodes the rounding kernel directly
+     * after it in the same command buffer, which the ordered queue executes
+     * in order — no extra submit required. */
+    return quantize_normalized_conv(audio, conv, outer, (uint32_t)inner,
+                                    error, error_size);
 }
 
 static void retire_normalization_inputs(audio_conv *conv) {

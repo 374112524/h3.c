@@ -85,8 +85,7 @@ static void usage(const char *program) {
         "      --zoom N           Terminal image zoom (default: 2 for Retina)\n"
         "      --profile          Print per-phase Metal timing and allocation data\n"
         "      --info             Inspect model/device without mapping weights\n"
-        "  -h, --help             Show this help\n",
-        program, program, program);
+        "  -h, --help             Show this help\n");
 }
 
 static int parse_int(const char *value, const char *label) {

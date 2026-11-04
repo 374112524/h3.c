@@ -812,8 +812,22 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "width and height must be multiples of 32 and at least 32");
         return 0;
     }
-    if ((int64_t)params->width * params->height > H3_MAX_PIXELS) {
-        h3_set_error(ctx, "canvas exceeds the released 768*1344 pixel limit");
+    /* The released package documents 480p/768p as the local output range, so
+     * that is the default ceiling. Beyond it the transformer is extrapolating:
+     * H3_CANVAS_LIMIT opts into a larger canvas so the result can be measured
+     * rather than assumed. */
+    int64_t canvas_limit = H3_MAX_PIXELS;
+    const char *limit_env = getenv("H3_CANVAS_LIMIT");
+    if (limit_env && *limit_env) {
+        char *end = NULL;
+        long long parsed = strtoll(limit_env, &end, 10);
+        while (end && *end == ' ') end++;
+        if (end != limit_env && *end == '\0' && parsed >= H3_MAX_PIXELS)
+            canvas_limit = parsed;
+    }
+    if ((int64_t)params->width * params->height > canvas_limit) {
+        h3_set_error(ctx, "canvas exceeds the %lld pixel limit "
+                     "(H3_CANVAS_LIMIT raises it)", (long long)canvas_limit);
         return 0;
     }
     if ((params->render_width == 0) != (params->render_height == 0)) {

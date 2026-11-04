@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 enum {
@@ -256,8 +257,17 @@ static unsigned command_block_interval(const h3_dit *dit) {
         return end != value && !*end && parsed >= 0 &&
                parsed <= H3_DIT_BLOCKS ? (unsigned)parsed : 0;
     }
-    if (h3_gpu_is_m5(dit->gpu))
-        return dit->active_block_count * 3 / 5;
+    /* Eight blocks per command buffer measured 19-26% faster than per-block
+     * continues on an M5 Pro with bit-identical output: batching keeps the
+     * GPU fed while the CPU encodes the next group, and the per-block case
+     * paid a large encode cost at long sequences. A forward with fewer active
+     * blocks still needs an interior boundary, otherwise the CPU encodes the
+     * whole stack before the GPU starts. */
+    if (h3_gpu_is_m5(dit->gpu)) {
+        if (dit->active_block_count < 8u)
+            return (dit->active_block_count + 1u) / 2u;
+        return 8u;
+    }
     return dit->active_block_count == H3_DIT_BLOCKS ? 30u : 0u;
 }
 
@@ -2143,6 +2153,7 @@ static h3_dit *load_dit(const char *weight_directory,
     report(progress, progress_opaque, "refine text", 0, 1);
     if (!refine_text(dit, text, error, error_size)) goto failed;
     report(progress, progress_opaque, "refine text", 1, 1);
+    h3_gpu_profile_mark(dit->gpu, "refine text");
     schedule_progress schedule_state = {progress, progress_opaque};
     dit->schedule = h3_dit_schedule_precompute(
         dit->weights, dit->gpu, sigmas, dit->video_condition_rows != 0,
@@ -3024,6 +3035,15 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
     if (submit) OP(h3_gpu_submit(dit->gpu), "submit DiT forward");
 #undef OP
     return 1;
+}
+
+void h3_dit_set_seed(h3_dit *dit, uint64_t seed) {
+    if (dit) dit->run_seed = seed;
+}
+
+void h3_dit_sigma_end(const h3_dit *dit, float *video, float *audio) {
+    if (video) *video = dit ? dit->sigmas.video[dit->sigmas.steps] : 0.0f;
+    if (audio) *audio = dit ? dit->sigmas.audio[dit->sigmas.steps] : 0.0f;
 }
 
 size_t h3_dit_video_elements(const h3_dit *dit) {
@@ -3981,25 +4001,17 @@ void h3_dit_free(h3_dit *dit) {
         h3_gpu_tensor_free(dit->final_audio_maps[step]);
     if (dit->final_video_maps) for (int step = 0; step < steps; step++)
         h3_gpu_tensor_free(dit->final_video_maps[step]);
-    free(dit->row_maps);
-    free(dit->reduced_row_maps);
-    free(dit->final_audio_maps);
-    free(dit->final_video_maps);
+    free(dit->row_maps); dit->row_maps = NULL;
+    free(dit->reduced_row_maps); dit->reduced_row_maps = NULL;
+    free(dit->final_audio_maps); dit->final_audio_maps = NULL;
+    free(dit->final_video_maps); dit->final_video_maps = NULL;
     free_tensor(&dit->refined_text);
     free_tensor(&dit->rope_cos);
     free_tensor(&dit->rope_sin);
     free_tensor(&dit->reduced_rope_cos);
     free_tensor(&dit->reduced_rope_sin);
-    free_tensor(&dit->video_patch_w); free_tensor(&dit->video_patch_b);
-    free_tensor(&dit->audio_patch_w); free_tensor(&dit->audio_patch_b);
-    for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
-        free_block(&dit->blocks[block]);
-    free_block(&dit->stream_slots[0]);
-    free_block(&dit->stream_slots[1]);
-    free_tensor(&dit->final_norm);
-    free_tensor(&dit->final_video_w); free_tensor(&dit->final_video_b);
-    free_tensor(&dit->final_audio_w); free_tensor(&dit->final_audio_b);
 #define FREE(field) free_tensor(&dit->field)
+    /* Aliased views must not be freed twice. */
     if (dit->activation_aliases) {
         dit->attention_heads = NULL;
         dit->mod_mlp = NULL;

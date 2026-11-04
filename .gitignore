@@ -2,6 +2,8 @@
 misc/
 MiniMax-H3/
 outputs/
+bench_mps/
+.workbuddy/
 .ruff_cache/
 
 # Compiler and test outputs.
@@ -13,6 +15,7 @@ h3
 h3_*test
 h3_*tests
 h3_*bench
+h3_bench_*
 h3_dit_bench_864
 h3_tests
 h3_metal_tests
@@ -28,3 +31,4 @@ h3_real_video_vae_test
 h3_semantic_vae_test
 libh3.a
 .DS_Store
+.workbuddy-ai/

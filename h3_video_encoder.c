@@ -75,7 +75,7 @@ struct h3_video_encoder {
     encoder_conv quant;
     float latent_mean[LATENT_CHANNELS];
     float latent_std[LATENT_CHANNELS];
-} encoder_context;
+};
 
 typedef struct {
     int count;
@@ -800,15 +800,6 @@ int h3_video_encoder_encode(h3_video_encoder *handle, const float *pixels,
         tile_axis_free(&x_axis);
         return 0;
     }
-    encoder_context encoder = {0};
-    encoder.gpu = h3_gpu_create(shader_source_path, error, error_size);
-    if (encoder.gpu)
-        h3_gpu_profile_set_label(encoder.gpu, "video VAE encoder");
-    if (encoder.gpu)
-        encoder.store = h3_weight_store_open(weight_directory, error, error_size);
-    ok = encoder.gpu && encoder.store &&
-         load_normalization(&encoder, weight_directory, error, error_size) &&
-         load_weights(&encoder, error, error_size);
     int tile_count = y_axis.count * x_axis.count;
     float **tiles = ok ? calloc((size_t)tile_count, sizeof(*tiles)) : NULL;
     if (ok && !tiles) {

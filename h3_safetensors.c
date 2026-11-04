@@ -343,6 +343,68 @@ static int h3_validate_tensor(h3_json_cursor *cursor, h3_st_tensor *tensor,
     return 1;
 }
 
+static int h3_append_metadata(h3_st_header *header, char *key, char *value,
+                               h3_json_cursor *cursor) {
+    h3_st_metadata_entry *entries = realloc(
+        header->metadata, (header->metadata_count + 1) * sizeof(*entries));
+    if (!entries) {
+        h3_json_fail(cursor, "out of memory indexing metadata");
+        return 0;
+    }
+    header->metadata = entries;
+    entries[header->metadata_count].key = key;
+    entries[header->metadata_count].value = value;
+    header->metadata_count++;
+    return 1;
+}
+
+/* The optional __metadata__ object maps string keys to string values. Keys
+ * whose value is not a string are skipped instead of failing the header. */
+static int h3_json_metadata(h3_json_cursor *cursor, h3_st_header *header) {
+    if (!h3_json_take(cursor, '{')) return 0;
+    h3_json_ws(cursor);
+    if (cursor->at < cursor->end && *cursor->at == '}') {
+        cursor->at++;
+        return 1;
+    }
+    for (;;) {
+        char *key = h3_json_string(cursor);
+        if (!key || !h3_json_take(cursor, ':')) {
+            free(key);
+            return 0;
+        }
+        h3_json_ws(cursor);
+        if (cursor->at < cursor->end && *cursor->at == '"') {
+            char *value = h3_json_string(cursor);
+            if (!value) {
+                free(key);
+                return 0;
+            }
+            if (!h3_append_metadata(header, key, value, cursor)) {
+                free(key);
+                free(value);
+                return 0;
+            }
+        } else {
+            free(key);
+            if (!h3_json_skip(cursor)) return 0;
+        }
+        h3_json_ws(cursor);
+        if (cursor->at >= cursor->end) {
+            h3_json_fail(cursor, "unterminated metadata object");
+            return 0;
+        }
+        if (*cursor->at == '}') {
+            cursor->at++;
+            return 1;
+        }
+        if (*cursor->at++ != ',') {
+            h3_json_fail(cursor, "expected metadata comma");
+            return 0;
+        }
+    }
+}
+
 static int h3_append_tensor(h3_st_header *header, h3_st_tensor tensor,
                             size_t *capacity, h3_json_cursor *cursor) {
     if (header->tensor_count == *capacity) {
@@ -419,7 +481,7 @@ int h3_st_read_header(const char *path, h3_st_header *header,
         }
         if (!strcmp(name, "__metadata__")) {
             free(name);
-            if (!h3_json_skip(&cursor)) goto fail;
+            if (!h3_json_metadata(&cursor, header)) goto fail;
         } else {
             h3_st_tensor tensor;
             memset(&tensor, 0, sizeof(tensor));
@@ -464,9 +526,23 @@ void h3_st_free_header(h3_st_header *header) {
     for (size_t index = 0; index < header->tensor_count; index++) {
         free(header->tensors[index].name);
     }
+    for (size_t index = 0; index < header->metadata_count; index++) {
+        free(header->metadata[index].key);
+        free(header->metadata[index].value);
+    }
+    free(header->metadata);
     free(header->tensors);
     free(header->path);
     memset(header, 0, sizeof(*header));
+}
+
+const char *h3_st_metadata(const h3_st_header *header, const char *key) {
+    if (!header || !key) return NULL;
+    for (size_t index = 0; index < header->metadata_count; index++) {
+        if (!strcmp(header->metadata[index].key, key))
+            return header->metadata[index].value;
+    }
+    return NULL;
 }
 
 const h3_st_tensor *h3_st_find(const h3_st_header *header, const char *name) {
@@ -488,19 +564,25 @@ uint64_t h3_st_tensor_elements(const h3_st_tensor *tensor) {
     return elements;
 }
 
-int h3_st_read_data(const h3_st_header *header, const h3_st_tensor *tensor,
-                    void *data, size_t bytes, char *error, size_t error_size) {
+/* Reads bytes [offset, offset + bytes) of a tensor payload. The ranged form
+ * lets a caller stream-convert a large tensor without materializing both the
+ * source and the destination element counts in host memory. */
+int h3_st_read_data_range(const h3_st_header *header,
+                          const h3_st_tensor *tensor, uint64_t offset,
+                          void *data, size_t bytes,
+                          char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!header || !header->path || !tensor || (!data && bytes != 0)) {
         if (error && error_size) snprintf(error, error_size, "invalid tensor read request");
         return 0;
     }
     uint64_t tensor_bytes = tensor->data_end - tensor->data_begin;
-    if (tensor_bytes != bytes) {
+    if (offset > tensor_bytes || (uint64_t)bytes > tensor_bytes - offset) {
         if (error && error_size) {
-            snprintf(error, error_size, "%s: expected %llu bytes, got %zu",
+            snprintf(error, error_size, "%s: read of %llu+%zu bytes exceeds %llu",
                      tensor->name ? tensor->name : "tensor",
-                     (unsigned long long)tensor_bytes, bytes);
+                     (unsigned long long)offset, bytes,
+                     (unsigned long long)tensor_bytes);
         }
         return 0;
     }
@@ -517,7 +599,7 @@ int h3_st_read_data(const h3_st_header *header, const h3_st_tensor *tensor,
         size_t chunk = remaining < (size_t)(1u << 30) ? remaining :
                                                             (size_t)(1u << 30);
         ssize_t count = pread(descriptor, (unsigned char *)data + done, chunk,
-                              (off_t)(tensor->file_offset + done));
+                              (off_t)(tensor->file_offset + offset + done));
         if (count <= 0) {
             if (error && error_size) {
                 snprintf(error, error_size, "%s: cannot read %s: %s", header->path,
@@ -531,6 +613,26 @@ int h3_st_read_data(const h3_st_header *header, const h3_st_tensor *tensor,
     }
     close(descriptor);
     return 1;
+}
+
+int h3_st_read_data(const h3_st_header *header, const h3_st_tensor *tensor,
+                    void *data, size_t bytes, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!header || !header->path || !tensor) {
+        if (error && error_size) snprintf(error, error_size, "invalid tensor read request");
+        return 0;
+    }
+    uint64_t tensor_bytes = tensor->data_end - tensor->data_begin;
+    if (tensor_bytes != bytes) {
+        if (error && error_size) {
+            snprintf(error, error_size, "%s: expected %llu bytes, got %zu",
+                     tensor->name ? tensor->name : "tensor",
+                     (unsigned long long)tensor_bytes, bytes);
+        }
+        return 0;
+    }
+    return h3_st_read_data_range(header, tensor, 0, data, bytes, error,
+                                 error_size);
 }
 
 static int h3_has_suffix(const char *value, const char *suffix) {

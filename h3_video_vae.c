@@ -320,11 +320,15 @@ static int load_block(vae_context *vae, int index, char *error,
     snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
     block->field = f1(vae, name, width, error, error_size);                     \
     if (!block->field) return 0;                                                \
+    if (!quantize_weight(block->field, width, 1, error, error_size))            \
+        return 0;                                                               \
 } while (0)
 #define F2(field, suffix, rows, columns) do {                                   \
     snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
     block->field = f2(vae, name, rows, columns, error, error_size);             \
     if (!block->field) return 0;                                                \
+    if (!quantize_weight(block->field, rows, columns, error, error_size))       \
+        return 0;                                                               \
 } while (0)
     F1(norm1, "norm1.weight", HIDDEN);
     F2(qkv_w, "attn.to_qkv.weight", INNER * 3, HIDDEN);
@@ -346,8 +350,9 @@ static int load_block(vae_context *vae, int index, char *error,
 static int load_input_weights(vae_context *vae, char *error,
                               size_t error_size) {
     uint64_t post_shape[] = {LATENT_CHANNELS, LATENT_CHANNELS, 1, 1, 1};
-    vae->post_w = load_f32(vae, "post_quant_conv.weight", 5, post_shape,
-                           error, error_size);
+    h3_gpu_tensor *post_w_tensor = load_f32(
+        vae, "post_quant_conv.weight", 5, post_shape, error, error_size);
+    vae->post_w = post_w_tensor;
     vae->post_b = f1(vae, "post_quant_conv.bias", LATENT_CHANNELS,
                      error, error_size);
     vae->embed_w = f2(vae, "decoder.x_embedder.weight", HIDDEN,
@@ -358,7 +363,15 @@ static int load_input_weights(vae_context *vae, char *error,
     vae->registers = load_f32(vae, "decoder.register_tokens", 3,
                               register_shape, error, error_size);
     return vae->post_w && vae->post_b && vae->embed_w && vae->embed_b &&
-           vae->registers;
+           vae->registers &&
+           quantize_weight(vae->post_w, LATENT_CHANNELS * LATENT_CHANNELS, 1,
+                          error, error_size) &&
+           quantize_weight(vae->post_b, LATENT_CHANNELS, 1, error, error_size) &&
+           quantize_weight(vae->embed_w, HIDDEN, LATENT_CHANNELS, error,
+                          error_size) &&
+           quantize_weight(vae->embed_b, HIDDEN, 1, error, error_size) &&
+           quantize_weight(vae->registers, REGISTERS * HIDDEN, 1, error,
+                          error_size);
 }
 
 static int load_output_weights(vae_context *vae, char *error,
@@ -370,8 +383,13 @@ static int load_output_weights(vae_context *vae, char *error,
     vae->proj_w = f2(vae, "decoder.proj_out.weight", OUTPUT_PATCH, HIDDEN,
                       error, error_size);
     vae->proj_b = f1(vae, "decoder.proj_out.bias", OUTPUT_PATCH,
-                      error, error_size);
-    return vae->norm_out_w && vae->norm_out_b && vae->proj_w && vae->proj_b;
+                     error, error_size);
+    return vae->norm_out_w && vae->norm_out_b && vae->proj_w && vae->proj_b &&
+           quantize_weight(vae->norm_out_w, HIDDEN, 1, error, error_size) &&
+           quantize_weight(vae->norm_out_b, HIDDEN, 1, error, error_size) &&
+           quantize_weight(vae->proj_w, OUTPUT_PATCH, HIDDEN, error,
+                          error_size) &&
+           quantize_weight(vae->proj_b, OUTPUT_PATCH, 1, error, error_size);
 }
 
 static int parse_float_array(const char *json, const char *key, float *values,
@@ -564,8 +582,8 @@ static int prepare_rope(vae_context *vae, char *error, size_t error_size) {
         }
         row++;
     }
-    vae->rope_cos = h3_gpu_tensor_from_f32(vae->gpu, cosines, count);
-    vae->rope_sin = h3_gpu_tensor_from_f32(vae->gpu, sines, count);
+    vae->rope_cos = upload_f32(vae, cosines, count);
+    vae->rope_sin = upload_f32(vae, sines, count);
     free(cosines); free(sines);
     if (!vae->rope_cos || !vae->rope_sin) {
         fail(error, error_size, "cannot allocate video VAE RoPE: %s",
@@ -868,7 +886,7 @@ static int unpack_frame_range(vae_context *vae,
         fail(error, error_size, "out of memory unpacking video VAE frames");
         return 0;
     }
-    if (!h3_gpu_tensor_read_f32(vae->projected, rows, projected_count)) {
+    if (!h3_gpu_tensor_read_f32(projected, rows, projected_count)) {
         free(rows); free(rgb);
         fail(error, error_size, "cannot read video VAE output patches");
         return 0;
@@ -916,90 +934,8 @@ static int unpack_frame_range(vae_context *vae,
 
 static int unpack_frames(vae_context *vae, h3_video_frames *output,
                          char *error, size_t error_size) {
-    return unpack_frame_range(vae, 0, vae->output_frames, output,
-                              error, error_size);
-}
-
-static void tile_axis_free(tile_axis *axis) {
-    if (!axis) return;
-    free(axis->starts);
-    free(axis->overlaps);
-    memset(axis, 0, sizeof(*axis));
-}
-
-static int tile_count_for_extent(int extent, int tile_pixels) {
-    if (extent <= tile_pixels) return 1;
-    int count = (extent + tile_pixels - 1) / tile_pixels;
-    while (tile_pixels * count - TILE_OVERLAP_MIN * (count - 1) < extent)
-        count++;
-    return count;
-}
-
-static int configured_tile_pixels(int pixel_height, int pixel_width) {
-    const char *value = getenv("H3_VAE_TILE_PIXELS");
-    if (value && *value) {
-        char *end = NULL;
-        long pixels = strtol(value, &end, 10);
-        if (end && !*end && pixels >= TILE_PIXELS && pixels <= 512 &&
-            pixels % SPATIAL_RATIO == 0) return (int)pixels;
-    }
-    int best = TILE_PIXELS;
-    uint64_t best_score = UINT64_MAX;
-    for (int pixels = TILE_PIXELS; pixels <= 320;
-         pixels += SPATIAL_RATIO) {
-        uint64_t tiles = (uint64_t)tile_count_for_extent(pixel_height, pixels) *
-            (uint64_t)tile_count_for_extent(pixel_width, pixels);
-        /* The resident VAE is dominated by linears and activation traffic;
-         * measured tile cost follows area more closely than cubic sequence
-         * growth at these shapes. Attention is still included in each tile. */
-        uint64_t score = tiles * (uint64_t)pixels * (uint64_t)pixels;
-        if (score < best_score) {
-            best = pixels;
-            best_score = score;
-        }
-    }
-    return best;
-}
-
-static int tile_axis_build(int extent, int tile_pixels, tile_axis *axis,
-                           char *error,
-                           size_t error_size) {
-    memset(axis, 0, sizeof(*axis));
-    if (extent < 1 || extent % SPATIAL_RATIO) {
-        fail(error, error_size, "video VAE tile extent must be a multiple of %d",
-             SPATIAL_RATIO);
-        return 0;
-    }
-    if (extent <= tile_pixels) {
-        axis->count = 1;
-        axis->length = extent;
-        axis->starts = calloc(1, sizeof(*axis->starts));
-        if (!axis->starts) {
-            fail(error, error_size, "out of memory constructing VAE tile plan");
-            return 0;
-        }
-        return 1;
-    }
-    int count = tile_count_for_extent(extent, tile_pixels);
-    axis->starts = calloc((size_t)count, sizeof(*axis->starts));
-    axis->overlaps = malloc((size_t)(count - 1) * sizeof(*axis->overlaps));
-    if (!axis->starts || !axis->overlaps) {
-        tile_axis_free(axis);
-        fail(error, error_size, "out of memory constructing VAE tile plan");
-        return 0;
-    }
-    for (int index = 0; index < count - 1; index++)
-        axis->overlaps[index] = TILE_OVERLAP_MIN;
-    int remaining = tile_pixels * count - TILE_OVERLAP_MIN * (count - 1) -
-                    extent;
-    for (int unit = 0; unit < remaining / SPATIAL_RATIO; unit++)
-        axis->overlaps[unit % (count - 1)] += SPATIAL_RATIO;
-    for (int index = 1; index < count; index++)
-        axis->starts[index] = axis->starts[index - 1] + tile_pixels -
-                              axis->overlaps[index - 1];
-    axis->count = count;
-    axis->length = tile_pixels;
-    return 1;
+    return unpack_frame_range(vae, vae->projected, 0, vae->output_frames,
+                              output, error, error_size);
 }
 
 static float *extract_latent_tile(const float *latent, int full_t,

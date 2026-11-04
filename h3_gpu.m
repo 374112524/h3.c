@@ -38,6 +38,7 @@
 @property(nonatomic, strong) MPSGraphTensor *value;
 @property(nonatomic, strong) MPSGraphTensor *output;
 @property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
+@property(nonatomic, strong) NSArray<NSNumber *> *keyShape;
 @property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
 @end
 @implementation H3SDPA
@@ -56,6 +57,7 @@
 @end
 
 @interface H3Linear : NSObject
+@property(nonatomic) BOOL encodedOnce;
 @property(nonatomic, strong) MPSGraph *graph;
 @property(nonatomic, strong) MPSGraphTensor *input;
 @property(nonatomic, strong) MPSGraphTensor *weight;
@@ -205,6 +207,27 @@ static void h3_gpu_profile_emit(H3GPU *gpu, NSString *phase,
     h3_gpu_stats value = gpu.stats;
     double wall = h3_gpu_now() - wall_start;
     NSString *label = gpu.profileLabel ? gpu.profileLabel : @"Metal context";
+    if (gpu.encodeLinearCalls || gpu.encodeSdpaCalls) {
+        fprintf(stderr, "h3: MPSGraph encode cost: linear %.2fs in %llu calls "
+                "(%.2f ms) over %llu graphs; first-of-shape %.2fs in %llu "
+                "calls; sdpa %.2fs in %llu calls (%.2f ms)\n",
+                gpu.encodeLinearSeconds,
+                (unsigned long long)gpu.encodeLinearCalls,
+                gpu.encodeLinearCalls ? 1e3 * gpu.encodeLinearSeconds /
+                    (double)gpu.encodeLinearCalls : 0.0,
+                (unsigned long long)gpu.linearGraphs,
+                gpu.encodeFirstSeconds,
+                (unsigned long long)gpu.encodeFirstCalls,
+                gpu.encodeSdpaSeconds,
+                (unsigned long long)gpu.encodeSdpaCalls,
+                gpu.encodeSdpaCalls ? 1e3 * gpu.encodeSdpaSeconds /
+                    (double)gpu.encodeSdpaCalls : 0.0);
+        fprintf(stderr, "h3: linear encode spread: fastest %.3f ms, slowest "
+                "%.3f ms (mean %.3f ms)\n", gpu.encodeLinearFastest * 1e3,
+                gpu.encodeLinearSlowest * 1e3,
+                gpu.encodeLinearCalls ? 1e3 * gpu.encodeLinearSeconds /
+                    (double)gpu.encodeLinearCalls : 0.0);
+    }
     fprintf(stderr,
         "h3 profile: %-24s %-14s wall=%8.3fs encode=%7.3fs "
         "wait=%8.3fs root-gpu=%7.3fs "
@@ -967,6 +990,72 @@ int h3_gpu_continue(h3_gpu *opaque) {
     return 1;
 }
 
+@interface H3GPUSignal : NSObject
+@property (nonatomic, strong) dispatch_semaphore_t semaphore;
+@property (nonatomic) int status;
+@end
+
+@implementation H3GPUSignal
+@end
+
+h3_gpu_signal *h3_gpu_signal_create(void) {
+    H3GPUSignal *signal = [[H3GPUSignal alloc] init];
+    if (!signal) return NULL;
+    signal.semaphore = dispatch_semaphore_create(0);
+    signal.status = 0;
+    if (!signal.semaphore) return NULL;
+    return (__bridge_retained h3_gpu_signal *)signal;
+}
+
+void h3_gpu_signal_free(h3_gpu_signal *signal) {
+    if (!signal) return;
+    CFBridgingRelease(signal);
+}
+
+int h3_gpu_signal_wait(h3_gpu *opaque, h3_gpu_signal *signal) {
+    H3GPU *gpu = GPU(opaque);
+    if (!signal) return 0;
+    H3GPUSignal *object = (__bridge H3GPUSignal *)signal;
+    double started = h3_gpu_now();
+    dispatch_semaphore_wait(object.semaphore, DISPATCH_TIME_FOREVER);
+    if (gpu) {
+        h3_gpu_stats stats = gpu.stats;
+        stats.signal_waits++;
+        stats.signal_wait_seconds += h3_gpu_now() - started;
+        gpu.stats = stats;
+    }
+    return object.status;
+}
+
+int h3_gpu_continue_signal(h3_gpu *opaque, h3_gpu_signal *signal) {
+    H3GPU *gpu = GPU(opaque);
+    H3GPUSignal *object = (__bridge H3GPUSignal *)signal;
+    if (!gpu || !gpu.command || !object) return 0;
+    @autoreleasepool {
+        id<MTLCommandBuffer> command = gpu.command;
+        gpu.command = nil;
+        gpu.mpsCommand = nil;
+        double commit_time = h3_gpu_now();
+        [command addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            object.status = finished.status == MTLCommandBufferStatusCompleted;
+            dispatch_semaphore_signal(object.semaphore);
+        }];
+        [command commit];
+        [gpu.inflightCommands addObject:command];
+        h3_gpu_stats stats = gpu.stats;
+        stats.submissions++;
+        stats.command_encode_seconds += commit_time - gpu.commandStartWall;
+        gpu.stats = stats;
+        gpu.command = [gpu.queue commandBuffer];
+    }
+    if (!gpu.command) {
+        h3_gpu_set_error(gpu, @"cannot continue signaled Metal command chain");
+        return 0;
+    }
+    gpu.commandStartWall = h3_gpu_now();
+    return 1;
+}
+
 int h3_gpu_submit(h3_gpu *opaque) {
     H3GPU *gpu = GPU(opaque);
     if (!gpu || !gpu.command) return 0;
@@ -1049,6 +1138,7 @@ typedef struct {
     float epsilon;
 } qkv_args;
 typedef struct { uint32_t outer, inner; } weight_norm_args;
+typedef struct { uint32_t outer, inner; } weight_int8_round_args;
 typedef struct { uint32_t elements; float left_scale, right_scale; }
     add_scaled_args;
 typedef struct { uint32_t batch, length, channels; } audio_activation_args;
@@ -1577,32 +1667,39 @@ int h3_gpu_qkv_rope_f32(h3_gpu *opaque, h3_gpu_tensor *query,
 }
 
 static H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, uint32_t batch,
-                                 uint32_t sequence,
+                                 uint32_t query_sequence,
+                                 uint32_t key_sequence,
                                  uint32_t heads, uint32_t head_dim, float scale,
                                  MPSDataType dataType, int causal,
                                  int headMajor, int outputHeadMajor) {
     @autoreleasepool {
         NSString *cacheKey = [NSString stringWithFormat:
-                              @"%u:%u:%u:%u:%u:%.9g:%d:%d:%d",
-                              (unsigned)dataType, batch, sequence, heads,
-                              head_dim, scale, causal, headMajor,
-                              outputHeadMajor];
+                              @"%u:%u:%u:%u:%u:%u:%.9g:%d:%d:%d",
+                              (unsigned)dataType, batch, query_sequence,
+                              key_sequence, heads, head_dim, scale, causal,
+                              headMajor, outputHeadMajor];
         H3SDPA *cached = gpu.sdpaCache[cacheKey];
         if (cached) return cached;
         MPSGraph *graph = [[MPSGraph alloc] init];
         NSArray<NSNumber *> *rowMajorShape =
-            @[@(batch), @(sequence), @(heads), @(head_dim)];
+            @[@(batch), @(query_sequence), @(heads), @(head_dim)];
         NSArray<NSNumber *> *headMajorShape =
-            @[@(batch), @(heads), @(sequence), @(head_dim)];
+            @[@(batch), @(heads), @(query_sequence), @(head_dim)];
+        NSArray<NSNumber *> *keyRowMajorShape =
+            @[@(batch), @(key_sequence), @(heads), @(head_dim)];
+        NSArray<NSNumber *> *keyHeadMajorShape =
+            @[@(batch), @(heads), @(key_sequence), @(head_dim)];
         NSArray<NSNumber *> *outputShape = outputHeadMajor ?
             headMajorShape : rowMajorShape;
         NSArray<NSNumber *> *inputShape = headMajor ?
             headMajorShape : rowMajorShape;
+        NSArray<NSNumber *> *keyShape = headMajor ?
+            keyHeadMajorShape : keyRowMajorShape;
         MPSGraphTensor *q = [graph placeholderWithShape:inputShape
                                                dataType:dataType name:nil];
-        MPSGraphTensor *k = [graph placeholderWithShape:inputShape
+        MPSGraphTensor *k = [graph placeholderWithShape:keyShape
                                                dataType:dataType name:nil];
-        MPSGraphTensor *v = [graph placeholderWithShape:inputShape
+        MPSGraphTensor *v = [graph placeholderWithShape:keyShape
                                                dataType:dataType name:nil];
         MPSGraphTensor *qt = headMajor ? q :
             [graph transposeTensor:q dimension:1 withDimension:2 name:nil];
@@ -1616,17 +1713,17 @@ static H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, uint32_t batch,
         }
         MPSGraphTensor *attention;
         if (causal) {
-            size_t mask_count = (size_t)sequence * sequence;
+            size_t mask_count = (size_t)query_sequence * key_sequence;
             float *mask_values = malloc(mask_count * sizeof(*mask_values));
             if (!mask_values) return nil;
-            for (uint32_t row = 0; row < sequence; row++)
-                for (uint32_t column = 0; column < sequence; column++)
-                    mask_values[(size_t)row * sequence + column] =
+            for (uint32_t row = 0; row < query_sequence; row++)
+                for (uint32_t column = 0; column < key_sequence; column++)
+                    mask_values[(size_t)row * key_sequence + column] =
                         column <= row ? 0.0f : -INFINITY;
             NSData *mask_data = [NSData dataWithBytesNoCopy:mask_values
                 length:mask_count * sizeof(*mask_values) freeWhenDone:YES];
             MPSGraphTensor *mask = [graph constantWithData:mask_data
-                shape:@[@1, @1, @(sequence), @(sequence)]
+                shape:@[@1, @1, @(query_sequence), @(key_sequence)]
                 dataType:MPSDataTypeFloat32];
             attention = [graph
                 scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt
@@ -1644,6 +1741,7 @@ static H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, uint32_t batch,
             [graph transposeTensor:attention dimension:1 withDimension:2
              name:nil];
         result.inputShape = inputShape;
+        result.keyShape = keyShape;
         result.outputShape = outputShape;
         gpu.sdpaCache[cacheKey] = result;
         return result;
@@ -1653,7 +1751,7 @@ static H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, uint32_t batch,
 static int h3_gpu_sdpa(h3_gpu *opaque, h3_gpu_tensor *output,
                        const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                        const h3_gpu_tensor *value, uint32_t batch,
-                       uint32_t sequence,
+                       uint32_t query_sequence, uint32_t key_sequence,
                        uint32_t heads, uint32_t head_dim, float scale,
                        h3_gpu_dtype tensor_dtype, MPSDataType mps_dtype,
                        int causal, int outputHeadMajor) {
@@ -1661,41 +1759,52 @@ static int h3_gpu_sdpa(h3_gpu *opaque, h3_gpu_tensor *output,
     int headMajor = gpu.headMajorSDPAInputs &&
         tensor_dtype == H3_GPU_BF16 && batch == 1 && !causal;
     gpu.headMajorSDPAInputs = NO;
-    size_t count = (size_t)batch * sequence * heads * head_dim;
-    if (!batch || !sequence || !heads || !head_dim ||
+    size_t query_count = (size_t)batch * query_sequence * heads * head_dim;
+    size_t key_count = (size_t)batch * key_sequence * heads * head_dim;
+    if (!batch || !query_sequence || !key_sequence || !heads || !head_dim ||
         !h3_gpu_require_command(gpu) ||
-        !h3_gpu_require_elements(gpu, query, count, @"SDPA query") ||
-        !h3_gpu_require_elements(gpu, key, count, @"SDPA key") ||
-        !h3_gpu_require_elements(gpu, value, count, @"SDPA value") ||
-        !h3_gpu_require_elements(gpu, output, count, @"SDPA output")) return 0;
+        !h3_gpu_require_elements(gpu, query, query_count, @"SDPA query") ||
+        !h3_gpu_require_elements(gpu, key, key_count, @"SDPA key") ||
+        !h3_gpu_require_elements(gpu, value, key_count, @"SDPA value") ||
+        !h3_gpu_require_elements(gpu, output, query_count,
+                                 @"SDPA output")) return 0;
     if (TENSOR(query).dtype != tensor_dtype || TENSOR(key).dtype != tensor_dtype ||
         TENSOR(value).dtype != tensor_dtype || TENSOR(output).dtype != tensor_dtype) {
         h3_gpu_set_error(gpu, @"SDPA tensor dtype mismatch");
         return 0;
     }
-    H3SDPA *cache = h3_gpu_sdpa_graph(gpu, batch, sequence, heads, head_dim,
-                                      scale, mps_dtype, causal, headMajor,
+    H3SDPA *cache = h3_gpu_sdpa_graph(gpu, batch, query_sequence,
+                                      key_sequence, heads, head_dim, scale,
+                                      mps_dtype, causal, headMajor,
                                       outputHeadMajor);
     if (!cache) return 0;
     @autoreleasepool {
         MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *(^data)(const h3_gpu_tensor *) =
-            ^MPSGraphTensorData *(const h3_gpu_tensor *tensor) {
-                return h3_gpu_graph_data(tensor, cache.inputShape,
-                                         mps_dtype, 0);
+        MPSGraphTensorData *(^data)(const h3_gpu_tensor *,
+                                    NSArray<NSNumber *> *) =
+            ^MPSGraphTensorData *(const h3_gpu_tensor *tensor,
+                                  NSArray<NSNumber *> *shape) {
+                return h3_gpu_graph_data(tensor, shape, mps_dtype, 0);
             };
         NSDictionary *feeds = @{
-            cache.query: data(query), cache.key: data(key), cache.value: data(value)
+            cache.query: data(query, cache.inputShape),
+            cache.key: data(key, cache.keyShape),
+            cache.value: data(value, cache.keyShape)
         };
         MPSGraphTensorData *outputData = h3_gpu_graph_data(
             output, cache.outputShape, mps_dtype, 0);
         NSDictionary *results = @{cache.output: outputData};
+        double encode_started = h3_gpu_profile_enabled() ? h3_gpu_now() : 0.0;
         @try {
             [cache.graph encodeToCommandBuffer:command feeds:feeds targetOperations:nil
                              resultsDictionary:results executionDescriptor:nil];
         } @catch (NSException *exception) {
             h3_gpu_set_error(gpu, @"MPSGraph SDPA failed: %@", exception.reason);
             return 0;
+        }
+        if (h3_gpu_profile_enabled()) {
+            gpu.encodeSdpaSeconds += h3_gpu_now() - encode_started;
+            gpu.encodeSdpaCalls++;
         }
         gpu.command = command.rootCommandBuffer;
     }
@@ -1709,8 +1818,9 @@ int h3_gpu_sdpa_f32(h3_gpu *opaque, h3_gpu_tensor *output,
                     const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                     const h3_gpu_tensor *value, uint32_t sequence,
                     uint32_t heads, uint32_t head_dim, float scale) {
-    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence, heads,
-                       head_dim, scale, H3_GPU_F32, MPSDataTypeFloat32, 0, 0);
+    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence,
+                       sequence, heads, head_dim, scale, H3_GPU_F32,
+                       MPSDataTypeFloat32, 0, 0);
 }
 
 int h3_gpu_sdpa_causal_f32(h3_gpu *opaque, h3_gpu_tensor *output,
@@ -1719,7 +1829,7 @@ int h3_gpu_sdpa_causal_f32(h3_gpu *opaque, h3_gpu_tensor *output,
                     uint32_t sequence, uint32_t heads, uint32_t head_dim,
                     float scale) {
     return h3_gpu_sdpa(opaque, output, query, key, value, batch, sequence,
-                       heads, head_dim, scale, H3_GPU_F32,
+                       sequence, heads, head_dim, scale, H3_GPU_F32,
                        MPSDataTypeFloat32, 1, 0);
 }
 
@@ -2648,6 +2758,7 @@ static H3Linear *h3_gpu_linear_graph(H3GPU *gpu, uint32_t rows,
         H3Linear *cached = gpu.linearCache[key];
         if (cached) return cached;
 
+        gpu.linearGraphs++;
         H3Linear *linear = [[H3Linear alloc] init];
         linear.graph = [[MPSGraph alloc] init];
         linear.inputShape = @[@1, @(rows), @(input_dim)];
@@ -2707,6 +2818,7 @@ static int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
             feeds[linear.bias] = bias_data;
         }
         NSDictionary *results = @{linear.output: output_data};
+        double encode_started = h3_gpu_profile_enabled() ? h3_gpu_now() : 0.0;
         @try {
             [linear.graph encodeToCommandBuffer:command feeds:feeds
                 targetOperations:nil resultsDictionary:results
@@ -2714,6 +2826,17 @@ static int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
         } @catch (NSException *exception) {
             h3_gpu_set_error(gpu, @"MPSGraph linear failed: %@", exception.reason);
             return 0;
+        }
+        if (h3_gpu_profile_enabled()) {
+            double spent = h3_gpu_now() - encode_started;
+            BOOL first = !linear.encodedOnce;
+            linear.encodedOnce = YES;
+            if (first) { gpu.encodeFirstSeconds += spent; gpu.encodeFirstCalls++; }
+            gpu.encodeLinearSeconds += spent;
+            gpu.encodeLinearCalls++;
+            if (gpu.encodeLinearFastest == 0.0 || spent < gpu.encodeLinearFastest)
+                gpu.encodeLinearFastest = spent;
+            if (spent > gpu.encodeLinearSlowest) gpu.encodeLinearSlowest = spent;
         }
         gpu.command = command.rootCommandBuffer;
     }
