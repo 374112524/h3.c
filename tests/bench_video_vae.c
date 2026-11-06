@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
     float *latent = malloc(count * sizeof(*latent));
     if (!latent) die("out of memory for latent");
     /* H3_BENCH_LATENT decodes a real --dump-latent file instead of the
-     * pseudo-latent, so a two-pass lift can be judged without loading the DiT. */
+     * pseudo-latent, so a two-pass handoff can be judged without loading the DiT. */
     const char *from_dump = getenv("H3_BENCH_LATENT");
     if (from_dump && *from_dump) {
         h3_latent_grid grid;

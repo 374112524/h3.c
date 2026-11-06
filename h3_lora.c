@@ -260,6 +260,22 @@ static int lora_module_kind(const char *module, h3_lora_module *kind,
         *slot = H3_LORA_SLOT_FULL;
         return 1;
     }
+    /* Diffusers FeedForward spellings: ff.net.0.proj is the fused SwiGLU
+     * gate|up half (one 28672-row matrix, the same object H3 calls fc1) and
+     * ff.net.2 is the down projection. Without these the ELV Open-H3-Regenerate
+     * adapter loses a third of its scopes to the skipped counter. */
+    if (token_is(last, "proj") && previous && token_is(previous, "0")) {
+        *kind = H3_LORA_MODULE_FC1;
+        *slot = H3_LORA_SLOT_FULL;
+        *consumed = 2;
+        return 1;
+    }
+    if (token_is(last, "2") && previous && token_is(previous, "net")) {
+        *kind = H3_LORA_MODULE_FC2;
+        *slot = H3_LORA_SLOT_FULL;
+        *consumed = 2;
+        return 1;
+    }
     if (token_is(last, "fc2") || token_is(last, "down_proj") ||
         token_is(last, "w2")) {
         *kind = H3_LORA_MODULE_FC2;

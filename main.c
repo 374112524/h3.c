@@ -36,15 +36,11 @@ static void usage(const char *program) {
         "      --knots LIST       Explicit timestep grid, e.g.\n"
         "                         1000,750,500,250,100,40,0 (steps+1 values)\n"
         "      --dump-latent PATH Save the joint latent after denoising (pass 1)\n"
-        "      --init-latent PATH Refine a saved latent (pass 2); pair with a\n"
-        "                         --knots grid starting below 1000\n"
+        "      --init-latent PATH Refine a saved latent (pass 2); the dump must\n"
+        "                         already match this run's latent grid (upscale\n"
+        "                         externally), and pair with a --knots grid\n"
+        "                         starting below 1000\n"
         "      --oversize         Allow a canvas beyond the released 768p ceiling\n"
-        "      --lift-rho R       Pass 2: correct the top R of locations where the\n"
-        "                         direct lift and the VAE anchor disagree (0-1)\n"
-        "      --lift-wmin N      Consistency lift weight floor (default 0.5)\n"
-        "      --lift-wmax N      Consistency lift weight ceiling (default 1)\n"
-        "      --refine-pixels    Pass 2: round-trip the saved latent through the\n"
-        "                         video VAE instead of interpolating it\n"
         "      --audio-frozen     Pass 2: keep the saved audio instead of redenoising it\n"
         "      --reuse N          Denoiser reuse: 1 close, 2 fast, 3 aggressive\n"
         "      --layers N         DiT blocks: 50 exact, 45 fast, 40 aggressive\n"
@@ -338,8 +334,7 @@ int main(int argc, char **argv) {
     enum { OPT_WIDTH = 1000, OPT_HEIGHT, OPT_RENDER_WIDTH, OPT_RENDER_HEIGHT,
            OPT_FRAMES, OPT_SECONDS, OPT_STEPS, OPT_SAMPLER, OPT_SHIFT,
            OPT_VIDEO_SHIFT, OPT_AUDIO_SHIFT, OPT_KNOTS,
-           OPT_DUMP_LATENT, OPT_INIT_LATENT, OPT_REFINE_PIXELS,
-           OPT_LIFT_RHO, OPT_LIFT_WMIN, OPT_LIFT_WMAX,
+           OPT_DUMP_LATENT, OPT_INIT_LATENT,
            OPT_OVERSIZE, OPT_AUDIO_FROZEN,
            OPT_REUSE,
            OPT_LAYERS,
@@ -383,10 +378,6 @@ int main(int argc, char **argv) {
         {"knots", required_argument, NULL, OPT_KNOTS},
         {"dump-latent", required_argument, NULL, OPT_DUMP_LATENT},
         {"init-latent", required_argument, NULL, OPT_INIT_LATENT},
-        {"refine-pixels", no_argument, NULL, OPT_REFINE_PIXELS},
-        {"lift-rho", required_argument, NULL, OPT_LIFT_RHO},
-        {"lift-wmin", required_argument, NULL, OPT_LIFT_WMIN},
-        {"lift-wmax", required_argument, NULL, OPT_LIFT_WMAX},
         {"oversize", no_argument, NULL, OPT_OVERSIZE},
         {"audio-frozen", no_argument, NULL, OPT_AUDIO_FROZEN},
         {"reuse", required_argument, NULL, OPT_REUSE},
@@ -504,18 +495,6 @@ int main(int argc, char **argv) {
                 break;
             case OPT_INIT_LATENT:
                 params.init_latent = optarg;
-                break;
-            case OPT_REFINE_PIXELS:
-                params.refine_pixels = 1;
-                break;
-            case OPT_LIFT_RHO:
-                params.lift_rho = parse_scale(optarg, "lift-rho");
-                break;
-            case OPT_LIFT_WMIN:
-                params.lift_wmin = parse_scale(optarg, "lift-wmin");
-                break;
-            case OPT_LIFT_WMAX:
-                params.lift_wmax = parse_scale(optarg, "lift-wmax");
                 break;
             case OPT_OVERSIZE:
                 /* Opt into a canvas beyond the released 768p ceiling: up to
@@ -716,12 +695,10 @@ int main(int argc, char **argv) {
                 params.preview_denoise = 1;
             }
         }
-        /* A single generation has nothing to reuse in-process, so the
-         * conditioning cache stays off unless a disk directory is configured -
-         * then this run reads from it and, with H3_COND_CACHE_WRITE, fills it. */
-        const char *conditioning_cache = getenv("H3_COND_CACHE");
-        if (conditioning_cache && *conditioning_cache)
-            h3_cache_set_enabled(ctx, 1);
+        /* The conditioning cache is always on now: a single generation cannot
+         * reuse anything in-process, but it can and should read the encoder
+         * outputs a previous run persisted, and it fills them for the next. */
+        h3_cache_set_enabled(ctx, 1);
         h3_result *result = h3_generate(ctx, prompt, &params);
         if (!result) {
             if (cli.active) fputc('\n', stderr);

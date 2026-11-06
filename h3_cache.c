@@ -1,5 +1,6 @@
 #include "h3_cache.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static uint64_t cache_hash_update(uint64_t hash, const void *data, size_t size) {
     const unsigned char *bytes = data;
@@ -34,16 +36,39 @@ static int cache_root(const char *base, const char *namespace_text,
     return 1;
 }
 
+int h3_cache_base_dir(const char *base_env, char *directory, size_t size) {
+    if (!directory || !size) return 0;
+    const char *base = base_env ? getenv(base_env) : NULL;
+    if (base && *base) return snprintf(directory, size, "%s", base) < (int)size;
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg) return snprintf(directory, size, "%s/h3", xdg) < (int)size;
+    const char *home = getenv("HOME");
+    if (home && *home)
+        return snprintf(directory, size, "%s/.cache/h3", home) < (int)size;
+    return 0;
+}
+
 int h3_cache_directory_text(const char *base_env, const char *namespace_text,
                             const char *identity, char *directory,
                             size_t size) {
     if (!base_env || !namespace_text) return 0;
-    const char *base = getenv(base_env);
-    uint64_t hash = 0;
-    if (!cache_root(base, namespace_text, &hash, directory, size)) return 0;
+    char base[512];
+    if (!h3_cache_base_dir(base_env, base, sizeof(base))) return 0;
+    /* The namespace doubles as the directory h3_cache_trim bounds, so it has to
+     * be one safe path component: drop the trailing separator the hashing
+     * convention carries and refuse anything that will not fit. */
+    size_t length = strlen(namespace_text);
+    while (length && (namespace_text[length - 1] == '|' ||
+                      namespace_text[length - 1] == ' ')) length--;
+    if (!length || length > 128) return 0;
+    char namespace_dir[132];
+    memcpy(namespace_dir, namespace_text, length);
+    namespace_dir[length] = '\0';
+    uint64_t hash = cache_hash_text(UINT64_C(1469598103934665603),
+                                   namespace_text);
     hash = cache_hash_text(hash, identity);
-    snprintf(directory, size, "%s/%016llx", base, (unsigned long long)hash);
-    return 1;
+    return snprintf(directory, size, "%s/%s/%016llx", base, namespace_dir,
+                    (unsigned long long)hash) < (int)size;
 }
 
 int h3_cache_directory(const h3_weight_store *store, const char *variant,
@@ -114,4 +139,85 @@ int h3_cache_path(const char *directory, const char *name,
     if (!directory || !name || !path || !size) return 0;
     int written = snprintf(path, size, "%s/%s", directory, name);
     return written > 0 && (size_t)written < size;
+}
+
+#define H3_CACHE_TRIM_SCAN_LIMIT 4096
+
+typedef struct {
+    char name[256];
+    time_t written;
+} h3_cache_entry;
+
+static int h3_cache_entry_compare(const void *left, const void *right) {
+    const h3_cache_entry *a = left, *b = right;
+    if (a->written < b->written) return -1;
+    if (a->written > b->written) return 1;
+    return strcmp(a->name, b->name);
+}
+
+/* Removes every file in the entry directory, then the directory itself. A
+ * nested directory is left alone rather than deleted recursively: an entry we
+ * do not fully understand is not ours to remove. */
+static int h3_cache_entry_remove(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return 0;
+    struct dirent *item;
+    int clean = 1;
+    while ((item = readdir(dir))) {
+        if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+        char child[1024];
+        struct stat status;
+        if (snprintf(child, sizeof(child), "%s/%s", path, item->d_name) >=
+                (int)sizeof(child) ||
+            lstat(child, &status) != 0 || S_ISDIR(status.st_mode) ||
+            unlink(child) != 0) {
+            clean = 0;
+            break;
+        }
+    }
+    closedir(dir);
+    return clean && rmdir(path) == 0;
+}
+
+size_t h3_cache_trim(const char *base, const char *namespace_dir,
+                     size_t max_entries) {
+    if (!base || !*base || !namespace_dir || !*namespace_dir) return 0;
+    char root[640];
+    if (snprintf(root, sizeof(root), "%s/%s", base, namespace_dir) >=
+        (int)sizeof(root)) return 0;
+    DIR *dir = opendir(root);
+    if (!dir) return 0;
+    static h3_cache_entry entries[H3_CACHE_TRIM_SCAN_LIMIT];
+    size_t count = 0, overflowed = 0;
+    struct dirent *item;
+    while ((item = readdir(dir))) {
+        if (item->d_name[0] == '.') continue;
+        char path[1024];
+        struct stat status;
+        if (snprintf(path, sizeof(path), "%s/%s", root, item->d_name) >=
+                (int)sizeof(path) ||
+            stat(path, &status) != 0 || !S_ISDIR(status.st_mode)) continue;
+        if (count == H3_CACHE_TRIM_SCAN_LIMIT || strlen(item->d_name) >=
+                sizeof(entries[0].name)) {
+            overflowed++;
+            continue;
+        }
+        memcpy(entries[count].name, item->d_name, strlen(item->d_name) + 1);
+        entries[count].written = status.st_mtimespec.tv_sec;
+        count++;
+    }
+    closedir(dir);
+    /* If the scan could not hold every entry, the ordering is incomplete and
+     * deleting "the oldest" would be a guess. Leave the cache untouched. */
+    if (overflowed) return 0;
+    if (count <= max_entries) return 0;
+    qsort(entries, count, sizeof(*entries), h3_cache_entry_compare);
+    size_t removed = 0, need = count - max_entries;
+    for (size_t index = 0; index < count && removed < need; index++) {
+        char path[1024];
+        if (snprintf(path, sizeof(path), "%s/%s", root,
+                    entries[index].name) >= (int)sizeof(path)) continue;
+        if (h3_cache_entry_remove(path)) removed++;
+    }
+    return removed;
 }

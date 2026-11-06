@@ -476,30 +476,6 @@ static void test_latent_io(void) {
                           sizeof(error)));
     CHECK(loaded_video == NULL && loaded_audio == NULL);
 
-    /* Identity resample copies every plane. */
-    float *copy = h3_latent_resample_video(video, &grid, 2, 2);
-    CHECK(copy && memcmp(copy, video, sizeof(video)) == 0);
-    free(copy);
-
-    /* Half-pixel centres on a 1x2 ramp widened to 4. */
-    h3_latent_grid ramp = {1, 1, 1, 2, 1, 1, 1};
-    float edge[2] = {0.0f, 1.0f};
-    float *wide = h3_latent_resample_video(edge, &ramp, 1, 4);
-    CHECK(wide && wide[0] == 0.0f && close_enough(wide[1], 0.25f, 1e-6) &&
-          close_enough(wide[2], 0.75f, 1e-6) && wide[3] == 1.0f);
-    free(wide);
-    /* A constant plane stays constant under any scale. */
-    h3_latent_grid flat = {1, 1, 3, 3, 1, 1, 1};
-    float constant[9];
-    for (int index = 0; index < 9; index++) constant[index] = 2.5f;
-    float *grown = h3_latent_resample_video(constant, &flat, 6, 7);
-    int holds = grown != NULL;
-    for (int index = 0; holds && index < 42; index++)
-        holds = close_enough(grown[index], 2.5f, 1e-6);
-    CHECK(holds);
-    free(grown);
-    CHECK(h3_latent_resample_video(video, &grid, 0, 2) == NULL);
-
     /* Re-noising endpoints, including the aliased destination the sampler
      * uses when the noise buffer is also the output. */
     float destination[4] = {9, 9, 9, 9};

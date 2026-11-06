@@ -480,7 +480,7 @@ exposes every option and env knob this README documents. The page itself is the
 sibling `tools/web/h3_console.html`, read on every request, so editing the layout
 needs no restart. Left side: five categories (常用 / 参考与 LoRA / 提速 / 两趟采样 /
 专家，26 个控件与 34 个 `H3_DISABLE_*` 勾选按子组排好) plus a search box that
-matches label, flag, env name or hint across all 77 fields - `/` focuses it. The
+matches label, flag, env name or hint across all 73 fields - `/` focuses it. The
 canvas, frame ladder (`5+17n`), sigma grids and installed LoRAs are one-click
 chips, every field shows the exact `--flag` or `H3_ENV` it maps to, and the
 deviation chips list what differs from the engine defaults (click one to reset).
@@ -491,9 +491,11 @@ The schedule is validated before the run, not after the weight load: the grid
 must be strictly descending, have exactly `steps+1` values, end at 0 unless a
 pass-1 dump path is given, stay at 1000 for its first value unless a pass-2 input
 latent is given, and `--steps 1` only counts as a refinement pass. A pass-2 input
-latent that does not exist yet is refused with a hint to run pass 1 first, and
-the 两趟 tab can chain the two: pass 1 finishing with a dump auto-submits the
-measured two-step 768p tail.
+latent that does not exist yet is refused with a hint to run pass 1 first. The
+两趟 tab chains the two: when pass 1 finishes with a dump the console runs the
+released latent upscaler in node mode (its `--height`/`--width` are derived from
+the tail canvas) and then submits the two-step 768p tail with the refiner LoRA
+and `--token-reduction`. The engine no longer interpolates a mismatched dump.
 
 The form is rendered from the same table the server uses to build argv and env,
 so the command line in the preview is the command line that runs - copy it out
@@ -501,7 +503,8 @@ and the terminal gets the identical run. Reference media, LoRA and latent paths
 are browsable inside the repo, `~/models`, `~/.h3-console`, Desktop, Downloads
 and Movies only; nothing reads outside those, and non-`H3_*` env overrides are
 rejected. `--port` and `--repo` move the listener, `H3_MODEL_ROOT` and
-`H3_CONSOLE_HOME` move the defaults. Terminal-only flags (`--show`, `--zoom`)
+`H3_CONSOLE_HOME` move the defaults, and `H3_LIFT_SCRIPT` / `H3_LIFT_PYTHON`
+point the chained node lift at another install or a python with torch. Terminal-only flags (`--show`, `--zoom`)
 are deliberately not exposed. The engine is untouched - it receives the same
 flags it already accepts; verified by starting the anchor preset from the page
 and clicking 开始生成, which reproduced `2047c792433a29fdc3b424c26e4d53fe` in
@@ -807,31 +810,37 @@ AdaLN tables, 8.4 s with both; the whole DiT phase drops from 64.4 s to 29.1 s
 with byte-identical frames. The first run pays the 18 GiB write, and the cache
 directory wants roughly 19 GiB of free space.
 
-`H3_COND_CACHE=<dir>` persists the encoder outputs of a generation - the Qwen
-text embedding, the reference-image condition rows from the video VAE encoder,
-the DiT modality tags and the reference layout - so a later run with the same
-inputs skips the encoders entirely. A hit measured 114 s to 77 s at 864x480 and
-22 frames, which is the ~74 s of text, vision and reference encoding a 1344x768
-run pays. Entries are small (about 11 MB of embedding plus a few MB of rows) and
-`H3_COND_CACHE_WRITE=1` is still required to fill them.
+The conditioning cache is **always on**: every run reads it and every run fills
+it, because skipping encoders never changes a byte of what the DiT consumes.
+`H3_COND_CACHE=<dir>` only redirects the root; without it entries live under
+`$XDG_CACHE_HOME/h3/h3-cond-v2/` or `~/.cache/h3/h3-cond-v2/`. The store is
+capped at 20 entries and each write evicts the least recently written ones, so
+an always-on cache cannot grow without bound - the eviction count is printed
+with the write line. Entries are small (about 11 MB of embedding plus a few MB
+of rows).
 
-The key covers the prompt, the reference files, the render canvas and
-`--reference-image-size`, but **not** the seed - so repeated draws at one canvas
-(gacha, same-canvas refinement, chained segments of equal length and size) all
-hit. The canvas is in the key because reference images are resampled to the
-target area and the text sequence grows with the vision spans.
+What it persists is the Qwen text embedding, the reference-image condition rows
+from the video VAE encoder, the DiT modality tags and the reference layout, so a
+later run with the same inputs skips the encoders entirely. A hit measured 114 s
+to 77 s at 864x480 and 22 frames, which is the ~74 s of text, vision and
+reference encoding a 1344x768 run pays.
 
-`H3_COND_CARRY_ACROSS_CANVAS=1` drops the canvas from the key, which is exact
-rather than approximate **when the reference images are smaller than the render
-area**: `h3_reference_image_canvas` clamps their scale to 1.0, so the encoder
-outputs are byte-identical across canvases. Verified with 640x640 refs at
-864x480 and 1344x768 - the reference-image conditioning, the audio conditioning,
-the modality tags and the reference layout all hashed equal, and only the text
-embedding differed (which it does between two identical runs anyway). A
-two-pass tail carrying pass 1's conditioning measured 310 s against 342 s for
-recomputing it, with the same detail and 0.99 composition correlation. With
-1024x1024 refs the scale is below 1.0 at both canvases and the conditioning
-genuinely differs, so leave the flag off.
+The key covers the prompt, the reference files, `--frames`,
+`--reference-image-size` and - in place of the render canvas - **the media
+canvas each reference actually gets resampled to**, but **not** the seed. Size
+therefore drops out of the hit condition exactly when it is irrelevant and
+stays in when it is not: `h3_reference_image_canvas` clamps a reference's scale
+to 1.0 whenever the source is smaller than the target area, so the same 640x640
+refs at 864x480 and 1344x768 resolve to the same media canvas and one entry
+serves both - which is the two-pass tail carrying pass 1's conditioning,
+measured 310 s against 342 s for recomputing it, with the same detail and 0.99
+composition correlation. With 1024x1024 refs the scale is below 1.0 at 864x480
+and the conditioning genuinely differs, so an unpaired run misses and rebuilds
+it rather than silently packing a larger conditioning into a smaller canvas - a
+two-pass pair overrides this and inherits (see the two-pass section). A
+first/last frame is resampled to the render canvas itself, so those runs keep
+the canvas in the key. Repeated draws at one canvas (gacha, same-canvas
+refinement, chained segments of equal length and size) all hit.
 
 Each write and restore prints a fingerprint of the payload. That is what proves
 the round trip faithful, and it also showed that two identical commands encode
@@ -992,35 +1001,68 @@ sampler by default. `H3_CPU_SAMPLER=1` restores it on M5;
 ### Two-pass sampling (opt-in)
 
 `--dump-latent PATH` writes the joint video/audio latent after denoising, and
-`--init-latent PATH` starts a run from that dump instead of from pure noise. The
-dumped video grid is bilinearly refined to the new canvas and then re-noised to
-the schedule's first sigma with the released forward process
-`x = (1 - sigma) * x0 + sigma * noise`. Re-noising is the point: resampling the
-*noisy* latent would smooth away the high-frequency noise, so the model would be
-handed a sample whose noise is not what that sigma means at that resolution.
+`--init-latent PATH` starts a run from that dump instead of from pure noise.
+**The dump must already carry this run's latent grid.** Upscaling a draft is
+done outside the engine with the released latent upscaler (node normalization,
+which rewrites the dump header to the target grid); the engine no longer
+interpolates a mismatched latent, and a size mismatch fails before any weights
+load. Both streams are re-noised to the schedule's first sigma with the
+released forward process `x = (1 - sigma) * x0 + sigma * noise`. Re-noising is
+the point: handing the model a noisy latent whose noise had been smoothed by a
+resampler would give it a sample whose noise is not what that sigma means at
+that resolution.
 
 `--knots` supplies the second pass's sigma ladder. Pika H3 Flex's last two
 schedule points are `--knots 100,40,0` (sigma 0.5714, 0.3333, 0 at video shift
 12), which reproduces the tail of its own six-step recipe on a larger canvas.
 `--audio-frozen` zeroes the audio schedule so every audio Euler delta is zero and
 the dialogue recorded by the first pass survives the refinement unchanged; it
-requires `--init-latent`. Both passes must keep the same prompt, references and
-frame count — the temporal and audio shapes are checked on load, and a knot grid
-starting below 1000 is rejected without `--init-latent` because there would be
-nothing to re-noise. A missing or truncated dump fails before any weight loads.
+requires `--init-latent`. A knot grid starting below 1000 is rejected without
+`--init-latent` because there would be nothing to re-noise. A missing or
+truncated dump fails before any weight loads.
 
-`--refine-pixels` changes how the dumped latent reaches the new canvas. Without
-it the latent is bilinearly resampled, which measured unusable: at both a
-1.5556x and an exact 2x ratio the tail steps rendered the interpolation
-structure as dark strokes over fine fur, while the same handoff with no
-resampling at all stayed clean — so the problem is leaving the image manifold,
-not the ratio. With the flag the pass decodes the dumped latent, resamples the
-frames with vImage, and re-encodes them, at the cost of one extra VAE decode and
-encode at the target canvas.
+**Within a two-pass run the conditioning is the draft's, full stop.** Because
+either flag marks the run as part of a pair (`--dump-latent` for the draft,
+`--init-latent` for the tail), the conditioning key for both drops the
+resolution, the reference media and the first/last frames and keeps only
+`prompt`, `--frames` and `--reference-image-size`. The tail therefore hits even
+when it is launched at another canvas and without re-passing `--ref-image` or
+`--first-frame`, and it inherits the draft's reference tokens and keyframe
+layout rather than drawing a second, different encoder realization of them -
+which matters because the encoders are not reproducible run to run, so a
+recomputed conditioning would quietly change the thing you are trying to
+measure. If the tail's own flags disagree with the cached entry, the run says
+so on stderr instead of pretending they matched. A refinement pass that finds no
+cache entry **fails** rather than re-encoding; `H3_COND_REQUIRE_HIT=0` restores
+the old behaviour of recomputing with a warning. Runs that are not part of a
+pair keep the full key (canvas, media files, keyframes), so different shots
+never share an entry.
 
-Measured on the S17 shot, 480p to 768p, same seed and references. Pass 1 is
-Flex six steps unless the row says otherwise; the last three rows stop pass 1 at
-sigma 0.923 instead (four steps of `--knots 1000,875,750,625,500`):
+One boundary survives the simplification, and it is geometric rather than
+bookkeeping: a **keyframe** latent is shaped by the canvas it was encoded at
+(`h3_augment_conditions` computes the span from the current canvas and rejects
+`span * count != video_elements`), so an FL2VA pair using `--first-frame` or
+`--last-frame` must render **both passes at the same canvas** - it now fails
+with `the cached keyframe conditioning does not fit this canvas` instead of the
+old opaque `cannot apply seeded condition augmentation`. A Ref2VA pair has no
+such limit: its reference spans come from the cached `layout_ref` geometry, so a
+draft's reference conditioning carries into a tail at another canvas.
+
+The engine's own upscaling handoffs were removed. The old default bilinearly
+resampled the dumped latent to the new canvas; at both a 1.5556x and an exact
+2x ratio the tail steps rendered the interpolation structure as strokes over
+fine fur, and on high-motion shots it left a translucent hair-thin strand that
+no number of tail steps removed. `--refine-pixels` (a VAE decode / resample /
+re-encode round trip) was a clean but soft 20.4-minute alternative, and
+`--lift-rho` was a consistency correction on top of the interpolation. Neither
+is in the tree anymore: use the released latent upscaler, whose node
+normalization is trained together with the regenerate-refiner tail LoRA. The
+table below is kept as the measurement that led to the removal.
+
+Historical A/B for those removed handoffs, measured on the S17 shot, 480p to
+768p, same seed and references. Pass 1 is Flex six steps unless the row says
+otherwise; the last three rows stop pass 1 at sigma 0.923 instead (four steps
+of `--knots 1000,875,750,625,500`):
 
 | Handoff | Result | Wall (both passes) |
 | --- | --- | --- |
@@ -1097,14 +1139,27 @@ So two-pass buys **composition control, not detail**. Stop pass 1 high in the
 schedule and it inherits composition only, cleanly; stop it low and it tries to
 inherit detail and ghosts instead:
 
+The surviving recipe is a draft at 672x384, an exact 2x **node lift** with the
+released latent upscaler (which rewrites the dump header to the target grid),
+then **two** tail steps at 1344x768 with the pika + regenerate-refiner merged
+LoRA and `--token-reduction`. The upscaler and that refiner are trained as a
+pair; the refiner belongs to the refinement pass only - on a full-step pass it
+changes the shot. The measurements that settled two steps plus token reduction
+are in the `h3-longtake-chaining` skill's default recipe.
+
 ```
 h3 ... --lora pika_h3_flex_ref2va_comfy_bf16.safetensors --steps 4 --shift 12 \
-       --audio-shift 3 --knots 1000,875,750,625,500 --width 864 --height 480 \
+       --audio-shift 3 --knots 1000,875,750,625,500 --width 672 --height 384 \
        --dump-latent /tmp/seed.latent
-h3 ... --lora pika_h3_flex_ref2va_comfy_bf16.safetensors --steps 2 --shift 12 \
-       --audio-shift 3 --knots 500,125,0 --init-latent /tmp/seed.latent \
-       --audio-frozen --width 1344 --height 768
+python3 <h3-longtake-chaining>/scripts/latent_lift.py /tmp/seed.latent \
+       -o /tmp/seed.lifted.latent    # node mode, exact 2x, header rewritten
+h3 ... --lora pika_flex_plus_regenerate_r16.safetensors --steps 2 --shift 12 \
+       --audio-shift 3 --knots 500,125,0 --init-latent /tmp/seed.lifted.latent \
+       --audio-frozen --token-reduction --width 1344 --height 768
 ```
+
+The tail needs no `--ref-image` or `--first-frame` repeated on its command line:
+it inherits the draft's conditioning, including its reference tokens.
 
 Two tail steps are enough at sigma 0.923 even though one step from sigma 0.333
 smears: the model's velocity is well conditioned for a large jump in the
@@ -1120,7 +1175,10 @@ but with the bilinear lift it measures worse than re-noising: bilinearly
 resampling a noise field correlates it, and the model renders that correlation as
 content — a full-frame rainbow moire at 11.5 min. A partial pass therefore always
 projects the clean endpoint it predicts at its stop sigma, and every second pass
-re-noises. Nothing in the tree carries that opt-out anymore.
+re-noises. Nothing in the tree carries that opt-out anymore. The bilinear
+lift, the consistency-lift correction (`--lift-rho`) and `--refine-pixels` were
+removed from the engine too: a mismatched dump now fails instead of being
+interpolated.
 
 What did pay off is the solver: `--sampler renoise` beat Euler on every grid
 tested, and the released Flex ladder is

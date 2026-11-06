@@ -27,6 +27,10 @@ struct h3_ctx {
     h3_layout_ref *conditioning_references;
     size_t conditioning_reference_count;
     int conditioning_present;
+    /* Which keyframes the cached conditioning encodes: bit 0 = first frame,
+     * bit 1 = last frame. A two-pass tail inherits these rather than deriving
+     * them from its own flags, because the draft is what decided the layout. */
+    int conditioning_keyframes;
     char *dit_key;
     struct h3_dit *dit;
     char *video_decoder_key;

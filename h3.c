@@ -49,6 +49,7 @@ static void h3_conditioning_cache_clear(h3_ctx *ctx) {
     ctx->conditioning_audio_elements = 0;
     ctx->conditioning_reference_count = 0;
     ctx->conditioning_present = 0;
+    ctx->conditioning_keyframes = 0;
 }
 
 void h3_cache_clear(h3_ctx *ctx) {
@@ -163,21 +164,39 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
     h3_key key = {0};
     if (!h3_key_append(&key, "mode=%d|prompt=%zu:%s", ref2va,
                        strlen(prompt), prompt)) goto failed;
-    if (!ref2va && !params->first_frame && !params->last_frame) return key.text;
-    /* The conditioning depends on the canvas only through the size each
-     * reference is resampled to, and h3_reference_image_canvas clamps that to
-     * the source when the source is smaller than the target area. With such
-     * refs the encoder outputs are byte-identical across canvases - verified -
-     * so this opt-in lets one pass carry them to another. A conditioning that
-     * does not fit the new canvas is still caught by the packing-size check. */
-    const char *carry = getenv("H3_COND_CARRY_ACROSS_CANVAS");
-    int carry_across = carry && *carry && strcmp(carry, "0");
-    if (carry_across) {
-        if (!h3_key_append(&key, "|image-size=%d",
+    /* A two-pass run shares one conditioning between its draft and its tail,
+     * and the tail is routinely launched at another canvas and without
+     * re-passing the reference media or the keyframes. So for both passes the
+     * key carries only the prompt plus the shapes the encoder output depends
+     * on: resolution, reference media and first/last frames are excluded, and
+     * whatever the draft encoded is what the tail inherits. The cached entry
+     * keeps its own reference count and keyframe flags, and the restore names
+     * the difference out loud rather than letting it read as a sampler change. */
+    if ((params->init_latent && *params->init_latent) ||
+        (params->dump_latent && *params->dump_latent)) {
+        if (!h3_key_append(&key, "|two-pass|frames=%d|image-size=%d",
+                           params->frames,
                            params->reference_image_size)) goto failed;
-    } else if (!h3_key_append(&key, "|render=%dx%d|frames=%d|image-size=%d",
-                       render_width, render_height, params->frames,
+        return key.text;
+    }
+    if (!ref2va && !params->first_frame && !params->last_frame) return key.text;
+    /* Size belongs in the key only through what the encoders actually consumed,
+     * never through the canvas the run happens to target. A reference image is
+     * resampled by h3_reference_image_canvas, which clamps the scale to 1.0
+     * whenever the source is smaller than the target area, so the same refs at
+     * 864x480 and 1344x768 produce byte-identical conditioning and one entry
+     * serves both - which is exactly the two-pass tail that used to re-run the
+     * text, vision and reference-VAE encoders for a second time. When the scale
+     * really is below 1.0 the resolved media canvas differs, the entry misses,
+     * and the conditioning is rebuilt: that is what makes carrying across
+     * canvases exact rather than a bet on the packing-size check. */
+    if (!h3_key_append(&key, "|frames=%d|image-size=%d", params->frames,
                        params->reference_image_size)) goto failed;
+    /* A first/last frame is resampled to the render canvas itself, so for those
+     * runs the canvas genuinely is part of what the encoder consumed. */
+    if ((params->first_frame || params->last_frame) &&
+        !h3_key_append(&key, "|keyframe-canvas=%dx%d", render_width,
+                       render_height)) goto failed;
     if (!h3_key_file(&key, "first", params->first_frame) ||
         !h3_key_file(&key, "last", params->last_frame)) goto failed;
     for (size_t index = 0; index < params->reference_count; index++) {
@@ -186,6 +205,31 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
                            reference->include_embedded_audio) ||
             !h3_key_file(&key, "media", reference->path) ||
             !h3_key_file(&key, "audio", reference->audio_path)) goto failed;
+        if (reference->kind == H3_REFERENCE_AUDIO || !reference->path) continue;
+        int source_width = 0, source_height = 0;
+        int media_width = 0, media_height = 0;
+        char note[256];
+        int image = reference->kind == H3_REFERENCE_IMAGE;
+        int resolved =
+            h3_ffprobe_visual_size(reference->path, &source_width,
+                                   &source_height, note, sizeof(note)) &&
+            (image ? h3_reference_image_canvas(
+                         source_width, source_height, render_width,
+                         render_height,
+                         params->reference_image_size ==
+                             H3_REFERENCE_IMAGE_MAX ? 2048 : 0,
+                         &media_width, &media_height)
+                   : h3_reference_video_canvas(source_width, source_height,
+                                               &media_width, &media_height));
+        if (!resolved) {
+            /* Media we cannot inspect is keyed on the canvas, the conservative
+             * side: it costs a recompute, never a wrong reuse. */
+            if (!h3_key_append(&key, "|media-canvas=%dx%d", render_width,
+                               render_height)) goto failed;
+            continue;
+        }
+        if (!h3_key_append(&key, "|media-canvas=%dx%d", media_width,
+                           media_height)) goto failed;
     }
     return key.text;
 failed:
@@ -271,7 +315,7 @@ static int h3_conditioning_cache_store(
         const float *video, size_t video_elements,
         const float *audio, size_t audio_elements,
         const h3_layout_ref *references, size_t reference_count,
-        int conditioned) {
+        int conditioned, int keyframe_flags) {
     h3_text_embedding copy;
     if (!h3_text_embedding_copy(&copy, text)) return 0;
     float *video_copy = NULL;
@@ -313,6 +357,7 @@ static int h3_conditioning_cache_store(
     ctx->conditioning_references = reference_copy;
     ctx->conditioning_reference_count = reference_count;
     ctx->conditioning_present = conditioned;
+    ctx->conditioning_keyframes = keyframe_flags;
     return 1;
 }
 
@@ -324,7 +369,8 @@ static int h3_conditioning_adopt(h3_ctx *ctx, char *key_copy,
                                  size_t video_elements, float *audio,
                                  size_t audio_elements,
                                  h3_layout_ref *references,
-                                 size_t reference_count, int conditioned) {
+                                 size_t reference_count, int conditioned,
+                                 int keyframe_flags) {
     h3_text_embedding copy;
     if (!key_copy || !h3_text_embedding_copy(&copy, text)) {
         free(key_copy);
@@ -344,6 +390,7 @@ static int h3_conditioning_adopt(h3_ctx *ctx, char *key_copy,
     ctx->conditioning_references = references;
     ctx->conditioning_reference_count = reference_count;
     ctx->conditioning_present = conditioned;
+    ctx->conditioning_keyframes = keyframe_flags;
     return 1;
 }
 
@@ -389,16 +436,23 @@ static int h3_conditioning_cache_load(
     return 1;
 }
 
-/* The encoder outputs depend on the prompt, the reference media and the render
- * canvas, not on which pass they are used in, so a second process can read them
- * instead of running the Qwen text encoder, the vision encoder and the
- * reference-image video VAE encode again: measured 74 s of a 1344x768 tail.
- * Reads happen whenever H3_COND_CACHE names a directory; filling it stays
- * opt-in through H3_COND_CACHE_WRITE so no run silently writes to disk. */
+/* The encoder outputs depend on the prompt and on the media the encoders
+ * actually consumed, not on which pass they are used in, so a second process
+ * can read them instead of running the Qwen text encoder, the vision encoder
+ * and the reference-image video VAE encode again: measured 74 s of a 1344x768
+ * tail. This cache is always on: it is read whenever a run could use a hit and
+ * written whenever a run produced something worth keeping, because skipping
+ * encoders never changes a byte of what the DiT consumes. H3_COND_CACHE
+ * redirects the root; without it entries live under $XDG_CACHE_HOME/h3 or
+ * $HOME/.cache/h3. The store is bounded to H3_COND_ENTRIES entries and the
+ * least recently written ones are removed, so an always-on cache cannot grow
+ * without limit. */
 #define H3_COND_MAGIC 0x4E434F31u /* "1OCN" */
-#define H3_COND_VERSION 1u
+#define H3_COND_VERSION 2u
 #define H3_COND_CACHE_ENV "H3_COND_CACHE"
-#define H3_COND_WRITE_ENV "H3_COND_CACHE_WRITE"
+#define H3_COND_NAMESPACE "h3-cond-v3|"
+#define H3_COND_NAMESPACE_DIR "h3-cond-v3"
+#define H3_COND_ENTRIES 20u
 #define H3_COND_FILE "conditioning.bin"
 
 typedef struct {
@@ -411,9 +465,15 @@ typedef struct {
     uint64_t reference_count;
     uint32_t conditioned;
     uint32_t tags_present;
+    uint32_t keyframe_flags;
+    /* Explicit rather than left to the compiler: the whole struct is written
+     * verbatim, and padding bytes would make two identical cache entries
+     * differ in the file, which is exactly the instrument used to prove the
+     * round trip faithful. */
+    uint32_t reserved;
 } h3_cond_header;
 
-_Static_assert(sizeof(h3_cond_header) == 56,
+_Static_assert(sizeof(h3_cond_header) == 64,
                "the conditioning cache header layout is fixed");
 
 static int h3_conditioning_read(FILE *stream, void *buffer, size_t elements,
@@ -500,7 +560,7 @@ static int h3_conditioning_write(FILE *stream, const void *buffer,
 static int h3_conditioning_file(const char *identity, char *path, size_t size) {
     char directory[640];
     if (!identity || !*identity ||
-        !h3_cache_directory_text(H3_COND_CACHE_ENV, "h3-cond-v1|", identity,
+        !h3_cache_directory_text(H3_COND_CACHE_ENV, H3_COND_NAMESPACE, identity,
                                  directory, sizeof(directory)) ||
         !h3_cache_path(directory, H3_COND_FILE, path, size)) return 0;
     return 1;
@@ -558,7 +618,8 @@ static int h3_conditioning_disk_restore(h3_ctx *ctx, const char *identity,
                                (size_t)header.video_elements, audio,
                                (size_t)header.audio_elements, references,
                                (size_t)header.reference_count,
-                               (int)header.conditioned)) {
+                               (int)header.conditioned,
+                               (int)header.keyframe_flags)) {
         free(values); free(tags);
         return 0;
     }
@@ -572,10 +633,10 @@ static int h3_conditioning_disk_restore(h3_ctx *ctx, const char *identity,
 }
 
 static void h3_conditioning_disk_store(const h3_ctx *ctx) {
-    if (!h3_cache_env_flag(H3_COND_WRITE_ENV) || !ctx->conditioning_key ||
-        !ctx->conditioning_values || !ctx->conditioning_tokens) return;
+    if (!ctx->conditioning_key || !ctx->conditioning_values ||
+        !ctx->conditioning_tokens) return;
     char directory[640], path[832], temporary[848], reason[256] = "";
-    if (!h3_cache_directory_text(H3_COND_CACHE_ENV, "h3-cond-v1|",
+    if (!h3_cache_directory_text(H3_COND_CACHE_ENV, H3_COND_NAMESPACE,
                                  ctx->conditioning_key, directory,
                                  sizeof(directory)) ||
         !h3_cache_prepare(directory, reason, sizeof(reason)) ||
@@ -596,7 +657,8 @@ static void h3_conditioning_disk_store(const h3_ctx *ctx) {
         (uint64_t)ctx->conditioning_audio_elements,
         (uint64_t)ctx->conditioning_reference_count,
         (uint32_t)(ctx->conditioning_present ? 1 : 0),
-        (uint32_t)(ctx->conditioning_tags ? 1 : 0)
+        (uint32_t)(ctx->conditioning_tags ? 1 : 0),
+        (uint32_t)ctx->conditioning_keyframes, 0u
     };
     FILE *stream = fopen(temporary, "wb");
     if (!stream) return;
@@ -618,14 +680,20 @@ static void h3_conditioning_disk_store(const h3_ctx *ctx) {
             sizeof(*ctx->conditioning_references));
     if (fclose(stream) != 0) ok = 0;
     if (ok && rename(temporary, path) == 0) {
+        char base[512] = "";
+        size_t removed = h3_cache_base_dir(H3_COND_CACHE_ENV, base,
+                                           sizeof(base)) ?
+            h3_cache_trim(base, H3_COND_NAMESPACE_DIR, H3_COND_ENTRIES) : 0;
         fprintf(stderr, "h3: conditioning written to the disk cache "
                 "(fingerprint %016llx | text %016llx refs %016llx audio "
-                "%016llx meta %016llx)\n",
+                "%016llx meta %016llx)%s%zu stale entr%s\n",
                 (unsigned long long)h3_conditioning_fingerprint(ctx),
                 (unsigned long long)h3_conditioning_fingerprint_part(ctx, 0),
                 (unsigned long long)h3_conditioning_fingerprint_part(ctx, 1),
                 (unsigned long long)h3_conditioning_fingerprint_part(ctx, 2),
-                (unsigned long long)h3_conditioning_fingerprint_part(ctx, 3));
+                (unsigned long long)h3_conditioning_fingerprint_part(ctx, 3),
+                removed ? ", evicted " : "", removed,
+                removed == 1 ? "y" : "ies");
         return;
     }
     remove(temporary);
@@ -642,6 +710,7 @@ static void h3_augment_span(float *values, size_t count, uint64_t seed) {
 static int h3_augment_conditions(const h3_params *params, int ref2va,
                                  int render_width, int render_height,
                                  const h3_layout_ref *references,
+                                 size_t reference_count,
                                  float *video, size_t video_elements,
                                  float *audio, size_t audio_elements) {
     size_t video_offset = 0;
@@ -661,7 +730,11 @@ static int h3_augment_conditions(const h3_params *params, int ref2va,
         }
         return video_offset == video_elements && audio_elements == 0;
     }
-    for (size_t index = 0; index < params->reference_count; index++) {
+    /* Bound by the references the conditioning actually encodes, which on a
+     * two-pass hit is the draft's count, not this command line's - otherwise a
+     * tail that inherits the reference tokens would augment zero spans and then
+     * fail the "consumed everything" check below. */
+    for (size_t index = 0; index < reference_count; index++) {
         const h3_layout_ref *reference = &references[index];
         if (reference->kind != H3_LAYOUT_REF_AUDIO) {
             size_t span = (size_t)reference->latent_t *
@@ -961,9 +1034,6 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
                          params->init_latent);
             return 0;
         }
-    } else if (params->refine_pixels) {
-        h3_set_error(ctx, "--refine-pixels needs --init-latent to round-trip");
-        return 0;
     }
     if (audio_frozen && !(params->init_latent && *params->init_latent)) {
         h3_set_error(ctx, "H3_AUDIO_FROZEN needs --init-latent to carry; "
@@ -1244,271 +1314,53 @@ static float *h3_extract_vision_pair(const float *pixels, int frames,
     return pair;
 }
 
-/* Round-trip a dumped latent through the video VAE so the resolution change
- * happens on the image manifold: decode at the source canvas, resample in
- * pixel space, re-encode at this run's canvas. Interpolating the latent
- * directly leaves off-manifold structure that the tail steps render as strokes.
- * On success the caller owns latent->values through h3_video_latent_free. */
-static int h3_latent_refine_pixels(const char *vae_path, const float *source,
-                                   const h3_latent_grid *from,
-                                   int target_width, int target_height,
-                                   int target_latent_time,
-                                   h3_video_vae_progress progress,
-                                   void *opaque, h3_video_latent *latent,
-                                   char *error, size_t error_size) {
-    h3_video_frames frames = {0};
-    uint8_t *packed = NULL, *resized = NULL;
-    float *pixels = NULL;
-    int frame_count = 0, source_width = 0, source_height = 0;
-    memset(latent, 0, sizeof(*latent));
-    if (!h3_video_vae_decode(vae_path, "h3_shaders.metal", source,
-                             from->video_t, from->video_h, from->video_w,
-                             progress, opaque, &frames, error, error_size))
-        return 0;
-    frame_count = frames.frames;
-    source_height = frames.height;
-    source_width = frames.width;
-    size_t source_pixels = (size_t)frame_count * (size_t)source_height *
-                           (size_t)source_width * 3;
-    packed = malloc(source_pixels);
-    if (!packed) {
-        h3_video_frames_free(&frames);
-        snprintf(error, error_size, "out of memory packing refined frames");
-        return 0;
-    }
-    for (size_t index = 0; index < source_pixels; index++) {
-        float value = frames.rgb[index];
-        if (value <= 0.0f) value = 0.0f;
-        if (value >= 1.0f) value = 1.0f;
-        packed[index] = (uint8_t)(value * 255.0f + 0.5f);
-    }
-    h3_video_frames_free(&frames);
-    if (!h3_resize_rgb24_high_quality(packed, frame_count, source_width,
-                                      source_height, target_width,
-                                      target_height, &resized) || !resized) {
-        free(packed);
-        if (error && error_size)
-            snprintf(error, error_size, "cannot resample frames for refinement");
-        return 0;
-    }
-    free(packed);
-    size_t area = (size_t)target_height * (size_t)target_width;
-    if (area > SIZE_MAX / 3 / (size_t)frame_count) {
-        free(resized);
-        snprintf(error, error_size, "refinement canvas is too large");
-        return 0;
-    }
-    pixels = malloc((size_t)3 * (size_t)frame_count * area * sizeof(*pixels));
-    if (!pixels) {
-        free(resized);
-        snprintf(error, error_size, "out of memory staging refined pixels");
-        return 0;
-    }
-    /* The encoder wants channel-major [3][time][height][width] in [0, 1]. */
-    for (int frame = 0; frame < frame_count; frame++)
-        for (size_t pixel = 0; pixel < area; pixel++) {
-            const uint8_t *rgb = resized + ((size_t)frame * area + pixel) * 3;
-            size_t plane = (size_t)frame * area + pixel;
-            size_t stride = (size_t)frame_count * area;
-            pixels[plane] = (float)rgb[0] * (1.0f / 255.0f);
-            pixels[stride + plane] = (float)rgb[1] * (1.0f / 255.0f);
-            pixels[2 * stride + plane] = (float)rgb[2] * (1.0f / 255.0f);
-        }
-    free(resized);
-    /* The released video VAE is temporally asymmetric: the decoder maps the
-     * DiT's 2+5k latent frames onto a 5+17k frame cadence, while one encode of
-     * the whole clip collapses it to (frames+3)/4. Encoding a 5-frame head and
-     * then 17-frame groups reproduces the DiT's temporal grid exactly. */
-    h3_video_encoder *encoder = h3_video_encoder_load(
-        vae_path, "h3_shaders.metal", error, error_size);
-    if (!encoder) {
-        free(pixels);
-        if (error && error_size && !*error)
-            snprintf(error, error_size, "cannot load the visual encoder");
-        return 0;
-    }
-    size_t plane = (size_t)target_height * (size_t)target_width;
-    size_t latent_area = (size_t)(target_height / 16) * (size_t)(target_width / 16);
-    size_t channels = 24;
-    if (target_latent_time < 1 ||
-        latent_area > SIZE_MAX / channels / (size_t)target_latent_time) {
-        h3_video_encoder_free(encoder);
-        free(pixels);
-        snprintf(error, error_size, "refinement canvas is too large");
-        return 0;
-    }
-    float *values = calloc(channels * (size_t)target_latent_time * latent_area,
-                           sizeof(*values));
-    int frame_offset = 0, latent_offset = 0, ok = values != NULL;
-    if (!ok && error && error_size)
-        snprintf(error, error_size, "out of memory assembling the refined latent");
-    while (ok && frame_offset < frame_count) {
-        int chunk = frame_offset == 0 ? 5 : 17;
-        if (frame_offset + chunk > frame_count) chunk = frame_count - frame_offset;
-        float *slice = malloc((size_t)3 * (size_t)chunk * plane * sizeof(*slice));
-        if (!slice) {
-            ok = 0;
-            if (error && error_size)
-                snprintf(error, error_size, "out of memory slicing refinement frames");
-            break;
-        }
-        for (int channel = 0; channel < 3; channel++)
-            memcpy(slice + (size_t)channel * chunk * plane,
-                   pixels + ((size_t)channel * frame_count + frame_offset) * plane,
-                   (size_t)chunk * plane * sizeof(*slice));
-        h3_video_latent part = {0};
-        ok = h3_video_encoder_encode(encoder, slice, chunk, target_height,
-                                     target_width, progress, opaque, &part,
-                                     error, error_size);
-        free(slice);
-        if (ok && (size_t)part.height * (size_t)part.width != latent_area) {
-            ok = 0;
-            snprintf(error, error_size,
-                     "a refined chunk is %dx%d latent, expected %dx%d",
-                     part.width, part.height,
-                     (int)(target_width / 16), (int)(target_height / 16));
-        }
-        if (ok && latent_offset + part.time > target_latent_time) {
-            ok = 0;
-            snprintf(error, error_size, "the refined latent has too many frames");
-        }
-        if (ok) {
-            for (size_t channel = 0; channel < channels; channel++)
-                memcpy(values + (channel * target_latent_time + latent_offset) *
-                           latent_area,
-                       part.values + channel * (size_t)part.time * latent_area,
-                       (size_t)part.time * latent_area * sizeof(*values));
-            latent_offset += part.time;
-        }
-        h3_video_latent_free(&part);
-        frame_offset += chunk;
-    }
-    h3_video_encoder_free(encoder);
-    free(pixels);
-    if (ok && latent_offset != target_latent_time) {
-        ok = 0;
-        if (error && error_size)
-            snprintf(error, error_size,
-                     "the refined latent has %d frames, expected %d",
-                     latent_offset, target_latent_time);
-    }
-    if (!ok) {
-        free(values);
-        return 0;
-    }
-    latent->time = target_latent_time;
-    latent->height = target_height / 16;
-    latent->width = target_width / 16;
-    latent->values = values;
-    return 1;
-}
-
-/* Seed a second pass from a dumped joint latent. The video grid is bilinearly
- * refined to this run's canvas and both streams are re-noised to their first
- * sigma with the caller's already filled noise, so the released single-pass
- * path never reaches this function. Time and channel shapes must match: only
- * the spatial canvas is allowed to grow. */
+/* Seed a second pass from a dumped joint latent. The dump must already carry
+ * this run's latent grid: upscaling a draft is done outside this engine by the
+ * released latent upscaler, which rewrites the dump header to the target grid.
+ * The engine used to bilinearly interpolate a mismatched dump, but that left a
+ * translucent strand no number of tail steps removes, so interpolation and its
+ * consistency-lift / VAE-round-trip variants were removed. Both streams are
+ * re-noised to the schedule's first sigma with the caller's filled noise. */
 static int h3_seed_from_dump(const h3_dit *dit, const h3_params *params,
                              float video_sigma, float audio_sigma,
-                             const char *vae_path,
-                             h3_video_vae_progress progress, void *opaque,
                              float *video, size_t video_elements,
                              float *audio, size_t audio_elements,
                              char *error, size_t error_size) {
     h3_latent_grid source, target;
     float *clean_video = NULL, *clean_audio = NULL;
-    float *resampled = NULL;
-    h3_video_latent refined = {0};
     if (error && error_size) error[0] = '\0';
     if (!h3_latent_load(params->init_latent, &source, &clean_video,
                         &clean_audio, error, error_size)) return 0;
     h3_dit_latent_grid(dit, &target);
     int ok = source.video_channels == target.video_channels &&
         source.video_t == target.video_t &&
+        source.video_h == target.video_h &&
+        source.video_w == target.video_w &&
         source.audio_channels == target.audio_channels &&
         source.audio_streams == target.audio_streams &&
         source.audio_t == target.audio_t &&
-        h3_latent_audio_elements(&source) == audio_elements;
-    /* SelfLift's paired lift: the direct latent resample is cheap but leaves
-     * the image manifold, the pixel-VAE anchor stays on it but costs a decode
-     * and an encode. Their residual is the artifact-risk map, so with rho above
-     * zero both are built and only the most disagreeing locations are pulled
-     * towards the anchor. rho = 0 with --refine-pixels is the pure anchor and
-     * rho = 0 without it is the pure direct lift. */
-    float rho = params->lift_rho;
-    float w_min = params->lift_wmin > 0.0f ? params->lift_wmin : 0.5f;
-    float w_max = params->lift_wmax > 0.0f ? params->lift_wmax : 1.0f;
-    h3_latent_grid lifted = source;
-    lifted.video_h = target.video_h;
-    lifted.video_w = target.video_w;
-    float *direct = NULL, *anchor = NULL;
-    if (ok && (!params->refine_pixels || rho > 0.0f)) {
-        direct = h3_latent_resample_video(clean_video, &source,
-                                          target.video_h, target.video_w);
-        ok = direct != NULL;
-    }
-    if (ok && (params->refine_pixels || rho > 0.0f)) {
-        ok = h3_latent_refine_pixels(vae_path, clean_video, &source,
-                                     target.video_w * 16, target.video_h * 16,
-                                     target.video_t, progress, opaque, &refined,
-                                     error, error_size);
-        if (ok && (refined.time != target.video_t ||
-                   refined.height != target.video_h ||
-                   refined.width != target.video_w)) {
-            if (error && error_size)
-                snprintf(error, error_size,
-                         "the refined latent is %dx%dx%d, expected %dx%dx%d",
-                         refined.time, refined.height, refined.width,
-                         target.video_t, target.video_h, target.video_w);
-            ok = 0;
-        }
-        if (ok) {
-            anchor = refined.values;
-            refined.values = NULL;
-        }
-        h3_video_latent_free(&refined);
-    }
-    if (ok && rho > 0.0f && direct && anchor) {
-        float weight = h3_latent_consistency_lift(direct, direct, anchor,
-                                                 &lifted, rho, w_min, w_max);
-        if (weight < 0.0f) {
-            ok = 0;
-            if (error && error_size)
-                snprintf(error, error_size, "the consistency lift failed");
-        } else {
-            fprintf(stderr, "h3: consistency lift corrected the top %.0f%% of "
-                    "locations at mean weight %.2f\n", rho * 100.0f, weight);
-            free(anchor);
-            anchor = NULL;
-        }
-    }
-    if (ok) {
-        resampled = direct ? direct : anchor;
-        direct = NULL;
-        anchor = NULL;
-    }
-    free(direct);
-    free(anchor);
-    if (ok && h3_latent_video_elements(&target) != video_elements) ok = 0;
+        h3_latent_audio_elements(&source) == audio_elements &&
+        h3_latent_video_elements(&target) == video_elements;
     if (ok) {
         if (video_sigma >= 0.9999f)
             fprintf(stderr, "h3: warning: the schedule starts at sigma 1, so "
                     "the dumped latent is discarded; give --knots a first "
                     "value below 1000\n");
-        h3_latent_mix_noise(video, resampled, video, video_elements,
+        h3_latent_mix_noise(video, clean_video, video, video_elements,
                             video_sigma);
         h3_latent_mix_noise(audio, clean_audio, audio, audio_elements,
                             audio_sigma);
         fprintf(stderr,
-                "h3: second pass seeded from %s (%dx%d -> %dx%d latent%s, "
+                "h3: second pass seeded from %s (%dx%d latent, "
                 "video sigma %.4f, audio sigma %.4f)\n", params->init_latent,
-                source.video_w, source.video_h, target.video_w,
-                target.video_h, params->refine_pixels ? " via VAE round-trip" : "",
-                video_sigma, audio_sigma);
+                target.video_w, target.video_h, video_sigma, audio_sigma);
     } else if (error && error_size && !*error)
         snprintf(error, error_size,
-                 "the dumped latent does not match this run's shape");
-    free(resampled);
+                 "the dumped latent is %dx%dx%d but this run needs %dx%dx%d; "
+                 "upscale it with the latent upscaler (node normalization) "
+                 "before --init-latent - the engine no longer resamples latents",
+                 source.video_w, source.video_h, source.video_t,
+                 target.video_w, target.video_h, target.video_t);
     free(clean_video);
     free(clean_audio);
     return ok;
@@ -1754,20 +1606,77 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         if (conditioning_hit && *disk_note)
             fprintf(stderr, "h3: warning: %s\n", disk_note);
     }
+    /* A refinement pass exists to continue a draft, and the encoders are not
+     * reproducible run to run, so recomputing here would hand the tail a
+     * different text realization than the one that draft was reviewed with -
+     * silently, and looking like a sampler difference. Require the hit. */
+    if (!conditioning_hit && ctx->cache_enabled && params->init_latent &&
+        *params->init_latent) {
+        const char *relax = getenv("H3_COND_REQUIRE_HIT");
+        if (relax && (!strcmp(relax, "0") || !strcmp(relax, "no"))) {
+            fprintf(stderr, "h3: warning: this refinement pass has no "
+                    "conditioning cache hit, so it re-encodes instead of "
+                    "inheriting the draft's conditioning "
+                    "(H3_COND_REQUIRE_HIT=0)\n");
+        } else {
+            char base[512] = "";
+            if (!h3_cache_base_dir(H3_COND_CACHE_ENV, base, sizeof(base)))
+                snprintf(base, sizeof(base), "(no cache root resolved)");
+            fprintf(stderr, "h3: conditioning key: %s\n", conditioning_key);
+            h3_set_error(ctx,
+                "a refinement pass must inherit the draft's conditioning, but no "
+                "cache entry matched. A two-pass key is the prompt plus "
+                "--frames and --reference-image-size only - resolution, "
+                "reference media and first/last frames are deliberately "
+                "excluded - so run the draft with those three the same, or set "
+                "H3_COND_REQUIRE_HIT=0 to accept a fresh encoding. "
+                "Cache root: %s", base);
+            goto cleanup;
+        }
+    }
     char detail[512];
+    /* How many reference spans the conditioning in play encodes: the cached
+     * count on a hit (a two-pass tail may name none of them itself), this
+     * command line's count otherwise. */
+    size_t conditioning_reference_count = ref2va ? params->reference_count : 0;
     if (conditioning_hit) {
         size_t cached_reference_count = 0;
+        int two_pass = (params->init_latent && *params->init_latent) ||
+                       (params->dump_latent && *params->dump_latent);
         if (!h3_conditioning_cache_load(
                 ctx, &text, &condition_video_rows, &condition_video_elements,
                 &condition_audio_rows, &condition_audio_elements,
-                &layout_references, &cached_reference_count, &conditioned) ||
-            cached_reference_count != (ref2va ? params->reference_count : 0)) {
+                &layout_references, &cached_reference_count, &conditioned)) {
             h3_set_error(ctx, "cannot restore cached conditioning");
             goto cleanup;
         }
+        conditioning_reference_count = cached_reference_count;
+        if (cached_reference_count != (ref2va ? params->reference_count : 0)) {
+            if (!two_pass) {
+                h3_set_error(ctx, "cannot restore cached conditioning");
+                goto cleanup;
+            }
+            fprintf(stderr, "h3: warning: this run names %zu reference(s) but "
+                    "inherits the draft's %zu - in two-pass the draft decides "
+                    "the reference tokens\n",
+                    ref2va ? params->reference_count : (size_t)0,
+                    cached_reference_count);
+        }
         if (!ref2va) {
-            if (params->first_frame) keyframes[keyframe_count++] = 0;
-            if (params->last_frame)
+            /* The draft's flags, not this run's: the cached rows encode the
+             * keyframes it had, and the layout has to agree with them. */
+            int cached_flags = ctx->conditioning_keyframes;
+            int own_flags = (params->first_frame ? 1 : 0) |
+                            (params->last_frame ? 2 : 0);
+            if (two_pass && cached_flags != own_flags)
+                fprintf(stderr, "h3: warning: this run %s keyframes but the "
+                        "draft had %s - inheriting the draft's layout\n",
+                        own_flags ? "names" : "names no",
+                        cached_flags == 3 ? "first+last" :
+                        cached_flags == 1 ? "first" :
+                        cached_flags == 2 ? "last" : "none");
+            if (cached_flags & 1) keyframes[keyframe_count++] = 0;
+            if (cached_flags & 2)
                 keyframes[keyframe_count++] = temporal.frame_count - 1;
         }
         fprintf(stderr, "h3: conditioning cache hit\n");
@@ -2217,7 +2126,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                 condition_video_rows, condition_video_elements,
                 condition_audio_rows, condition_audio_elements,
                 layout_references, ref2va ? params->reference_count : 0,
-                conditioned))
+                conditioned,
+                (params->first_frame ? 1 : 0) | (params->last_frame ? 2 : 0)))
             fprintf(stderr, "h3: warning: could not retain conditioning cache\n");
         else
             fprintf(stderr, "h3: conditioning cache miss; stored exact BF16\n");
@@ -2226,9 +2136,18 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     if (conditioned && !h3_augment_conditions(
             params, ref2va, render_width, render_height, layout_references,
+            conditioning_reference_count,
             condition_video_rows, condition_video_elements,
             condition_audio_rows, condition_audio_elements)) {
-        h3_set_error(ctx, "cannot apply seeded condition augmentation");
+        /* The shape check that fails here is a canvas check for keyframe runs:
+         * a first/last frame latent is shaped by the canvas it was encoded at,
+         * so it is the one conditioning a canvas change cannot inherit. */
+        h3_set_error(ctx, conditioning_hit && !ref2va ?
+            "the cached keyframe conditioning does not fit this canvas: "
+            "--first-frame/--last-frame latents are shaped by the canvas they "
+            "were encoded at, so both passes of a two-pass pair must keep the "
+            "same canvas (Ref2VA references do carry across canvases)" :
+            "cannot apply seeded condition augmentation");
         goto cleanup;
     }
     if (progress.cancelled) goto cleanup;
@@ -2236,8 +2155,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     h3_layout_spec spec = {(int)text.tokens, temporal.video_t, latent_h,
                            latent_w, temporal.audio_t, temporal.frame_count,
                            keyframes, keyframe_count,
-                           layout_references,
-                           ref2va ? params->reference_count : 0};
+                           layout_references, conditioning_reference_count};
     if (!h3_layout_build(&spec, &layout, detail, sizeof(detail))) {
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
@@ -2378,8 +2296,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     /* The stochastic solver needs the run seed to redraw noise per step. */
     h3_dit_set_seed(dit, params->seed);
     if (params->init_latent && !h3_seed_from_dump(
-            dit, params, sigmas.video[0], sigmas.audio[0], vae_path,
-            h3_vae_progress_bridge, &progress, video, video_count,
+            dit, params, sigmas.video[0], sigmas.audio[0], video, video_count,
             audio, audio_count, detail, sizeof(detail))) {
         h3_set_error(ctx, "%s", detail);
         goto cleanup;

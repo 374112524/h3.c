@@ -209,8 +209,8 @@ int h3_schedule_parse_knots(const char *text, int evaluations, float *knots,
         if (end == cursor || !isfinite(value) || value < 0.0 || value > 1000.0)
             return 0;
         /* The grid may start below pure noise (a re-noised dump) and may stop
-         * above zero (a partial pass that lifts a still-noisy sample into the
-         * next canvas). Both are validated by the caller, which is the only
+         * above zero (a partial pass that leaves a still-noisy sample for the
+         * next pass). Both are validated by the caller, which is the only
          * place that knows what the sample actually holds. */
         if (index && (float)value >= knots[index - 1]) return 0;
         knots[index] = (float)value;

@@ -22,6 +22,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -38,6 +39,19 @@ LORA_ROOT = HOME / "models" / "h3-loras"
 TAOMATE = HOME / "models" / "TaoMate-H3" / "adapter_model.safetensors"
 INT8_CACHE = HOME / "models" / "h3-cache"
 PIKA = LORA_ROOT / "pika"
+# The regenerate-refiner merge: pika flex + 16 ranks of the Open-H3-Regenerate
+# refiner. It is a *refinement pass* adapter - it only earns its keep when the
+# tail is seeded from the latent upscaler, so it lives apart from the plain
+# turbo adapters.
+REGEN = LORA_ROOT / "open_regenerate_2k"
+REFINER_MERGE = REGEN / "pika_flex_plus_regenerate_r16.safetensors"
+# The only surviving two-pass handoff: the released latent upscaler in its
+# node-normalized mode. The engine no longer interpolates a mismatched dump,
+# so the console runs this between pass 1 and the tail. Override the interpreter
+# when torch lives in another python, or the script path for another install.
+LIFT_SCRIPT = Path(os.environ.get(
+    "H3_LIFT_SCRIPT", str(HOME / ".qoder-cn" / "skills" /
+                          "h3-longtake-chaining" / "scripts" / "latent_lift.py")))
 PROGRESS_RE = re.compile(r"([A-Za-z][A-Za-z /]{2,28}?)\s+(\d+)/(\d+)")
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -113,14 +127,14 @@ def media_fields():
               hint="FL2VA 首尾帧链路"),
         field("last_frame", "尾帧", "path", "media", "", kinds=[".png", ".jpg"]),
         field("ref_images", "参考图（Ref2VA，有序）", "paths", "media", [],
-              kinds=[".png", ".jpg"],
+              kinds=[".png", ".jpg"], flag="--ref-image",
               hint="面积 ≤414720px（如 864x480）时跨画布不变，可安全携带 conditioning"),
         field("ref_image_size", "参考图尺寸策略", "enum", "media", None,
               options=["match", "max"], flag="--ref-image-size"),
         field("ref_videos", "参考视频（含内嵌音频）", "paths", "media", [],
-              kinds=[".mp4", ".mov"]),
+              kinds=[".mp4", ".mov"], flag="--ref-video"),
         field("ref_silent_videos", "参考视频（静音）", "paths", "media", [],
-              kinds=[".mp4", ".mov"]),
+              kinds=[".mp4", ".mov"], flag="--ref-silent-video"),
         field("ref_audio", "独立参考音频", "path", "media", "",
               kinds=[".wav", ".mp3"]),
     ]
@@ -159,10 +173,10 @@ def speed_fields():
               env_only="H3_INT8_CACHE",
               hint="留空=不启用。实测逐位一致；本机 72 GiB 已建，载入 90s→56s"),
         field("cond_cache", "conditioning 缓存目录", "text", "speed", "",
-              env_only="H3_COND_CACHE", hint="实测逐位一致"),
-        field("cond_carry", "跨画布携带 conditioning", "bool", "speed", False,
-              env_only="H3_COND_CARRY_ACROSS_CANVAS",
-              hint="只在参考媒体面积 ≤414720px 时安全，否则静默塞进小画布"),
+              env_only="H3_COND_CACHE",
+              hint="始终读写，留空=用默认 ~/.cache/h3；实测逐位一致，最多 20 条，"
+                   "超出按写入时间淘汰最旧的。普通运行的键含画布/参考文件/首尾帧；"
+                   "一采二采（给了 dump/init latent）只按 提示词+帧数+参考图尺寸 命中"),
     ]
 
 
@@ -171,17 +185,15 @@ def twopass_fields():
         field("dump_latent", "一采落盘路径", "text", "twopass", "",
               flag="--dump-latent", hint="给了一采就存 joint latent，供二采吃"),
         field("init_latent", "二采输入 latent", "text", "twopass", "",
-              flag="--init-latent"),
-        field("refine_pixels", "像素域往返", "bool", "twopass", False,
-              flag="--refine-pixels", hint="实测干净但比原生软，代价 20.4 分钟"),
+              flag="--init-latent",
+              hint="二采强制命中 conditioning 缓存并继承一采的参考图/首尾帧；"
+                   "未命中直接报错（H3_COND_REQUIRE_HIT=0 可放行）"),
+        field("cond_relax", "二采允许重算 conditioning", "bool", "twopass", False,
+              ignored=True, env=[("H3_COND_REQUIRE_HIT", "0")],
+              hint="默认不勾：命中不上一律失败，避免悄悄换一份文本实现。"
+                   "勾选=未命中时只警告并重新编码，A/B 不再可比"),
         field("audio_frozen", "音频冻结", "bool", "twopass", False,
               flag="--audio-frozen", env=[("H3_AUDIO_FROZEN", "1")]),
-        field("lift_rho", "一致性 lift 比例", "float", "twopass", None, min=0.0,
-              max=1.0, flag="--lift-rho"),
-        field("lift_wmin", "lift 权重下限", "float", "twopass", None, min=0.0,
-              max=2.0, flag="--lift-wmin"),
-        field("lift_wmax", "lift 权重上限", "float", "twopass", None, min=0.0,
-              max=2.0, flag="--lift-wmax"),
     ]
 
 
@@ -285,11 +297,9 @@ GROUP_OF = {
     "int8_row_fc2": "内核选择", "ssd_streaming": "内核选择",
     "command_blocks": "内核选择",
     "int8_cache": "磁盘缓存", "cond_cache": "磁盘缓存",
-    "cond_carry": "磁盘缓存",
     "dump_latent": "一采 / 二采", "init_latent": "一采 / 二采",
-    "refine_pixels": "一采 / 二采", "audio_frozen": "一采 / 二采",
-    "lift_rho": "一致性 lift", "lift_wmin": "一致性 lift",
-    "lift_wmax": "一致性 lift",
+    "cond_relax": "一采 / 二采",
+    "audio_frozen": "一采 / 二采",
     "vae_compute_mode": "VAE 底层", "vae_weight_mode": "VAE 底层",
     "vae_tile_pixels": "VAE 底层", "vae_spec_tiling": "VAE 底层",
     "vae_pipeline": "VAE 底层",
@@ -309,7 +319,7 @@ CHIPS = {
         {"label": "Flex 六步", "value": "1000,750,500,250,100,40,0", "steps": 6},
         {"label": "一采四步", "value": "1000,875,750,625,500", "steps": 4},
         {"label": "二采尾两步", "value": "500,125,0", "steps": 2},
-        {"label": "二采尾一步（会偏色，仅对照）", "value": "500,0", "steps": 1},
+        {"label": "二采尾一步（对照档，非默认）", "value": "500,0", "steps": 1},
     ],
 }
 
@@ -376,20 +386,34 @@ PRESETS = [
                 "lora": str(PIKA / "pika_h3_flex_fl2va_comfy_bf16.safetensors"),
                 "vae_bf16": True, "int8_cache": str(INT8_CACHE), "profile": True}},
     {"name": "低成本审片 4步 480p", "expect_md5": None,
-     "note": "约 3.0 分钟看构图、听台词，选中稿再付 768p 尾",
+     "note": "约 3.0 分钟看构图、听台词，选中稿再付 768p 尾；顺带把 conditioning 写入缓存。"
+             "这是控制台的 4 步草稿档（Flex 权重 ＋ renoise 四点网格），与命令行交付档 "
+             "tools/h3render.py 的 film480（turbo lite ／ shift 6）不是同一配方，别互抄参数",
      "values": {"prompt": S17, "width": 864, "height": 480, "frames": 56, "steps": 4,
                 "sampler": "renoise", "knots": "1000,875,750,625,500",
                 "lora": str(PIKA / "pika_h3_flex_fl2va_comfy_bf16.safetensors"),
                 "vae_bf16": True, "int8_cache": str(INT8_CACHE),
                 "dump_latent": str(CONSOLE_HOME / "latent" / "pass1.bin"),
                 "cond_cache": str(CONSOLE_HOME / "cond"), "profile": True}},
-    {"name": "二采尾 2步 @768p", "expect_md5": None,
-     "note": "吃一采 dump：σ=0.923 起两步干净，一步会偏色",
+    {"name": "二采尾 · node lift＋refiner＋2步＋减token @768p", "expect_md5": None,
+     "note": "二采唯一配方，出处是 skill h3-longtake-chaining 的「默认配方」，本预设只是它的一个实例："
+             "node lift（官方 latent 放大器，header 重打包成目标尺寸）＋ pika+refiner 合并件 "
+             "＋ 2 尾步 ＋ --token-reduction，四件缺一不可。"
+             "init-latent 必须指向放大器产物；引擎不再插值 latent，尺寸不符直接报错。"
+             "吃 864×480 草稿时要显式给目标 latent 尺寸："
+             "`python3 ~/.qoder-cn/skills/h3-longtake-chaining/scripts/latent_lift.py "
+             "latent/pass1.bin -o latent/pass1.lifted.bin --height 48 --width 84`；"
+             "草稿用 672×384 时不给尺寸即精确 2×；网页的「一采 → node lift → 二采尾」"
+             "会自动按目标画布算这两个数。"
+             "refiner 合并件只属精修档，拿去跑全步数会换镜头。"
+             "缓存目录必须和一采一致，否则引擎直接报错",
      "values": {"prompt": S17, "width": 1344, "height": 768, "frames": 56, "steps": 2,
                 "sampler": "euler", "knots": "500,125,0", "audio_frozen": True,
-                "init_latent": str(CONSOLE_HOME / "latent" / "pass1.bin"),
+                "token_reduction": True,
+                "lora": str(REFINER_MERGE),
+                "init_latent": str(CONSOLE_HOME / "latent" / "pass1.lifted.bin"),
                 "vae_bf16": True, "int8_cache": str(INT8_CACHE),
-                "cond_cache": str(CONSOLE_HOME / "cond"), "cond_carry": True,
+                "cond_cache": str(CONSOLE_HOME / "cond"),
                 "profile": True}},
     {"name": "TaoMate 三步 480p", "expect_md5": None,
      "note": "T2AV 3 步卡，480p×56f 约 2m16s；scale 0.6 更稳",
@@ -782,6 +806,72 @@ def safe_path(raw):
     return None
 
 
+_LIFT_PYTHON = None
+
+
+def lift_python():
+    """Find an interpreter that actually has the upscaler's torch/safetensors."""
+    global _LIFT_PYTHON
+    if _LIFT_PYTHON:
+        return _LIFT_PYTHON
+    override = os.environ.get("H3_LIFT_PYTHON")
+    candidates = [override] if override else [
+        str(HOME / "mlxgen-venv" / "bin" / "python"), sys.executable,
+        "/opt/homebrew/bin/python3"]
+    environment = dict(os.environ)
+    environment.pop("PYTHONPATH", None)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        resolved = candidate if Path(candidate).exists() else shutil.which(candidate)
+        if not resolved:
+            continue
+        try:
+            done = subprocess.run([resolved, "-c", "import torch, safetensors"],
+                                  capture_output=True, text=True, env=environment,
+                                  timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if done.returncode == 0:
+            _LIFT_PYTHON = resolved
+            return resolved
+    raise BuildError("找不到带 torch/safetensors 的解释器；用 H3_LIFT_PYTHON 指定"
+                     "（本机为 ~/mlxgen-venv/bin/python）")
+
+
+def run_latent_lift(dump, width, height):
+    """Node-lift a pass-1 dump onto the tail canvas. Returns path, argv, log."""
+    source = safe_path(dump)
+    if source is None or not source.is_file():
+        raise BuildError("一采 dump 不存在或不在允许目录里：%s" % dump)
+    if not LIFT_SCRIPT.is_file():
+        raise BuildError("找不到 latent 放大器脚本：%s（可用 H3_LIFT_SCRIPT 指定）"
+                         % LIFT_SCRIPT)
+    try:
+        width, height = int(width), int(height)
+    except (TypeError, ValueError):
+        raise BuildError("目标画布必须是整数像素")
+    if width < 16 or height < 16 or width % 16 or height % 16:
+        raise BuildError("目标画布必须都是 16 的倍数（latent 网格）")
+    target = CONSOLE_HOME / "latent" / (source.stem + ".lifted.bin")
+    command = [lift_python(), str(LIFT_SCRIPT), str(source), "-o", str(target),
+               "--height", str(height // 16), "--width", str(width // 16)]
+    environment = dict(os.environ)
+    # WorkBuddy injects PYTHONPATH/sitecustomize; the upscaler wants a clean
+    # interpreter. H3_LIFT_PYTHON selects the python that has torch installed.
+    environment.pop("PYTHONPATH", None)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        done = subprocess.run(command, capture_output=True, text=True,
+                              env=environment, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise BuildError("node lift 启动失败：%s" % error)
+    if done.returncode != 0 or not target.is_file():
+        tail = (done.stderr or done.stdout or "").strip()[-600:]
+        raise BuildError("node lift 失败（rc=%d）：%s" % (done.returncode, tail))
+    return str(target), " ".join(command), (done.stdout or "").strip()
+
+
 def browse(directory, kinds):
     if not directory:
         directory = str(LORA_ROOT)
@@ -810,7 +900,7 @@ def lora_choices(limit=14):
     """The adapters actually installed, newest first, so the operator never
     types a path."""
     found = []
-    for root in (PIKA, LORA_ROOT):
+    for root in (PIKA, REGEN, LORA_ROOT):
         if root.exists():
             found += list(root.glob("*.safetensors"))
     if TAOMATE.exists():
@@ -965,6 +1055,12 @@ class Handler(BaseHTTPRequestHandler):
                 expect = str(body.get("expect_md5") or "")
                 self._send(200, {"md5": got, "expect": expect,
                                  "match": bool(got and expect and got == expect)})
+            elif path == "/api/lift":
+                lifted, command, log = run_latent_lift(
+                    str(body.get("dump") or ""), body.get("width"),
+                    body.get("height"))
+                self._send(200, {"ok": True, "path": lifted,
+                                 "command": command, "log": log})
             elif path == "/api/presets":
                 name = str(body.get("name") or "").strip()
                 if not name:

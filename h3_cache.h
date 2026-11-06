@@ -34,12 +34,25 @@ int h3_cache_writes_enabled(void);
 int h3_cache_env_flag(const char *name);
 
 /* The same directory scheme for a cache whose identity is not the DiT shards -
- * for example the encoder outputs, which depend on the prompt, the reference
- * media and the canvas rather than on quantized weights. Reads the base
- * directory from the named environment variable, so an unset variable simply
- * disables that cache. */
+ * for example the encoder outputs, which depend on the prompt and on the media
+ * the encoders actually consumed rather than on quantized weights. Entries live
+ * under <base>/<namespace>/<16 hex digits>, so h3_cache_trim can bound one
+ * namespace without touching another. Returns 0 when the cache is disabled,
+ * which happens only when no base directory can be resolved. */
 int h3_cache_directory_text(const char *base_env, const char *namespace_text,
                             const char *identity, char *directory, size_t size);
+
+/* Resolves the root that a text-keyed cache lives under: the named environment
+ * variable when it is set and non-empty, otherwise $XDG_CACHE_HOME/h3 or
+ * $HOME/.cache/h3. Returns 0 when neither is available. */
+int h3_cache_base_dir(const char *base_env, char *directory, size_t size);
+
+/* Keeps at most max_entries subdirectories under <base>/<namespace>, deleting
+ * the least recently written ones (by directory mtime, which every store
+ * refreshes by renaming its file into place). Returns how many were removed.
+ * An entry that cannot be fully removed is skipped rather than half-deleted. */
+size_t h3_cache_trim(const char *base, const char *namespace_dir,
+                     size_t max_entries);
 
 /* Creates directory, including the leaf, if needed. Writes a one-line note to
  * stderr and returns 0 when the location is unusable. */

@@ -37,26 +37,9 @@ int h3_latent_dump(const char *path, const h3_latent_grid *grid,
 int h3_latent_load(const char *path, h3_latent_grid *grid, float **video,
                    float **audio, char *error, size_t error_size);
 
-/* Bilinearly resample every [time][height][width] plane onto a new spatial
- * grid, keeping channels and time. Returns a fresh buffer or NULL. */
-float *h3_latent_resample_video(const float *source,
-                                const h3_latent_grid *grid,
-                                int height, int width);
-
 /* destination = (1 - sigma) * clean + sigma * noise, the released forward
  * process. destination may alias noise. */
 void h3_latent_mix_noise(float *destination, const float *clean,
                          const float *noise, size_t elements, float sigma);
-
-/* Artifact-aware consistency lift. The residual between the pixel-VAE anchor
- * and the direct latent lift is read as a per-location artifact risk: only the
- * top rho fraction of locations is corrected, with a weight ramped between
- * w_min and w_max across the selected risk range. Writing into destination lets
- * the caller reuse the direct-lift buffer. Returns the corrected locations'
- * mean weight, or -1 on bad arguments. */
-float h3_latent_consistency_lift(float *destination, const float *direct,
-                                 const float *anchor,
-                                 const h3_latent_grid *grid, float rho,
-                                 float w_min, float w_max);
 
 #endif

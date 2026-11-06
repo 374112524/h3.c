@@ -125,27 +125,33 @@ def main():
             raise SystemExit(f"cannot size scope {scope}")
         parts_a, parts_b = [], []
         for path, scale, a, b, alpha, meta_alpha, arrays, ranks in data:
-            r = max(ranks.values())
-            if scope in a:
-                A = arrays[a[scope]].astype(mx.float32)
-                B = arrays[b[scope]].astype(mx.float32)
-                rank = A.shape[0]
-                factor = ((scalar(arrays[alpha[scope]]) if scope in alpha else
-                           (meta_alpha if meta_alpha else rank)) / rank) * scale
-                A = A * factor
-                if rank < r:
-                    A = mx.concatenate([A, mx.zeros((r - rank, in_dim), dtype=mx.float32)], axis=0)
-                    B = mx.concatenate([B, mx.zeros((out_dim, r - rank), dtype=mx.float32)], axis=1)
-            else:
-                A = mx.zeros((r, in_dim), dtype=mx.float32)
-                B = mx.zeros((out_dim, r), dtype=mx.float32)
-            parts_a.append(A)
+            if scope not in a:
+                continue
+            # Each input contributes its own rank for this scope. Padding every
+            # scope to the adapter's largest rank used to double (or triple) the
+            # file with zeros: a mixed-rank adapter like pika flex carries 128 on
+            # most scopes and 384 on a few, and the merge does not need them
+            # aligned because the engine reads alpha per adapter.
+            A = arrays[a[scope]].astype(mx.float32)
+            B = arrays[b[scope]].astype(mx.float32)
+            rank = A.shape[0]
+            factor = ((scalar(arrays[alpha[scope]]) if scope in alpha else
+                       (meta_alpha if meta_alpha else rank)) / rank) * scale
+            parts_a.append(A * factor)
             parts_b.append(B)
+        if not parts_a:
+            raise SystemExit(f"scope {scope} has no contribution")
         out[f"{scope}.lora_a"] = mx.concatenate(parts_a, axis=0)
         out[f"{scope}.lora_b"] = mx.concatenate(parts_b, axis=1)
-    mx.save_safetensors(out_path, out, metadata={"alpha": str(total_rank), "format": "pt"})
-    print(f"wrote {out_path}: {len(scopes)} scopes, rank {total_rank}, "
-          f"{len(specs)} loras")
+    # No metadata alpha on purpose: with it the engine would apply one scalar to
+    # every adapter, which is wrong now that scopes carry different ranks. With
+    # alpha_from_rank each adapter scales by alpha/rank = 1, and the real factors
+    # are already baked into A above.
+    out = {k: v.astype(mx.bfloat16) for k, v in out.items()}
+    mx.save_safetensors(out_path, out, metadata={"format": "pt"})
+    print(f"wrote {out_path}: {len(scopes)} scopes, per-scope ranks up to "
+          f"{max(v.shape[0] for k, v in out.items() if k.endswith(chr(46)+chr(108)+chr(111)+chr(114)+chr(97)+chr(95)+chr(97)))}, {len(specs)} loras, "
+          f"BF16 (uniform-rank total would have been {total_rank})")
 
 
 if __name__ == "__main__":

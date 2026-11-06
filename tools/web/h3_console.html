@@ -397,10 +397,11 @@ function loraChips(){
 }
 function chainRow(){
   const d=document.createElement('div');d.className='card';
-  d.innerHTML=`<h2 class="grp">一采跑完自动接二采尾</h2>
+  d.innerHTML=`<h2 class="grp">一采 → node lift → 二采尾</h2>
    <div class="row"><input type=checkbox id=chain style=width:auto ${chainTail?'checked':''}>
-   <span class="k">第一步跑完（rc=0 且有 dump）后，自动用这份 latent 在 1344×768 跑两步尾；
-   实测最省时间的出片路径：346 s vs 原生 475 s</span></div>`;
+   <span class="k">一采 rc=0 且有 dump 后，先跑官方 latent 放大器（node 档，按二采画布
+   自动算 --height/--width），再用产物在 1344×768 跑 2 步尾：refiner 合并件 ＋
+   --token-reduction。引擎不再插值 latent，没经过 lift 的 dump 会被拒绝。</span></div>`;
   d.querySelector('#chain').onchange=e=>chainTail=e.target.checked;
   return d;
 }
@@ -518,7 +519,7 @@ async function showResult(s){
   $('result').innerHTML=
     `<div class="mono">${esc(s.output)}</div>
      <div class="row" style="margin-top:5px"><span class="mono">md5 ${s.md5.slice(0,16)}…</span>${verdict}</div>
-     ${s.dump?`<div class="row" style="margin-top:7px"><button id="totail">用这份 dump 跑二采尾</button>
+     ${s.dump?`<div class="row" style="margin-top:7px"><button id="totail">node lift 这份 dump 并载入二采尾</button>
         <span class="mono">${esc(s.dump)}</span></div>`:''}
      ${prof}
      <video controls preload="metadata" src="${H()}/api/file?path=${encodeURIComponent(s.output)}"></video>`;
@@ -526,14 +527,32 @@ async function showResult(s){
   if(btn)btn.onclick=()=>loadTail(s.dump);
   if(chainTail&&s.dump){chainTail=false;loadTail(s.dump,true);}
 }
-function loadTail(dump,auto){
+async function loadTail(dump,auto){
   const tail=PRESETS.find(p=>p.name.indexOf('二采尾')===0);if(!tail)return;
+  const v=tail.values||{},w=v.width||1344,h=v.height||768;
+  /* 两采的 conditioning key 是 提示词＋帧数＋参考图尺寸；applyPreset 会
+     defaults()，所以先把一采这三项存下来，否则尾档必然缓存 miss。 */
+  const carry={prompt:state.prompt,frames:state.frames,
+               ref_image_size:state.ref_image_size};
+  $('statusline').innerHTML='<span class="pill run">正在跑 node lift…</span>';
+  let r;
+  try{r=await post('/api/lift',{dump:dump,width:w,height:h});}
+  catch(e){$('statusline').innerHTML='<span class="bad">node lift 请求失败：'+
+    esc(String(e))+'</span>';return;}
+  if(r.error){$('statusline').innerHTML='<span class="bad">node lift 失败：'+
+    esc(r.error)+'</span>';return;}
   applyPreset(tail);
-  state.init_latent=dump;state.dump_latent='';state.prompt=state.prompt||DEF.prompt;
+  state.init_latent=r.path;state.dump_latent='';
+  state.prompt=carry.prompt||DEF.prompt;
+  if(carry.frames)state.frames=carry.frames;
+  if(carry.ref_image_size!==undefined&&carry.ref_image_size!==null)
+    state.ref_image_size=carry.ref_image_size;
   render();update();
-  if(auto){$('statusline').innerHTML+='<span class="pill run">已自动提交二采尾</span>';startRun();}
-  else $('statusline').innerHTML='<span class="pill">二采尾已载入：init_latent='+
-    esc(dump)+'</span>';
+  $('statusline').innerHTML='<span class="pill">二采尾已载入（node lift 产物）</span>'+
+    '<div class="mono" style="margin-top:6px">$ '+esc(r.command||'')+'</div>'+
+    '<div class="k">init_latent='+esc(r.path)+'</div>';
+  if(auto){$('statusline').innerHTML+='<span class="pill run">已自动提交二采尾</span>';
+    startRun();}
 }
 function applyPreset(row){
   defaults();Object.assign(state,row.values||{});CURRENT=row;tab='core';query='';

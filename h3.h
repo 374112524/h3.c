@@ -138,27 +138,19 @@ typedef struct {
     h3_progress_callback on_progress;
     void *callback_opaque;
     /* Two-pass sampling. dump_latent stores the joint video/audio latent after
-     * the first pass; init_latent seeds a second pass from that dump, spatially
-     * refined to the requested canvas and re-noised to the schedule's first
-     * sigma. Both stay NULL for the released single-pass path. */
+     * the first pass; init_latent seeds a second pass from that dump, which
+     * must already carry this run's latent grid. Upscaling a draft belongs to
+     * the released latent upscaler outside this engine: the engine never
+     * resamples a latent. Both stay NULL for the single-pass path. */
     const char *dump_latent;
     const char *init_latent;
-    /* Consistency lift: fraction of spatial locations where the direct latent
-     * lift and the pixel-VAE anchor disagree most, plus the correction weight
-     * ramp applied there. rho = 0 disables the correction. */
-    float lift_rho;
-    float lift_wmin;
-    float lift_wmax;
-    /* Refine through the image manifold instead of interpolating the latent:
-     * decode, resample the frames, re-encode at this run's canvas. */
-    int refine_pixels;
 } h3_params;
 
 #define H3_PARAMS_DEFAULT { \
     H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, H3_DEFAULT_FRAMES, H3_DEFAULT_STEPS, \
     UINT64_C(42), NULL, NULL, 1.0f, 0, 0.0f, NULL, NULL, NULL, 0, \
     H3_REFERENCE_IMAGE_MATCH, \
-    1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0.0f, 0.0f, 0.0f \
+    1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL \
 }
 
 typedef struct {

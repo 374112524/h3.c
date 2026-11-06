@@ -1,6 +1,5 @@
 #include "h3_latent_io.h"
 
-#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -177,118 +176,6 @@ int h3_latent_load(const char *path, h3_latent_grid *grid, float **video,
     *audio = audio_buffer;
     if (error && error_size) error[0] = '\0';
     return 1;
-}
-
-static float h3_latent_clamp_axis(float value, int extent) {
-    if (value < 0.0f) return 0.0f;
-    float last = (float)(extent - 1);
-    return value > last ? last : value;
-}
-
-float *h3_latent_resample_video(const float *source,
-                                const h3_latent_grid *grid,
-                                int height, int width) {
-    if (!source || !h3_latent_grid_valid(grid) || height < 1 || width < 1)
-        return NULL;
-    size_t planes = (size_t)grid->video_channels * (size_t)grid->video_t;
-    size_t source_area = (size_t)grid->video_h * (size_t)grid->video_w;
-    size_t target_area = (size_t)height * (size_t)width;
-    if (planes > SIZE_MAX / target_area) return NULL;
-    float *out = malloc(planes * target_area * sizeof(*out));
-    if (!out) return NULL;
-    if (height == grid->video_h && width == grid->video_w) {
-        memcpy(out, source, planes * source_area * sizeof(*out));
-        return out;
-    }
-    float vertical_step = (float)grid->video_h / (float)height;
-    float horizontal_step = (float)grid->video_w / (float)width;
-    for (size_t plane = 0; plane < planes; plane++) {
-        const float *from = source + plane * source_area;
-        float *to = out + plane * target_area;
-        for (int y = 0; y < height; y++) {
-            float sy = h3_latent_clamp_axis(((float)y + 0.5f) * vertical_step -
-                                            0.5f, grid->video_h);
-            int y0 = (int)sy;
-            int y1 = y0 + 1 < grid->video_h ? y0 + 1 : y0;
-            float fy = sy - (float)y0;
-            for (int x = 0; x < width; x++) {
-                float sx = h3_latent_clamp_axis(
-                    ((float)x + 0.5f) * horizontal_step - 0.5f, grid->video_w);
-                int x0 = (int)sx;
-                int x1 = x0 + 1 < grid->video_w ? x0 + 1 : x0;
-                float fx = sx - (float)x0;
-                float top = from[y0 * grid->video_w + x0] * (1.0f - fx) +
-                            from[y0 * grid->video_w + x1] * fx;
-                float bottom = from[y1 * grid->video_w + x0] * (1.0f - fx) +
-                               from[y1 * grid->video_w + x1] * fx;
-                to[y * width + x] = top * (1.0f - fy) + bottom * fy;
-            }
-        }
-    }
-    return out;
-}
-
-static int compare_float(const void *a, const void *b) {
-    float x = *(const float *)a, y = *(const float *)b;
-    return (x > y) - (x < y);
-}
-
-float h3_latent_consistency_lift(float *destination, const float *direct,
-                                 const float *anchor,
-                                 const h3_latent_grid *grid, float rho,
-                                 float w_min, float w_max) {
-    if (!destination || !direct || !anchor || !h3_latent_grid_valid(grid) ||
-        grid->video_h < 1 || grid->video_w < 1 || rho <= 0.0f ||
-        w_max <= 0.0f) {
-        if (rho <= 0.0f || w_max <= 0.0f) return 0.0f;
-        return -1.0f;
-    }
-    if (rho > 1.0f) rho = 1.0f;
-    if (w_min < 0.0f) w_min = 0.0f;
-    size_t planes = (size_t)grid->video_channels * (size_t)grid->video_t;
-    size_t area = (size_t)grid->video_h * (size_t)grid->video_w;
-    if (planes > SIZE_MAX / area) return -1.0f;
-    /* Per-location risk: the mean absolute residual over channels and time. */
-    float *risk = calloc(area, sizeof(*risk));
-    float *sorted = malloc(area * sizeof(*sorted));
-    if (!risk || !sorted) { free(risk); free(sorted); return -1.0f; }
-    for (size_t plane = 0; plane < planes; plane++) {
-        const float *from = direct + plane * area;
-        const float *to = anchor + plane * area;
-        for (size_t pixel = 0; pixel < area; pixel++)
-            risk[pixel] += fabsf(to[pixel] - from[pixel]);
-    }
-    for (size_t pixel = 0; pixel < area; pixel++)
-        risk[pixel] /= (float)planes;
-    memcpy(sorted, risk, area * sizeof(*sorted));
-    qsort(sorted, area, sizeof(*sorted), compare_float);
-    size_t rank = (size_t)((1.0f - rho) * (float)(area - 1));
-    float threshold = sorted[rank];
-    float low = risk[0], high = risk[0];
-    for (size_t pixel = 0; pixel < area; pixel++) {
-        if (risk[pixel] < threshold) continue;
-        if (risk[pixel] > high) high = risk[pixel];
-        if (risk[pixel] < low) low = risk[pixel];
-    }
-    float span = high - low;
-    double weight_sum = 0.0;
-    size_t corrected = 0;
-    for (size_t pixel = 0; pixel < area; pixel++) {
-        if (risk[pixel] < threshold) continue;
-        float w = span > 1e-12f
-            ? w_min + (w_max - w_min) * (risk[pixel] - low) / span
-            : w_max;
-        weight_sum += w;
-        corrected++;
-        for (size_t plane = 0; plane < planes; plane++) {
-            size_t index = plane * area + pixel;
-            destination[index] = direct[index] +
-                w * (anchor[index] - direct[index]);
-        }
-    }
-    free(risk);
-    free(sorted);
-    return corrected ? (float)(weight_sum / (double)corrected) : 0.0f;
 }
 
 void h3_latent_mix_noise(float *destination, const float *clean,
