@@ -1320,15 +1320,27 @@ the threshold). The GPU bf16 kernel matches the reference's f64 oracle in
 (`tests/test_sparse.c` regenerates the case: `./h3_sparse_test gen CASE`,
 `cargo run --release -p mmh3-core --example sparse_ref -- CASE REF`,
 `./h3_sparse_test check CASE REF`). The routed fraction counts key tiles that
-stay exact; the rest merge into the tail. Calibration matters more than the
+stay exact; the rest merge into the tail. Q/K/V are read through a layout-aware
+index, so both the int8 / NAX head-major path (the production default) and the
+row-major path work; the attention output stays row-major for the following
+int8 projection. A large-canvas gate (`tests/test_sparse_big.c`,
+`make h3_sparse_big_test`) checkpoints both layouts at 22,290 tokens / 56 heads:
+mean |sparse − dense| ≈ 0.00027 with 0/159,774,720 samples off by more than
+0.1 whichever layout the synthetic Q/K/V use. `H3_SPARSE_LAYOUT_DEBUG=1` prints
+the layout recorded in the plan and the GPU's pending QKV flag.
+Calibration matters more than the
 kernel: at the reference default `--sparse-tau 1.3` on a real 512x288 canvas
 every query collapses into the tail (0% exact) — the real attention
 distribution is flatter than the synthetic case — and the run is a few
 percent slower than plain dense because pooling buys nothing. At
 `--sparse-tau 0.5` about half the rows hold ~48% exact tiles. `--sparse-start
 N` delays sparsity until fraction N of the schedule, and `H3_SPARSE_STATS=1`
-prints the per-step routed fraction. Treat the route as an experiment lever
-for very large canvases, not a default speedup on this engine.
+prints the per-step routed fraction. On a real 1344x768 / 73-frame canvas the
+head-major fix turned the default path from corrupt block-noise into an
+identifiable image (PSNR vs dense 11.7 dB -> 16.3 dB at tau 1.3), but heavy
+tail collapsing still costs quality and time; see `outputs/sparse73/REPORT.md`.
+Treat the route as an experiment lever for very large canvases, not a default
+speedup on this engine.
 
 **Resident server** (`h3 serve -d MODEL_DIR`): loads the model once and answers
 HTTP jobs serially on `127.0.0.1` (default port 8718, `--port N`). Endpoints:

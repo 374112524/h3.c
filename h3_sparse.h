@@ -37,6 +37,10 @@ int h3_sparse_plan_fits(const h3_sparse_plan *plan, const h3_layout *layout,
                         uint32_t heads, float tau);
 uint32_t h3_sparse_plan_tokens(const h3_sparse_plan *plan);
 uint32_t h3_sparse_plan_tiles(const h3_sparse_plan *plan);
+/* Override the recorded Q/K/V layout. Production sets this from the GPU's
+ * pending QKV layout in plan_new(); the large-canvas gate uses it to feed
+ * synthetic head-major tensors and check the kernel's index remap. */
+void h3_sparse_plan_set_head_major(h3_sparse_plan *plan, int head_major);
 
 /* Attention of `query`/`key`/`value` (BF16, [tokens][heads * 128]) into
  * `output` (BF16, same shape), encoded into the open command buffer. */

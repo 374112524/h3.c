@@ -419,6 +419,9 @@ typedef struct {
     uint32_t sink_query_end;
     float tau;
     float log2_scale;
+    /* 0: q/k/v are [token,head,dim]; 1: [head,token,dim]. Keep in sync with
+     * struct h3_sparse_args in h3_shaders.metal. */
+    uint32_t head_major;
 } h3_sparse_args;
 
 int h3_gpu_sparse_pool_bf16(h3_gpu *gpu, h3_gpu_tensor *pooled_query,

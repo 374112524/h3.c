@@ -38,6 +38,9 @@ h3_upscaler_test: tests/test_upscaler.o $(LIB_OBJ)
 h3_sparse_test: tests/test_sparse.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
+h3_sparse_big_test: tests/test_sparse_big.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
 h3_metal_tests: tests/test_metal.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 

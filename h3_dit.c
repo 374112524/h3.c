@@ -2533,10 +2533,74 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
     if (sparse_attention) {
+        /* Sol-Attn reads Q/K/V through h3_sparse_qkv_index(), which honors
+         * the layout recorded in the plan — either row-major or the
+         * head-major written by the int8 / M5 NAX QKV paths. The pooled
+         * indices do not depend on the layout. The kernel always emits a
+         * row-major attention output, so head_major_attention_output is
+         * forced off below for the following int8 projection. */
+        int sparse_diag = getenv("H3_SPARSE_DIAG") != NULL;
+        size_t diag_count = sparse_diag ? (size_t)rows * INNER : 0;
+        h3_gpu_tensor *dense_reference = sparse_diag ?
+            h3_gpu_tensor_new_bf16(dit->gpu, diag_count) : NULL;
+        if (sparse_diag && !dense_reference) return 0;
+        if (sparse_diag)
+            OP(h3_gpu_sdpa_bf16(dit->gpu, dense_reference, dit->query,
+                                dit->key, dit->value, rows, HEADS, HEAD_DIM,
+                                1.0f / sqrtf((float)HEAD_DIM)),
+               "sparse diagnosis dense reference");
         if (!h3_sparse_attention(dit->sparse, dit->attention_heads,
                                  dit->query, dit->key, dit->value, error,
                                  error_size))
             return 0;
+        if (sparse_diag) {
+            /* Both results were encoded into the same command buffer, so
+             * read them together after the caller submits this step. The
+             * comparison is deferred to the next step's entry. */
+            if (!h3_gpu_submit(dit->gpu)) return 0;
+            uint16_t *sparse_bits = malloc(diag_count * sizeof(*sparse_bits));
+            uint16_t *dense_bits = malloc(diag_count * sizeof(*dense_bits));
+            if (!sparse_bits || !dense_bits) {
+                free(sparse_bits);
+                free(dense_bits);
+                return 0;
+            }
+            int readable =
+                h3_gpu_tensor_read_bf16(dit->attention_heads, sparse_bits,
+                                        diag_count) &&
+                h3_gpu_tensor_read_bf16(dense_reference, dense_bits,
+                                        diag_count);
+            if (readable) {
+                double difference = 0.0, magnitude = 0.0, worst = 0.0;
+                size_t over = 0;
+                for (size_t d = 0; d < diag_count; d++) {
+                    uint32_t a_bits = (uint32_t)sparse_bits[d] << 16;
+                    uint32_t b_bits = (uint32_t)dense_bits[d] << 16;
+                    float a, b;
+                    memcpy(&a, &a_bits, sizeof(a));
+                    memcpy(&b, &b_bits, sizeof(b));
+                    double delta = fabs((double)a - (double)b);
+                    difference += delta;
+                    magnitude += (double)b * (double)b;
+                    if (delta > worst) worst = delta;
+                    if (delta > 0.1) over++;
+                }
+                fprintf(stderr,
+                        "h3: H3_SPARSE_DIAG step %d rows %u: "
+                        "mean |sparse-dense| %.6f rms %.6f worst %.6f "
+                        ">0.1 %zu/%zu\n",
+                        step, rows, difference / (double)diag_count,
+                        sqrt(magnitude / (double)diag_count), worst, over,
+                        diag_count);
+            } else {
+                fprintf(stderr, "h3: H3_SPARSE_DIAG step %d: read failed\n",
+                        step);
+            }
+            free(sparse_bits);
+            free(dense_bits);
+            h3_gpu_tensor_free(dense_reference);
+            if (!h3_gpu_begin(dit->gpu)) return 0;
+        }
         head_major_attention_output = 0;
         if (getenv("H3_SPARSE_STATS")) {
             double fraction = 0.0;

@@ -88,6 +88,10 @@ h3_sparse_plan *h3_sparse_plan_new(h3_gpu *gpu, const h3_layout *layout,
      * 1/sqrt(128) becomes one over sqrt(128) times log2(e). */
     plan->args.log2_scale = (float)(1.0 / sqrt((double)H3_SPARSE_HEAD)) *
                             1.4426950408889634f;
+    /* The int8 and M5 NAX QKV paths write head-major Q/K/V. The Metal kernels
+     * remap their reads through this flag, so record the layout once here and
+     * keep every step consistent with it. */
+    plan->args.head_major = h3_gpu_head_major_attention_inputs(gpu) ? 1u : 0u;
 
     const size_t rows = tiles * heads;
     const size_t pooled = rows * H3_SPARSE_HEAD;
@@ -132,6 +136,9 @@ int h3_sparse_plan_fits(const h3_sparse_plan *plan, const h3_layout *layout,
     if (plan->args.tokens != layout->seq_len) return 0;
     if (plan->args.heads != heads) return 0;
     if (plan->args.tau != tau) return 0;
+    if (plan->args.head_major !=
+        (uint32_t)(h3_gpu_head_major_attention_inputs(plan->gpu) ? 1 : 0))
+        return 0;
     const size_t video_start = segment_start(layout, H3_SEG_VIDEO,
                                              layout->seq_len);
     const size_t audio_start = segment_start(layout, H3_SEG_AUDIO, video_start);
@@ -140,6 +147,10 @@ int h3_sparse_plan_fits(const h3_sparse_plan *plan, const h3_layout *layout,
     return plan->args.sink_key_end == prefix_blocks &&
         plan->args.sink_query_begin == audio_start / H3_SPARSE_BLOCK &&
         plan->args.sink_query_end == prefix_blocks;
+}
+
+void h3_sparse_plan_set_head_major(h3_sparse_plan *plan, int head_major) {
+    if (plan) plan->args.head_major = head_major ? 1u : 0u;
 }
 
 uint32_t h3_sparse_plan_tokens(const h3_sparse_plan *plan) {
@@ -161,6 +172,11 @@ int h3_sparse_attention(h3_sparse_plan *plan, h3_gpu_tensor *output,
     }
     h3_gpu *gpu = plan->gpu;
     const h3_sparse_args *args = &plan->args;
+    if (getenv("H3_SPARSE_LAYOUT_DEBUG"))
+        fprintf(stderr, "h3: SPARSE_LAYOUT head_major=%u tokens=%u heads=%u "
+                        "gpu_head_major=%d\n",
+                args->head_major, args->tokens, args->heads,
+                h3_gpu_head_major_attention_inputs(gpu));
     if (!h3_gpu_sparse_pool_bf16(gpu, plan->pooled_query, plan->pooled_key,
                                  plan->pooled_value, query, key, value,
                                  args) ||

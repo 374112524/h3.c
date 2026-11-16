@@ -5018,7 +5018,22 @@ struct h3_sparse_args {
     uint32_t sink_query_end;
     float tau;
     float log2_scale;
+    /* Q/K/V are [token,head,dim] when zero and [head,token,dim] when one.
+     * The int8 and M5 NAX QKV paths write head-major tensors; without this
+     * flag the sparse kernels read unrelated values and produce noise. */
+    uint32_t head_major;
 };
+
+/* Linear index into a Q/K/V tensor for one (token, head, dimension). */
+inline uint64_t h3_sparse_qkv_index(uint32_t token, uint32_t head, uint32_t d,
+                                    uint32_t heads, uint32_t tokens,
+                                    uint32_t head_major) {
+    return head_major
+        ? (uint64_t)head * tokens * h3_sparse_head +
+              (uint64_t)token * h3_sparse_head + d
+        : (uint64_t)token * heads * h3_sparse_head +
+              (uint64_t)head * h3_sparse_head + d;
+}
 
 inline float h3_sparse_tile_length(uint32_t tokens, uint tile) {
     return float(min(h3_sparse_block, tokens - tile * h3_sparse_block));
@@ -5062,8 +5077,8 @@ kernel void h3_sparse_pool_bf16(device const ushort *query [[buffer(0)]],
     const uint rows = min(h3_sparse_block, args.tokens - start);
     float queries = 0.0f, keys = 0.0f, values = 0.0f;
     for (uint r = 0; r < rows; r++) {
-        const uint64_t at =
-            ((uint64_t)(start + r) * heads + head) * h3_sparse_head + d;
+        const uint64_t at = h3_sparse_qkv_index(
+            start + r, head, d, heads, args.tokens, args.head_major);
         queries += h3_sparse_load(query, at);
         keys += h3_sparse_load(key, at);
         values += h3_sparse_load(value, at);
@@ -5236,7 +5251,8 @@ kernel void h3_sparse_attention_bf16(
     float queries[PARTS], acc[PARTS], offset = 0.0f;
     for (uint c = 0; c < PARTS; c++) {
         queries[c] = live ? h3_sparse_load(
-            query, ((uint64_t)token * heads + head) * D + lane + c * 32) : 0.0f;
+            query, h3_sparse_qkv_index(token, head, lane + c * 32, heads,
+                                       args.tokens, args.head_major)) : 0.0f;
         acc[c] = 0.0f;
         offset = fma(queries[c], key_mean[head * D + lane + c * 32], offset);
     }
@@ -5252,9 +5268,9 @@ kernel void h3_sparse_attention_bf16(
         for (uint base = 0; base < rows; base += TILE) {
             const uint length = min(TILE, rows - base);
             for (uint i = tid; i < length * D; i += 256) {
-                const uint64_t at =
-                    ((uint64_t)(first + base + i / D) * heads + head) * D +
-                    i % D;
+                const uint64_t at = h3_sparse_qkv_index(
+                    first + base + i / D, head, i % D, heads, args.tokens,
+                    args.head_major);
                 keys[i] = h3_sparse_load(key, at);
                 values[i] = h3_sparse_load(value, at);
             }
@@ -5281,6 +5297,9 @@ kernel void h3_sparse_attention_bf16(
     if (!live) return;
 
     device const float *tail = tails + (uint64_t)row * h3_sparse_tail;
+    /* Output stays row-major [token, head, dim]: the sparse branch forces
+     * head_major_attention_output = 0, and the int8 projection that follows
+     * gathers from that layout. Only Q/K/V need the head-major remap. */
     for (uint c = 0; c < PARTS; c++) {
         const uint d = lane + c * 32;
         const uint64_t at = ((uint64_t)token * heads + head) * D + d;
