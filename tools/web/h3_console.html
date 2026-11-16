@@ -115,13 +115,37 @@ details.fold summary{cursor:pointer;color:var(--dim);font-size:11px;
 details.fold summary:before{content:"▸ ";color:var(--faint)}
 details.fold[open] summary:before{content:"▾ "}
 .empty{color:var(--faint);font-size:12px;padding:18px 4px}
+.flow{background:linear-gradient(180deg,#151b24,#131720)}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:2px 0 4px}
+.step{display:flex;gap:8px;padding:9px 10px;border:1px solid var(--line);
+  border-radius:9px;background:#0f1319}
+.step>b{flex:0 0 20px;height:20px;display:flex;align-items:center;justify-content:center;
+  border-radius:50%;background:#1d2b36;color:var(--accent2);font:11px var(--mono)}
+.step strong{font-size:12px;font-weight:600}
+.step .k{font-size:10.5px;line-height:1.4;margin-top:2px}
+.step code{font:10.5px var(--mono);color:#b8d8ee}
+.tailchip.on{background:#173028;border-color:var(--accent);color:#b8f0d6}
+.evt{display:inline-flex;align-items:center;border-radius:6px;padding:2px 7px;
+  font:10.5px var(--mono);border:1px solid var(--line2);color:var(--dim);background:#10141a}
+.evt.ok{border-color:#255a45;color:#a9eecf;background:#12291f}
+.evt.warn{border-color:#5a4525;color:#f0d09a;background:#241d11}
+.evt.bad{border-color:#4a2a26;color:#f0b3aa;background:#180f0e}
+#events{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+#notice{display:none;margin-bottom:9px;border:1px solid var(--line2);
+  border-left:3px solid var(--accent2);border-radius:8px;padding:8px 10px;
+  background:#111722;font-size:11.5px}
+#notice.bad{border-left-color:var(--bad);background:#1a1112}
+#notice.warn{border-left-color:#e0a030;background:#1a1510}
+#notice .mono{display:block;margin-top:4px;color:var(--fg);white-space:pre-wrap}
+button:disabled{opacity:.45;cursor:not-allowed;transform:none}
+@media(max-width:760px){.steps{grid-template-columns:1fr}}
 @media(max-width:1180px){.shell{grid-template-columns:1fr;}.side,nav.rail{position:static}}
 </style></head><body>
 <header>
   <span class="brand">h3<i>.</i>c 控制台</span>
   <span id="doctor">读取中…</span>
   <span class="spacer"></span>
-  <input id="search" placeholder="搜 110 个 knob（按 / ）">
+  <input id="search" placeholder="搜 knob（按 / ）">
   <button id="btn-defaults" class="ghost">恢复默认</button>
   <button id="btn-save" class="ghost">存预设</button>
   <button class="danger" id="kill" style="display:none">停止</button>
@@ -145,8 +169,10 @@ details.fold[open] summary:before{content:"▾ "}
     </section>
     <section class="card">
       <h2 class="grp">运行</h2>
+      <div id="notice"></div>
       <div class="row" id="statusline"><span class="pill">空闲</span></div>
       <div id="phases" style="margin-top:9px"></div>
+      <div id="events"></div>
       <details class="fold" id="logfold"><summary>引擎日志</summary>
         <pre class="log" id="log">（还没跑过）</pre></details>
     </section>
@@ -173,6 +199,12 @@ window.addEventListener('error',e=>{const d=document.getElementById('doctor');
 let SCHEMA=[],TIERS=[],state={},DEF={},LABEL={},CHIPS={},CANVAS=[],LORAS=[];
 let PRESETS=[],CUSTOM=[],PATHS={},BY_FLAG={},BY_ENV={};
 let active=null,timer=null,tab='core',query='',chainTail=false,CURRENT=null;
+let LOW_POWER=null;
+let tailCanvas={width:1344,height:768,oversize:false};
+const TAIL_CANVASES=[
+  {label:'768p · 1344×768',width:1344,height:768,oversize:false},
+  {label:'960p · 1728×960 · 精确 2×',width:1728,height:960,oversize:true}
+];
 const $=id=>document.getElementById(id);
 const H=()=>location.origin;
 const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b===null?null:b);
@@ -199,6 +231,7 @@ async function boot(){
     if(f.env_only)BY_ENV[f.env_only]=f;
   }
   defaults();
+  $('search').placeholder='搜 '+SCHEMA.length+' 个 knob（按 / ）';
   $('rail').innerHTML=TIERS.map(([id,name])=>
     `<button data-t="${id}">${name}<em>${SCHEMA.filter(f=>f.tier===id).length}</em></button>`
   ).join('');
@@ -396,12 +429,37 @@ function loraChips(){
   return d;
 }
 function chainRow(){
-  const d=document.createElement('div');d.className='card';
-  d.innerHTML=`<h2 class="grp">一采 → node lift → 二采尾</h2>
-   <div class="row"><input type=checkbox id=chain style=width:auto ${chainTail?'checked':''}>
-   <span class="k">一采 rc=0 且有 dump 后，先跑官方 latent 放大器（node 档，按二采画布
-   自动算 --height/--width），再用产物在 1344×768 跑 2 步尾：refiner 合并件 ＋
-   --token-reduction。引擎不再插值 latent，没经过 lift 的 dump 会被拒绝。</span></div>`;
+  const d=document.createElement('div');d.className='card flow';
+  d.innerHTML=`<h2 class="grp">二采工作流</h2>
+   <div class="steps">
+     <div class="step"><b>1</b><div><strong>一采草稿</strong>
+       <div class="k">低画布 + <code>--dump-latent</code>，4 步 renoise 半途停</div></div></div>
+     <div class="step"><b>2</b><div><strong>node lift</strong>
+       <div class="k">服务端跑官方放大器，header 重打包到目标网格；引擎不再插值</div></div></div>
+     <div class="step"><b>3</b><div><strong>二采尾</strong>
+       <div class="k">refiner 合并件 + 2 步 + <code>--token-reduction</code> + 冻音频</div></div></div>
+   </div>
+   <h2 class="grp">二采目标画布</h2>
+   <div class="row" id="tailcanvases"></div>
+   <div class="row" style="margin-top:10px">
+     <label class="row" style="gap:6px;cursor:pointer">
+       <input type=checkbox id=chain style=width:auto ${chainTail?'checked':''}>
+       <span class="k">一采成功后自动接续（不勾＝只载入参数，等你点开始生成）</span></label>
+   </div>
+   <div class="k" id="tailhint" style="margin-top:6px"></div>`;
+  const box=d.querySelector('#tailcanvases');
+  for(const c of TAIL_CANVASES){
+    const on=tailCanvas.width===c.width&&tailCanvas.height===c.height;
+    const b=document.createElement('span');b.className='chip tailchip'+(on?' on':'');
+    b.textContent=c.label;b.title='latent '+(c.width/16)+'×'+(c.height/16);
+    b.onclick=()=>{tailCanvas={width:c.width,height:c.height,oversize:c.oversize};
+      render();notice('','二采目标改为 '+c.label+(c.oversize?'（会加 --oversize）':''));};
+    box.append(b);
+  }
+  d.querySelector('#tailhint').textContent=
+    '当前 latent '+(tailCanvas.width/16)+'×'+(tailCanvas.height/16)+
+    (tailCanvas.oversize?' · --oversize 开':' · 默认画布内')+
+    '；node lift 按此自动算 --height/--width';
   d.querySelector('#chain').onchange=e=>chainTail=e.target.checked;
   return d;
 }
@@ -472,12 +530,17 @@ function checkGrid(){
 /* ---------------- run ---------------- */
 async function startRun(){
   const msg=checkGrid();
-  if(msg){$('statusline').innerHTML=`<span class="pill fail">${msg}</span>`;return;}
+  if(msg){notice('bad','参数不合法：'+msg);return;}
   const r=await post('/api/run',{values:state,preset:(CURRENT||{}).name||null});
-  if(r.error){$('statusline').innerHTML='<span class="pill fail">'+esc(r.error)+'</span>';
-    return;}
-  active=r.id;$('kill').style.display='';$('result').textContent='—';
-  $('logfold').open=true;poll();
+  if(r.error){notice('bad','启动失败：'+r.error);return;}
+  active=r.id;$('run').disabled=true;$('kill').style.display='';
+  $('result').textContent='—';$('events').innerHTML='';
+  $('logfold').open=true;
+  if(LOW_POWER===true){
+    notice('warn','低电量模式开着：GPU 吞吐被砍半，本次 denoise 约慢 2×',
+      '关掉再跑最快：系统设置 → 电池 → 低电量模式 → 关；或终端 sudo pmset -a lowpowermode 0');
+  }else{$('notice').style.display='none';}
+  poll();
 }
 async function stopRun(){await post('/api/stop',{id:active});}
 function bars(phases){
@@ -498,8 +561,9 @@ async function poll(){
     (s.notes&&s.notes.length?'<div class="warn" style="font-size:11px;margin-top:4px">'+
       s.notes.slice(-3).map(esc).join('<br>')+'</div>':'');
   $('log').textContent=s.log||'（日志为空）';$('log').scrollTop=$('log').scrollHeight;
+  $('events').innerHTML=keyEvents(s.log,s.notes);
   if(s.running){timer=setTimeout(poll,1200);return;}
-  $('kill').style.display='none';
+  $('kill').style.display='none';$('run').disabled=false;
   await showResult(s);
   history();
 }
@@ -516,9 +580,13 @@ async function showResult(s){
   const prof=s.profile&&s.profile.length?
     `<details class="fold" style="margin-top:8px"><summary>分阶段耗时 ${s.profile.length} 行</summary>
      <pre style="max-height:190px;overflow:auto">${esc(s.profile.join('\n'))}</pre></details>`:'';
+  const summ=[state.width+'×'+state.height,(state.frames||DEF.frames)+'f',
+              (state.steps||DEF.steps)+'步',state.sampler||'euler',
+              (state.lora||'').split('/').pop()].filter(Boolean).join(' · ');
   $('result').innerHTML=
-    `<div class="mono">${esc(s.output)}</div>
-     <div class="row" style="margin-top:5px"><span class="mono">md5 ${s.md5.slice(0,16)}…</span>${verdict}</div>
+    `<div class="k" style="margin-bottom:6px">${esc(summ)}</div>
+     <div class="mono">${esc(s.output)}</div>
+     <div class="row" style="margin-top:5px"><span class="mono" title="完整 md5">md5 ${esc(s.md5)}</span>${verdict}</div>
      ${s.dump?`<div class="row" style="margin-top:7px"><button id="totail">node lift 这份 dump 并载入二采尾</button>
         <span class="mono">${esc(s.dump)}</span></div>`:''}
      ${prof}
@@ -528,35 +596,61 @@ async function showResult(s){
   if(chainTail&&s.dump){chainTail=false;loadTail(s.dump,true);}
 }
 async function loadTail(dump,auto){
-  const tail=PRESETS.find(p=>p.name.indexOf('二采尾')===0);if(!tail)return;
-  const v=tail.values||{},w=v.width||1344,h=v.height||768;
+  const tail=PRESETS.find(p=>p.name.indexOf('二采尾')===0);
+  if(!tail){notice('bad','找不到二采尾预设');return;}
   /* 两采的 conditioning key 是 提示词＋帧数＋参考图尺寸；applyPreset 会
      defaults()，所以先把一采这三项存下来，否则尾档必然缓存 miss。 */
   const carry={prompt:state.prompt,frames:state.frames,
                ref_image_size:state.ref_image_size};
   $('statusline').innerHTML='<span class="pill run">正在跑 node lift…</span>';
   let r;
-  try{r=await post('/api/lift',{dump:dump,width:w,height:h});}
-  catch(e){$('statusline').innerHTML='<span class="bad">node lift 请求失败：'+
-    esc(String(e))+'</span>';return;}
-  if(r.error){$('statusline').innerHTML='<span class="bad">node lift 失败：'+
-    esc(r.error)+'</span>';return;}
+  try{r=await post('/api/lift',{dump:dump,width:tailCanvas.width,height:tailCanvas.height});}
+  catch(e){notice('bad','node lift 请求失败：'+String(e));return;}
+  if(r.error){notice('bad','node lift 失败：'+r.error);return;}
   applyPreset(tail);
+  state.width=tailCanvas.width;state.height=tailCanvas.height;
+  state.oversize=tailCanvas.oversize;
   state.init_latent=r.path;state.dump_latent='';
   state.prompt=carry.prompt||DEF.prompt;
   if(carry.frames)state.frames=carry.frames;
   if(carry.ref_image_size!==undefined&&carry.ref_image_size!==null)
     state.ref_image_size=carry.ref_image_size;
   render();update();
-  $('statusline').innerHTML='<span class="pill">二采尾已载入（node lift 产物）</span>'+
-    '<div class="mono" style="margin-top:6px">$ '+esc(r.command||'')+'</div>'+
-    '<div class="k">init_latent='+esc(r.path)+'</div>';
-  if(auto){$('statusline').innerHTML+='<span class="pill run">已自动提交二采尾</span>';
-    startRun();}
+  notice('','node lift 完成 · 二采参数已载入'+(auto?'，即将自动提交':'（未自动提交）'),
+         '$ '+r.command+'\n产物: '+r.path);
+  if(auto)startRun();
 }
 function applyPreset(row){
-  defaults();Object.assign(state,row.values||{});CURRENT=row;tab='core';query='';
-  $('search').value='';render();update(true);renderDiff();
+  defaults();Object.assign(state,row.values||{});CURRENT=row;
+  tab=(row.name||'').indexOf('二采尾')===0?'twopass':'core';
+  query='';$('search').value='';render();update(true);renderDiff();
+}
+/* ---------------- 持久提示 / 关键事件 ---------------- */
+function notice(kind,text,detail){
+  const n=$('notice');n.className=kind||'';n.style.display='block';
+  n.innerHTML='<div class="row"><span>'+esc(text)+'</span><span class="spacer"></span>'+
+    '<button class="ghost" id="noticeclose" style="padding:2px 7px">×</button></div>'+
+    (detail?'<span class="mono">'+esc(detail)+'</span>':'');
+  $('noticeclose').onclick=()=>{n.style.display='none';};
+}
+function keyEvents(log,notes){
+  const text=String(log||'')+'\n'+(notes||[]).join('\n');
+  const rules=[
+    [/conditioning cache hit/,'条件缓存命中','ok'],
+    [/conditioning cache miss/,'条件缓存 miss → 已写入','warn'],
+    [/AdaLN tables restored from cache/,'AdaLN 缓存命中','ok'],
+    [/LoRA merged into (\d+) DiT adapters/,m=>'LoRA 合并 '+m[1]+' 个 adapter',''],
+    [/second pass seeded from .*?\((\d+)x(\d+) latent/,m=>'二采 '+m[1]+'×'+m[2]+' latent','ok'],
+    [/cannot start FFmpeg|FFmpeg.*No such file/,'FFmpeg 不可用','bad'],
+    [/h3: warning: ([^\n]{0,60})/,m=>'警告：'+m[1],'warn']
+  ];
+  const out=[];
+  for(const [re,fmt,cls] of rules){
+    const m=re.exec(text);
+    if(m){const label=typeof fmt==='function'?fmt(m):fmt;
+      out.push('<span class="evt '+cls+'">'+esc(label)+'</span>');}
+  }
+  return out.length?out.join(''):'<span class="k">暂无关键事件</span>';
 }
 /* ---------------- history / presets / picker ---------------- */
 async function history(){
@@ -647,17 +741,31 @@ function choosePath(path){
 async function doctor(){
   const d=await get('/api/info');
   if(d.error){$('doctor').innerHTML='<span class=bad>'+esc(d.error)+'</span>';return;}
+  LOW_POWER=d.low_power;
   const i=d.info||{};
+  /* 老服务没有这些字段时显示"未知"，不要误报成缺失。 */
+  const env=[
+    d.low_power==null?'<span class="k">能耗未知</span>':
+      (d.low_power?'<span class="warn" title="GPU 吞吐约减半。关闭：系统设置→电池→低电量模式→关，或 sudo pmset -a lowpowermode 0">低能耗 ⚠ 慢2×</span>':'常态'),
+    d.ffmpeg===undefined?'<span class="k">FFmpeg 未知</span>':
+      (d.ffmpeg?'<span class="ok">FFmpeg 就绪</span>':'<span class="bad">FFmpeg 缺失</span>'),
+    d.lift_script===undefined?'<span class="k">放大器未知</span>':
+      (d.lift_script?'<span class="ok">放大器就绪</span>':'<span class="bad">放大器脚本缺失</span>')
+  ].join(' · ');
   $('doctor').innerHTML=`<b>${esc(i.device||'?')}</b> · 工作集 ${esc(i['recommended GPU set']||'?')}
     · int8 缓存 ${d.cache_bytes?(d.cache_bytes/2**30).toFixed(0)+'GiB/'+d.cache_variants+'变体':'未建'}
-    · ${esc(i.version||'')} · 数据 ${esc((d.console_home||'').replace(/.*\//,'~/'))}`;
+    · ${env} · ${esc(i.version||'')} · 数据 ${esc((d.console_home||'').replace(/.*\//,'~/'))}`;
 }
 $('search').oninput=e=>{query=e.target.value.trim();render();};
 $('run').onclick=startRun;$('kill').onclick=stopRun;$('btn-save').onclick=savePreset;
 $('btn-defaults').onclick=()=>{defaults();CURRENT=null;render();update();renderDiff();};
-$('copy').onclick=()=>navigator.clipboard.writeText(
-  $('cmd').textContent.replace(/^\$\s?/,'')).then(()=>{$('copy').textContent='已复制 ✓';
-  setTimeout(()=>$('copy').textContent='复制',1200);});
+$('copy').onclick=()=>{
+  const cmd=$('cmd').textContent.replace(/^\$\s?/,'');
+  if(!cmd||cmd.startsWith('×')||cmd.startsWith('（'))return;
+  const env=$('envnote').textContent.replace(/^env:\s*/,'').trim();
+  navigator.clipboard.writeText((env?env+' ':'')+cmd).then(()=>{
+    $('copy').textContent='已复制 ✓';setTimeout(()=>$('copy').textContent='复制',1200);});
+};
 $('pkclose').onclick=()=>$('picker').style.display='none';
 $('pkup').onclick=()=>{const p=(window.LASTDIR||'/').split('/');p.pop();p.pop();
   listBrowse(p.join('/')||'/');};

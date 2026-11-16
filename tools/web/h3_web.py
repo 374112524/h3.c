@@ -171,7 +171,13 @@ def speed_fields():
               hint="M5 默认 8 最快；4/12/16/逐块均逐位一致"),
         field("int8_cache", "int8 权重缓存目录", "text", "speed", "",
               env_only="H3_INT8_CACHE",
-              hint="留空=不启用。实测逐位一致；本机 72 GiB 已建，载入 90s→56s"),
+              hint="留空=不启用。实测逐位一致；本机 72 GiB 已建，载入 90s→56s。"
+                   "设了目录就默认自动落盘（见下一项），新 LoRA/网格首跑建缓存、之后命中"),
+        field("int8_cache_write", "缓存 miss 时自动落盘", "enum", "speed", "1",
+              options=["1", "0"], env_only="H3_INT8_CACHE_WRITE",
+              hint="默认开：设了缓存目录就把新变体（int8 权重 ~18 GiB/LoRA ＋ AdaLN "
+                   "~135 MB/网格）写进去，下次命中省掉量化＋AdaLN 投影（实测约 22 s/趟，"
+                   "逐位一致）。设 0 = 只读不写，回到引擎的保守默认"),
         field("cond_cache", "conditioning 缓存目录", "text", "speed", "",
               env_only="H3_COND_CACHE",
               hint="始终读写，留空=用默认 ~/.cache/h3；实测逐位一致，最多 20 条，"
@@ -910,6 +916,24 @@ def lora_choices(limit=14):
         p.stat().st_size / 2 ** 20, 1)} for p in found[:limit]]
 
 
+def _low_power_mode():
+    """macOS Low Power Mode halves the measured denoise throughput; surface it."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(["pmset", "-g"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"^\s*powermode\s+(\d+)\s*$", out, re.M)
+    return match.group(1) == "1" if match else False
+
+
+def _ffmpeg_path():
+    candidate = os.environ.get("H3_FFMPEG") or shutil.which("ffmpeg")
+    return candidate if candidate and Path(candidate).is_file() else None
+
+
 def device_info(runner):
     try:
         out = subprocess.run([str(runner.binary), "--info", "-d", str(MODEL_ROOT)],
@@ -937,6 +961,8 @@ def device_info(runner):
             "binary": str(runner.binary),
             "binary_mtime": int(runner.binary.stat().st_mtime),
             "console_home": str(CONSOLE_HOME), "model_dir": str(MODEL_ROOT),
+            "low_power": _low_power_mode(), "ffmpeg": _ffmpeg_path(),
+            "lift_script": str(LIFT_SCRIPT) if LIFT_SCRIPT.is_file() else None,
             "raw": out[:4000]}
 
 

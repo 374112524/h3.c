@@ -12,8 +12,8 @@
 漏了它，`--token-reduction` 就从"只压 KV"静默变成"全量压缩"——画质和耗时都变，
 命令行看起来一模一样，rc 也是 0。26 个脚本手抄，2 个漏了。
 
-坑二 · shift 被手填成常数。两部片都填 `--shift 7`，但官方 profile 是
-**Ref2VA 12.0 / FL2VA 6.0**（4 步 lite 权重里不带 steps/shift 元数据，必须显式传）。
+坑二 · shift 被手填成常数。两部片都填 `--shift 7`，但官方 profile 是按路由分的
+**Ref2VA 12.0 / FL2VA 6.0**（turbo 与 Flex 都按路由分；权重里不带 steps/shift 元数据，必须显式传）。
 实测结论也是 shift 12 在细节、1:1 锐度、取景稳定性上更好。
 所以这里把 shift 变成**由路由决定**，不再由各脚本自己拍。
 
@@ -25,9 +25,13 @@
   5. 可见性：把解析后的 argv + 关键 env 打进日志（隐形参数必须显形）
 
 用法：
-    from h3render import render
-    render(prompt=seg["prompt"], frames=107, seed=4008, role="ref2va",
-           refs=["fox", "tiger"], out="shots/S09.mp4", frames_dir="shots/S09_frames")
+    from h3render import run
+    run(prompt=seg["prompt"], frames=107, seed=4008, role="ref2va",
+        refs=["fox", "tiger"], out="shots/S09.mp4", frames_dir="shots/S09_frames")
+
+    # 单帧出图（22 帧里选最佳，只落一张 PNG）
+    run(prompt="...", frames=22, seed=1, role="fl2va", out="stills/fox.png",
+        recipe="film480-flex", still=True, width=1024, height=1024)
 """
 import os, subprocess, sys
 
@@ -35,21 +39,47 @@ H3_DIR = os.path.expanduser("~/h3.c")
 H3_BIN = os.path.join(H3_DIR, "h3")
 MODEL = os.path.expanduser("~/models/MiniMax-H3")
 LORA_DIR = os.path.expanduser("~/models/h3-loras/pika")
+# 二采尾专用：pika turbo 4-step 与 refiner 的融合件，不在 pika 目录。
+# 绝对路径会被 os.path.join 原样保留。turbo 权重只在二采尾出现，跑 2 步。
+TAIL_LORAS = {
+    "fl2va": os.path.expanduser(
+        "~/models/h3-loras/open_regenerate_2k/"
+        "pika_turbo_fl2va_plus_regenerate_r16.safetensors"),
+    "ref2va": os.path.expanduser(
+        "~/models/h3-loras/open_regenerate_2k/"
+        "pika_turbo_ref2va_plus_regenerate_r16.safetensors"),
+}
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 FFPROBE = "/opt/homebrew/bin/ffprobe"
 
 # 引擎硬限制（h3.c）：帧数只能 5+17k，且视频解码器要求至少一个 22 帧 chunk
-FRAME_CHOICES = (22, 39, 56, 73, 90, 107, 124)
+FRAME_CHOICES = (22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226, 243,
+                 260, 277, 294, 311, 328, 345, 362)
+# 引擎上限 362，但单段能跑多长由**交付画布**决定，不是由公式决定。
+# 768p 尾档 124 帧是内存硬墙（243 帧二采 RSS 塌到 300MB、swap 打满 33GB）；
+# 480p/320p 的上限沿用旧单采实测，偏保守（未专测）。
+CANVAS_FRAME_LIMITS = (
+    (864 * 480, 124, "768p 尾档内存硬墙"),
+    (576 * 320, 192, "480p 尾档实测上限"),
+    (0,         243, "320p 尾档实测上限"),
+)
 MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REFS = 9, 3, 12
+# h3_host.h 的 H3_MAX_PIXELS；--oversize 与 --still 都把它抬到 4 倍（4128768 px）
+MAX_PIXELS = 768 * 1344
+STILL_MAX_PIXELS = MAX_PIXELS * 4
 # 官方 Flex 的 released 时间格（ref2va/manifest.json 里的 sampling.knots）
 FLEX_KNOTS = "1000,750,500,250,100,40,0"
 
 # role -> steps -> 权重文件名。LoRA 与步数是配对的，配错不报错、只会静默变差。
 # 2026-11-02 之后 8step_hd 那对已删除，6/8 步只剩官方 Flex（见下方 flex6 recipe）。
 LORAS = {
-    "ref2va": {4: "pika_h3_flex_turbo_4step_ref2va_lite_r32.safetensors",
+    # 2 步只属于二采尾：turbo 4-step ＋ refiner 融合件，拿去跑全步数会换镜头。
+    # 4 步那一对只留给 legacy-shift7 复现旧片，新片别用；生产档一律 6 步 flex。
+    "ref2va": {2: TAIL_LORAS["ref2va"],
+               4: "pika_h3_flex_turbo_4step_ref2va_lite_r32.safetensors",
                6: "pika_h3_flex_ref2va_comfy_bf16.safetensors"},
-    "fl2va":  {4: "pika_h3_flex_turbo_4step_fl2va_lite_r32.safetensors",
+    "fl2va":  {2: TAIL_LORAS["fl2va"],
+               4: "pika_h3_flex_turbo_4step_fl2va_lite_r32.safetensors",
                6: "pika_h3_flex_fl2va_comfy_bf16.safetensors"},
 }
 
@@ -57,27 +87,47 @@ LORAS = {
 PROFILES = {
     ("ref2va", 4): dict(shift=12.0, audio_shift=3.0, sampler=None, knots=None),
     ("fl2va",  4): dict(shift=6.0,  audio_shift=3.0, sampler=None, knots=None),
+    # 二采尾：2 步只跑尾部网格 500,125,0，确定性 euler，shift 沿用 12。
+    ("ref2va", 2): dict(shift=12.0, audio_shift=3.0, sampler="euler", knots="500,125,0"),
+    ("fl2va",  2): dict(shift=12.0, audio_shift=3.0, sampler="euler", knots="500,125,0"),
     # Flex 是 post-trained 六步模型，必须在它自己的格子上采样：
     # 通用六步 Euler 同步步数**不等价**（旧建议"不要带 knots"已作废，那是把他们的格
     # 子跑在没人训练过的确定性 Euler 上得出的）。
+    # Flex 六步：两条路由的 video shift **都是 12.0**。出处是官方
+    # Pika-Labs/Pika-H3-Flex 的 fl2va/manifest.json 与 ref2va/manifest.json，
+    # 两者 sampling 都是 knots 1000,750,500,250,100,40,0 / video_shift 12.0 /
+    # audio_shift 3.0 / method renoise。
+    # 「fl2va 6 / ref2va 12」是 Turbo LoRA（2/4/8 步）的 profile，别套到 Flex。
     ("ref2va", 6): dict(shift=12.0, audio_shift=3.0, sampler="renoise", knots=FLEX_KNOTS),
     ("fl2va",  6): dict(shift=12.0, audio_shift=3.0, sampler="renoise", knots=FLEX_KNOTS),
 }
 
 RECIPES = {
-    # 官方 profile 档（推荐）：shift 跟着路由走
-    "film480":      dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=True, tok="kv"),
-    "film480-flex": dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok="kv"),
+    # 生产档统一：pika flex 六步；除 --vae-bf16 外，其余加速一律关。
+    # 三个名字现在配置相同，保留是为了兼容既有调用与语义（草稿 / 交付 / 超分）。
+    "film480":         dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
+    "film480-flex":    dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
+    # 二采尾：pika turbo 4-step 与 refiner 融合，只跑 2 步。
+    # tok="full" 会加 --token-reduction 并 pop 掉 kv 变量（全量压缩）；
+    # layers 45 ＋ int8 单尺度 FC2 也只在这一档开，生产档保持全关。
+    "twopass-tail":    dict(steps=2, layers=45, int8_row_fc2=True, vae_bf16=True, tok="full"),
+    # 超分路线与 --still 出图的默认档；配置与 film480 相同（六步、不压 token）。
+    # 该路线不 lift、不尾档、不 --dump-latent；成片后另走 VTFrameProcessor HQ 4x。
+    "film480-flex-sr": dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
     # 历史生产档：shift 手填 7、layers 45、int8 FC2 开 —— 两部已交付的片子是这么跑的。
     # 留着只为了复现，新片别用。
     "legacy-shift7": dict(steps=4, layers=45, int8_row_fc2=True, vae_bf16=True,
                           tok="kv", force_shift=7.0, force_audio_shift=3.0),
     # 全保真对照档：F32 VAE、不压 token。只在做 A/B 时用，不是生产路径。
-    "film480-reference": dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=False,
+    "film480-reference": dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=False,
                               tok=None),
-    # 刻意做 token 压缩对照时用（全量压缩，比 kv 激进）
-    "film480-fulltok": dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=True,
+    # 刻意做 token 压缩对照时用（全量压缩）
+    "film480-fulltok": dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True,
                             tok="full"),
+    # 四步 turbo 档：给 Singularity 这类**只在 4 步成立**的权重留的入口。
+    # 官方 lite_r32 四步权重也走这一档；shift 由 PROFILES 按路由给（ref2va 12 / fl2va 6）。
+    # ⚠️ 六步 flex 权重不要配这一档，反之亦然——权重与步数是配对的，配错不报错只会静默变差。
+    "turbo4":          dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
 }
 
 # 三个开关的实测依据（决定上面的默认值）：
@@ -98,6 +148,8 @@ RECIPES = {
 #                而不是比最终像素。
 #                另外 pika 的 LoRA 是合并进 FC2 权重的，FC2 再走 int8 单尺度量化，
 #                两者叠加的风险没有理由用 4% 去换。
+#                唯一例外是二采尾（twopass-tail 开）：它只跑 2 步、且用的是
+#                turbo＋refiner 融合件，按项目定案开。
 #
 #   --layers     默认 50（全 50 个 DiT block）。45 档实测省 11.8%，
 #                但 pika 权重是合并进各 block 适配器的，抽掉 block 等于抽掉一部分
@@ -127,13 +179,54 @@ def resolve(role, recipe):
     return r, fname, shift, audio, prof
 
 
-def build(prompt, frames, seed, role, out, recipe="film480",
+def build(prompt, frames, seed, role, out, recipe=None,
           refs=(), first_frame=None, last_frame=None, frames_dir=None,
           lora_scale=1.0, model=MODEL, width=864, height=480,
-          extra=(), audio=None, video_ref=None, shift=None, sampler=None, knots=None):
-    """返回 (argv, env)。校验不过直接 SystemExit，不留到引擎里报一样的错。"""
+          extra=(), audio=None, video_ref=None, shift=None, sampler=None, knots=None,
+          still=False, oversize=False,
+          dump_latent=None, init_latent=None, audio_frozen=False):
+    """返回 (argv, env)。校验不过直接 SystemExit，不留到引擎里报一样的错。
+
+    recipe：缺省按用途分流——视频用 film480（四步），still 用 film480-flex-sr
+           （六步、不压 token，画质优先）。显式传入则覆盖。
+    still：单帧出图。引擎内部固定跑 22 帧最小训练 chunk 再按客观分选一帧，
+           所以 frames 传 22 最省；输出必须是图片路径，且与二采/逐帧 PPM 互斥。
+    oversize：放开 768p 画布上限到 4 倍（覆盖 1080p / 2K）；still 会自动放开。
+    dump_latent / init_latent / audio_frozen：二采三件套，init 必须指向已存在的 dump。
+    """
+    if recipe is None:
+        recipe = "film480-flex-sr" if still else "film480"
+    if still:
+        if os.path.splitext(out)[1].lower() not in (".png", ".jpg", ".jpeg"):
+            _fail(f"--still 输出应为图片路径（.png），收到 {out!r}")
+        if frames_dir:
+            _fail("--still 会忽略 --frames-dir；要逐帧 PPM 就别用 still")
+        if dump_latent or init_latent or audio_frozen:
+            _fail("--still 不做二采：--dump-latent/--init-latent/--audio-frozen 不可同用")
+    if audio_frozen and not init_latent:
+        _fail("--audio-frozen 只在二采（init_latent）时有意义")
+    if init_latent and not os.path.exists(init_latent):
+        _fail(f"二采 latent 不在盘上：{init_latent}")
+    if recipe == "twopass-tail" and not (init_latent and audio_frozen):
+        _fail("twopass-tail 是二采尾：必须同时给 init_latent（lift 后的 dump）"
+              "与 audio_frozen（台词由一采定死）")
     if frames not in FRAME_CHOICES:
         _fail(f"帧数 {frames} 不合法，只能 {FRAME_CHOICES}（5+17k 且 ≥22）")
+    canvas_frames, canvas_why = next(
+        (limit, why) for pixels, limit, why in CANVAS_FRAME_LIMITS
+        if width * height > pixels)
+    if frames > canvas_frames:
+        if frames <= 362 and width * height <= 576 * 320:
+            print(f"[h3render] 警告：{frames} 帧超出 {canvas_frames} 帧的"
+                  f"{canvas_why}（320p 及以下未专测），先小样验证", file=sys.stderr)
+        else:
+            _fail(f"画布 {width}x{height} 的单段上限是 {canvas_frames} 帧"
+                  f"（{canvas_why}），收到 {frames}；降画布或降帧")
+    limit = STILL_MAX_PIXELS if (still or oversize) else MAX_PIXELS
+    if width * height > limit:
+        _fail(f"画布 {width}x{height} = {width * height} px 超过上限 {limit}"
+              + ("；要更大用 oversize=True（或 still=True）" if limit == MAX_PIXELS
+                 else "（4x768p 已是硬上限）"))
     r, fname, r_shift, r_audio, prof = resolve(role, recipe)
     # 调用方可以覆盖，但默认来自 (路由, 步数) 的官方 profile
     use_shift = shift if shift is not None else r_shift
@@ -176,6 +269,16 @@ def build(prompt, frames, seed, role, out, recipe="film480",
         cmd += ["--ref-video", video_ref]
     if frames_dir:
         cmd += ["--frames-dir", frames_dir]
+    if still:
+        cmd += ["--still"]
+    if oversize:
+        cmd += ["--oversize"]
+    if dump_latent:
+        cmd += ["--dump-latent", dump_latent]
+    if init_latent:
+        cmd += ["--init-latent", init_latent]
+    if audio_frozen:
+        cmd += ["--audio-frozen"]
     cmd += list(extra) + ["-o", out]
 
     env = dict(os.environ)
@@ -202,6 +305,83 @@ def show(cmd, env, out=None):
           + (f"  -> {out}" if out else ""))
 
 
+# ---------------------------------------------------------------- 成本估算
+#
+# 为什么是"锚点 + 线性缩放"而不是拟合公式：本机实测点太少（而且缓存冷热差别很大，
+# 同一配置能差 40%），拟合出来的截距是负数，看着精确其实胡说。这里给一个**你自己
+# 校准**的入口：拿项目里已经跑过的一段当锚，按 像素 × 帧数 × 步数 线性缩放。
+#
+# 默认锚点取自 768p 六步实测（1344×768 / 73 帧 / 6 步 / 1 张图 ≈ 438 s）。
+# 误差量级 ±30%——够用来判"要不要减段数"，不够用来报交付工时。
+ANCHOR = dict(seconds=438.0, width=1344, height=768, frames=73, steps=6)
+# 每多挂 1 张参考图 +21%（73 帧 768p 实测 438 → 530 → 628 s）
+REF_STEP = 0.21
+# 装配（混音＋拼接＋封装）与超分的固定开销，分钟
+ASSEMBLY_MIN = 12.0
+SR_MIN_PER_SEG = 1.6
+
+
+def draft_canvas(width, height):
+    """交付画布 → 草稿画布（铁律 9：目标/2，高度下限 224，32 对齐）。"""
+    if height <= 320:
+        return 416, 224
+    if height <= 480:
+        return 448, 256
+    return max(32, width // 2 // 32 * 32), max(224, height // 2 // 32 * 32)
+
+
+def estimate(frames, segments, recipe="film480", width=None, height=None,
+             refs=1, two_pass=False, sr=False, retry=None,
+             anchor=None):
+    """返回 (明细行, 总计分钟)。明细行是 [(项, 分钟)]，可直接打印。"""
+    r = RECIPES.get(recipe)
+    if r is None:
+        _fail(f"未知 recipe {recipe!r}，可选 {list(RECIPES)}")
+    a = dict(ANCHOR, **(anchor or {}))
+    steps = r["steps"]
+
+    def seg_min(w, h, f, st, n_ref):
+        scale = (w * h * f * st) / (a["width"] * a["height"] * a["frames"] * a["steps"])
+        return a["seconds"] * scale / 60.0 * (1 + REF_STEP * max(0, n_ref - 1))
+
+    rows = []
+    # 一采跑在**草稿画布**上，二采跑在**交付画布**上——两者不是同一个尺寸。
+    # 草稿档按铁律 9：目标/2，且高度下限 224（320p 用 416×224、480p 用 448×256）。
+    dw, dh = draft_canvas(width, height)
+    one = seg_min(dw, dh, frames, steps, refs)
+    rows.append((f"一采 {dw}×{dh}", one))
+    if two_pass:
+        # 尾档：2 步、全量 token、int8 —— 步数少但像素是交付画布
+        tail_steps = RECIPES["twopass-tail"]["steps"]
+        rows.append((f"二采 {width}×{height}（尾档 2 步）",
+                     seg_min(width, height, frames, tail_steps, refs)))
+    per_seg = sum(m for _, m in rows)
+    rate = retry if retry is not None else 1.5
+    total = per_seg * segments * rate + ASSEMBLY_MIN + (SR_MIN_PER_SEG * segments if sr else 0)
+    rows.append((f"×{segments} 段 × 重抽率 {rate}", per_seg * segments * rate))
+    if sr:
+        rows.append((f"超分（{SR_MIN_PER_SEG} min/段）", SR_MIN_PER_SEG * segments))
+    rows.append(("装配（混音＋拼接＋封装）", ASSEMBLY_MIN))
+    return rows, total
+
+
+def show_estimate(frames, segments, recipe="film480", **kw):
+    rows, total = estimate(frames, segments, recipe, **kw)
+    r = RECIPES[recipe]
+    w = kw.get("width") or 864
+    h = kw.get("height") or 480
+    print(f"估算：{w}×{h} / {frames} 帧 / {recipe}（{r['steps']} 步）"
+          f" / {segments} 段 / 参考图 {kw.get('refs', 1)} 张"
+          + (" / 二采" if kw.get("two_pass") else ""))
+    for name, m in rows:
+        print(f"  {name:24} {m:8.1f} min")
+    print(f"  {'总计':24} {total:8.1f} min ≈ {total/60:.1f} h")
+    eff = dict(ANCHOR, **(kw.get("anchor") or {}))
+    print(f"\n  锚点 {eff['width']}×{eff['height']}/{eff['frames']} 帧/"
+          f"{eff['steps']} 步 ≈ {eff['seconds']:.0f}s；误差量级 ±30%。"
+          "\n  项目里已跑过一段的话，用 --anchor-seconds 等参数换成本项目实测，估算会准得多。")
+
+
 def run(prompt, frames, seed, role, out, frames_dir=None, quiet=False, **kw):
     cmd, env = build(prompt, frames, seed, role, out, frames_dir=frames_dir, **kw)
     if not quiet:
@@ -216,13 +396,50 @@ def run(prompt, frames, seed, role, out, frames_dir=None, quiet=False, **kw):
         return subprocess.run(cmd, cwd=H3_DIR, env=env, stdout=f, stderr=subprocess.STDOUT)
 
 
+def _argv(name, default=None, cast=str):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return cast(sys.argv[i + 1])
+    return default
+
+
 if __name__ == "__main__":
+    if "--estimate" in sys.argv:
+        canvas = _argv("--canvas", "864x480")
+        w, _, h = canvas.partition("x")
+        anchor = {}
+        for key, flag in (("seconds", "--anchor-seconds"), ("width", "--anchor-width"),
+                          ("height", "--anchor-height"), ("frames", "--anchor-frames"),
+                          ("steps", "--anchor-steps")):
+            v = _argv(flag)
+            if v is not None:
+                anchor[key] = float(v) if key == "seconds" else int(v)
+        show_estimate(
+            frames=_argv("--frames", 124, int),
+            segments=_argv("--segments", 1, int),
+            recipe=_argv("--recipe", "film480"),
+            width=int(w), height=int(h),
+            refs=_argv("--refs", 1, int),
+            two_pass="--two-pass" in sys.argv,
+            sr="--sr" in sys.argv,
+            retry=(float(_argv("--retry")) if _argv("--retry") else None),
+            anchor=anchor or None,
+        )
+        sys.exit(0)
+
     if "--list" in sys.argv or len(sys.argv) == 1:
         for k, v in RECIPES.items():
             print(f"{k:16} steps={v['steps']} layers={v['layers']} "
                   f"int8={v['int8_row_fc2']} vae_bf16={v['vae_bf16']} tok={v['tok']}"
                   + (f" force_shift={v['force_shift']}" if "force_shift" in v else ""))
         print(f"\n帧数档位: {FRAME_CHOICES}")
+        print(f"画布上限: {MAX_PIXELS} px（oversize=True / still=True 抬到 {STILL_MAX_PIXELS}）")
+        print("单帧出图: build(..., still=True, out='x.png', frames=22)"
+              " —— 引擎固定跑 22 帧后选最佳帧")
+        print("still 默认 recipe: film480-flex-sr（六步、不压 token；要省时间显式传 film480-flex）")
+        print("一采草稿: film480（六步、不压 token）"
+              "  二采尾: twopass-tail（2 步、压 token，需 init_latent + audio_frozen）")
         print("\nshift 由 (路由, 步数) 的官方 profile 决定：")
         for (role, steps), p in sorted(PROFILES.items()):
             print(f"  {role:7} {steps}步 -> shift {p['shift']}, audio {p['audio_shift']}, "
