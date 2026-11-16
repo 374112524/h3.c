@@ -610,11 +610,11 @@ static int close_action(posix_spawn_file_actions_t *actions, int descriptor,
            posix_spawn_file_actions_addclose(actions, descriptor);
 }
 
-int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
-                                 int frame_count, int width, int height,
-                                 int fps, const float *pcm, int samples,
-                                 int channels, int sample_rate,
-                                 char *error, size_t error_size) {
+static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
+                                   int frame_count, int width, int height,
+                                   int fps, const float *pcm, int samples,
+                                   int channels, int sample_rate, int crf,
+                                   char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!path || !*path || !frames || frame_count < 1 || width < 2 ||
         height < 2 || fps < 1 || width % 2 || height % 2 || !pcm ||
@@ -659,6 +659,8 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
     if (audio_pipe[1] > audio_target) audio_target = audio_pipe[1];
     audio_target++;
     char size[64], rate[32], audio_rate[32], audio_channels[32], audio_input[32];
+    char crf_string[16];
+    snprintf(crf_string, sizeof(crf_string), "%d", crf);
     snprintf(size, sizeof(size), "%dx%d", width, height);
     snprintf(rate, sizeof(rate), "%d", fps);
     snprintf(audio_rate, sizeof(audio_rate), "%d", sample_rate);
@@ -672,7 +674,7 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
         "-f", "f32le", "-ar", audio_rate, "-ac", audio_channels,
         "-i", audio_input,
         "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "fast", "-crf", crf_string,
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart", (char *)path, NULL
     };
@@ -752,4 +754,27 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
         return 0;
     }
     return 1;
+}
+
+int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
+                                 int frame_count, int width, int height,
+                                 int fps, const float *pcm, int samples,
+                                 int channels, int sample_rate,
+                                 char *error, size_t error_size) {
+    return h3_ffmpeg_write_av_impl(path, frames, frame_count, width, height,
+                                   fps, pcm, samples, channels, sample_rate,
+                                   18, error, error_size);
+}
+
+/* Optional quality override for the extra super-resolved MP4: HQ 4x produces
+ * fine high-frequency detail that the default CRF 18 largely quantizes away. */
+int h3_ffmpeg_write_av_rgb24_f32_crf(const char *path, const uint8_t *frames,
+                                     int frame_count, int width, int height,
+                                     int fps, const float *pcm, int samples,
+                                     int channels, int sample_rate, int crf,
+                                     char *error, size_t error_size) {
+    if (crf < 0 || crf > 51) crf = 18;
+    return h3_ffmpeg_write_av_impl(path, frames, frame_count, width, height,
+                                   fps, pcm, samples, channels, sample_rate,
+                                   crf, error, error_size);
 }

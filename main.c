@@ -1,5 +1,6 @@
 #include "h3.h"
 #include "h3_cli.h"
+#include "h3_serve.h"
 #include "h3_host.h"
 #include "h3_terminal.h"
 
@@ -7,10 +8,13 @@
 #include <getopt.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <zlib.h>
 
 static void usage(const char *program) {
     fprintf(stderr,
@@ -20,7 +24,11 @@ static void usage(const char *program) {
         "Options:\n"
         "  -d, --model-dir PATH   MiniMax-H3 local directory\n"
         "  -p, --prompt TEXT      Raw H3 prompt\n"
-        "  -o, --output PATH      Output MP4 (default: outputs/h3.mp4)\n"
+        "  -o, --output PATH      Output MP4, or PNG with --still (default:\n"
+        "                         outputs/h3.mp4 / outputs/h3.png)\n"
+        "      --still            Write one still image instead of a video.\n"
+        "                         Accepts --frames 1 and raises the 768p\n"
+        "                         ceiling to a 2K canvas automatically\n"
         "      --width N          Output width (default: 864)\n"
         "      --height N         Output height (default: 480)\n"
         "      --render-width N   Lower internal model width (optional)\n"
@@ -70,18 +78,50 @@ static void usage(const char *program) {
         "      --lora-shift N     Video flow shift used with the LoRA\n"
         "      --first-frame PATH First-frame conditioning image\n"
         "      --last-frame PATH  Last-frame conditioning image\n"
-        "      --ref-image PATH    Append an ordered Ref2VA image\n"
+        "      --ref-image PATH    Append an ordered Ref2VA image; repeat the\n"
+        "                         flag to condition on several images\n"
         "      --ref-image-size S  Image sizing: match (default) or max\n"
         "      --ref-video PATH    Append video, including embedded audio\n"
         "      --ref-silent-video PATH  Append video without its audio\n"
         "      --ref-video-audio VIDEO AUDIO  Append video + soundtrack\n"
         "      --ref-audio PATH    Append an ordered standalone audio clip\n"
         "      --frames-dir PATH  Write generated frames as PPM files\n"
+        "      --superres MODE    Optional super resolution after the main video:\n"
+        "                         off (default) or hq4 (VideoToolbox 4x, macOS 26+)\n"
+        "      --superres-output PATH  HQ 4x MP4 path (default: <stem>_hq4x.mp4)\n"
+        "      --superres-crf N   CRF for the HQ 4x MP4 only (default: 18;\n"
+        "                         use 10-12 to keep the generated fine detail)\n"
         "      --show             Display a frame after every denoising step (M5)\n"
         "      --zoom N           Terminal image zoom (default: 2 for Retina)\n"
         "      --profile          Print per-phase Metal timing and allocation data\n"
         "      --info             Inspect model/device without mapping weights\n"
-        "  -h, --help             Show this help\n");
+        "      --draft-steps N    Run the first N steps on a half-size canvas,\n"
+        "                         enlarge the latent with --latent-upscaler and\n"
+        "                         finish at full size in the same run (one pass)\n"
+        "      --latent-upscaler PATH  Latent upscaler safetensors (draft steps)\n"
+        "      --attention NAME   DiT self-attention: dense (default) or sol\n"
+        "      --sparse-start N   Start sparse attention after this fraction of\n"
+        "                         the schedule (default: 0)\n"
+        "      --sparse-tau N     Sol-Attn routing threshold in standard\n"
+        "                         deviations of the pooled scores, 0.5..4\n"
+        "                         (default: 1.3; higher is sparser)\n"
+        "      --native-mp4       Encode MP4 with VideoToolbox instead of ffmpeg\n"
+        "Serve mode:\n"
+        "  %s serve -d MODEL_DIR [--port N] [--idle-unload SECONDS]\n"
+        "                         Keep the model resident and answer HTTP jobs\n"
+        "  -h, --help             Show this help\n",
+        program);
+}
+
+/* Derive the default HQ 4x output name: "S02.mp4" -> "S02_hq4x.mp4".
+ * Only the extension after the last path separator is treated as an extension. */
+static int derive_superres_output(const char *path, char *out, size_t cap) {
+    const char *slash = strrchr(path, '/');
+    const char *dot = strrchr(path, '.');
+    size_t cut = strlen(path);
+    if (dot && (!slash || dot > slash)) cut = (size_t)(dot - path);
+    int n = snprintf(out, cap, "%.*s_hq4x%s", (int)cut, path, path + cut);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
 static int parse_int(const char *value, const char *label) {
@@ -127,12 +167,38 @@ static float parse_scale(const char *value, const char *label) {
 
 /* LoRA shift: zero keeps the checkpoint recommendation, so the lower bound is
  * inclusive here (unlike the scale, which must be positive). */
-static float parse_shift(const char *value, const char *label) {
-    char *end = NULL;
+static float parse_shift(const char *value, const char *label) {    char *end = NULL;
     errno = 0;
     double parsed = strtod(value, &end);
     if (errno || !end || *end || !isfinite(parsed) || parsed < 0.0 ||
         parsed > 100.0) {
+        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
+        exit(2);
+    }
+    return (float)parsed;
+}
+
+/* Sparse-attention knobs: fractions in [0, 1]. The engine applies the stricter
+ * per-field bounds (sparse start excludes 1, tau stays within [0, 4]). */
+static float parse_fraction(const char *value, const char *label) {
+    char *end = NULL;
+    errno = 0;
+    double parsed = strtod(value, &end);
+    if (errno || !end || *end || !isfinite(parsed) || parsed < 0.0 ||
+        parsed > 1.0) {
+        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
+        exit(2);
+    }
+    return (float)parsed;
+}
+
+/* A non-negative number for the knobs that are not fractions. The engine
+ * bounds each one. */
+static float parse_positive(const char *value, const char *label) {
+    char *end = NULL;
+    errno = 0;
+    double parsed = strtod(value, &end);
+    if (errno || !end || *end || !isfinite(parsed) || parsed < 0.0) {
         fprintf(stderr, "h3: invalid %s: %s\n", label, value);
         exit(2);
     }
@@ -244,6 +310,150 @@ static void print_info(const h3_ctx *ctx) {
     print_component("audio VAE", &model->audio_vae);
 }
 
+/* Minimal RGB8 PNG writer for --still: one IDAT, per-row filter byte 0.
+ * zlib ships with macOS, so no new third-party dependency is needed. */
+static void png_u32(unsigned char *p, uint32_t value) {
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+static int png_chunk(FILE *file, const char type[4],
+                     const unsigned char *data, uint32_t length) {
+    unsigned char head[8];
+    unsigned char tail[4];
+    uLong crc;
+    png_u32(head, length);
+    memcpy(head + 4, type, 4);
+    if (fwrite(head, 1, sizeof(head), file) != sizeof(head)) return 0;
+    if (length && fwrite(data, 1, length, file) != length) return 0;
+    crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, head + 4, (uInt)4);
+    if (length) crc = crc32(crc, data, (uInt)length);
+    png_u32(tail, (uint32_t)crc);
+    return fwrite(tail, 1, sizeof(tail), file) == sizeof(tail);
+}
+
+static int write_still_png(const char *path, const uint8_t *rgb,
+                           int width, int height, int stride) {
+    static const unsigned char signature[8] =
+        {137, 80, 78, 71, 13, 10, 26, 10};
+    unsigned char ihdr[13];
+    unsigned char *raw = NULL;
+    unsigned char *compressed = NULL;
+    FILE *file = NULL;
+    uLongf bound = 0;
+    size_t row;
+    size_t raw_size;
+    int ok = 0;
+    if (!path || !rgb || width <= 0 || height <= 0 || stride < width * 3)
+        return 0;
+    row = (size_t)width * 3;
+    raw_size = (size_t)height * (row + 1);
+    if (raw_size > UINT32_MAX) return 0;
+    raw = malloc(raw_size);
+    bound = compressBound((uLong)raw_size);
+    compressed = malloc((size_t)bound);
+    if (!raw || !compressed) goto done;
+    for (int y = 0; y < height; y++) {
+        unsigned char *dst = raw + (size_t)y * (row + 1);
+        dst[0] = 0;
+        memcpy(dst + 1, rgb + (size_t)y * (size_t)stride, row);
+    }
+    if (compress2(compressed, &bound, raw, (uLong)raw_size,
+                  Z_DEFAULT_COMPRESSION) != Z_OK) goto done;
+    file = fopen(path, "wb");
+    if (!file) goto done;
+    if (fwrite(signature, 1, sizeof(signature), file) != sizeof(signature))
+        goto done;
+    png_u32(ihdr, (uint32_t)width);
+    png_u32(ihdr + 4, (uint32_t)height);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    if (!png_chunk(file, "IHDR", ihdr, (uint32_t)sizeof(ihdr)) ||
+        !png_chunk(file, "IDAT", compressed, (uint32_t)bound) ||
+        !png_chunk(file, "IEND", NULL, 0)) goto done;
+    ok = 1;
+done:
+    if (file && fclose(file) != 0) ok = 0;
+    free(raw);
+    free(compressed);
+    return ok;
+}
+
+/* Reference-free still scoring. Twenty-two frames of one shot share the same
+ * composition, so the sharpest well-exposed frame is a good proxy for "best"
+ * without a reference: Laplacian variance measures fine detail, a contrast
+ * term rejects flat frames, and an exposure guard rejects collapsed ones. */
+static double still_frame_score(const uint8_t *rgb, int width, int height,
+                                int stride, double *sharpness_out,
+                                double *contrast_out, double *luma_out) {
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    double luma_sum = 0.0;
+    double luma_sq = 0.0;
+    size_t count = 0;
+    double mean;
+    double variance;
+    double luma;
+    double luma_variance;
+    double contrast;
+    double contrast_weight;
+    double exposure_weight;
+    if (!rgb || width < 3 || height < 3) return 0.0;
+    for (int y = 1; y + 1 < height; y++) {
+        const uint8_t *row0 = rgb + (size_t)(y - 1) * (size_t)stride;
+        const uint8_t *row1 = rgb + (size_t)y * (size_t)stride;
+        const uint8_t *row2 = rgb + (size_t)(y + 1) * (size_t)stride;
+        for (int x = 1; x + 1 < width; x++) {
+            size_t index = (size_t)x * 3 + 1;
+            double center = (double)row1[index];
+            double lap = (double)row0[index - 3] + (double)row0[index] +
+                         (double)row0[index + 3] + (double)row1[index - 3] +
+                         (double)row1[index + 3] + (double)row2[index - 3] +
+                         (double)row2[index] + (double)row2[index + 3] -
+                         8.0 * center;
+            sum += lap;
+            sum_sq += lap * lap;
+            luma_sum += center;
+            luma_sq += center * center;
+            count++;
+        }
+    }
+    if (!count) return 0.0;
+    mean = sum / (double)count;
+    variance = sum_sq / (double)count - mean * mean;
+    if (variance < 0.0) variance = 0.0;
+    luma = luma_sum / (double)count;
+    luma_variance = luma_sq / (double)count - luma * luma;
+    contrast = luma_variance > 0.0 ? sqrt(luma_variance) : 0.0;
+    contrast_weight = contrast / 48.0;
+    if (contrast_weight < 0.5) contrast_weight = 0.5;
+    if (contrast_weight > 1.5) contrast_weight = 1.5;
+    exposure_weight = 1.0 - fabs(luma - 128.0) / 128.0 * 0.5;
+    if (exposure_weight < 0.5) exposure_weight = 0.5;
+    if (sharpness_out) *sharpness_out = variance;
+    if (contrast_out) *contrast_out = contrast;
+    if (luma_out) *luma_out = luma;
+    return variance * contrast_weight * exposure_weight;
+}
+
+static int derive_still_output(const char *path, char *out, size_t cap) {
+    size_t length;
+    int written;
+    if (!path || !*path) return -1;
+    length = strlen(path);
+    if (length >= 4 && !strcasecmp(path + length - 4, ".mp4"))
+        written = snprintf(out, cap, "%.*s.png", (int)(length - 4), path);
+    else
+        written = snprintf(out, cap, "%s", path);
+    return written > 0 && (size_t)written < cap ? 0 : -1;
+}
+
 typedef struct {
     char phase[64];
     int active;
@@ -253,6 +463,17 @@ typedef struct {
     int display_failed;
     const char *frames_dir;
     int frame_write_failed;
+    const char *still_path;
+    int still_failed;
+    int still_frames;
+    uint8_t *best_rgb;
+    int best_width;
+    int best_height;
+    double best_score;
+    double best_sharpness;
+    double best_contrast;
+    double best_luma;
+    int best_index;
 } cli_state;
 
 static int cli_progress(const char *phase, int completed, int total,
@@ -276,6 +497,39 @@ static int cli_progress(const char *phase, int completed, int total,
 static int cli_frame(const h3_frame *frame, void *opaque) {
     cli_state *state = opaque;
     int preview = frame->denoise_step >= 0;
+    if (!preview && state->still_path && !state->still_failed) {
+        double sharpness = 0.0;
+        double contrast = 0.0;
+        double luma = 0.0;
+        double score = still_frame_score(frame->rgb, frame->width,
+                                         frame->height, frame->stride,
+                                         &sharpness, &contrast, &luma);
+        state->still_frames++;
+        if (!state->best_rgb || score > state->best_score) {
+            size_t row = (size_t)frame->width * 3;
+            uint8_t *copy = malloc(row * (size_t)frame->height);
+            if (!copy) {
+                fprintf(stderr, "h3: out of memory keeping still frame %d\n",
+                        frame->frame_index);
+                state->still_failed = 1;
+            } else {
+                for (int y = 0; y < frame->height; y++)
+                    memcpy(copy + (size_t)y * row,
+                           frame->rgb + (size_t)y * (size_t)frame->stride,
+                           row);
+                free(state->best_rgb);
+                state->best_rgb = copy;
+                state->best_width = frame->width;
+                state->best_height = frame->height;
+                state->best_score = score;
+                state->best_sharpness = sharpness;
+                state->best_contrast = contrast;
+                state->best_luma = luma;
+                state->best_index = frame->frame_index;
+            }
+        }
+    }
+    if (state->still_failed) return 1;
     if (!preview && state->frames_dir && !state->frame_write_failed) {
         char path[1024];
         int length = snprintf(path, sizeof(path), "%s/frame-%04d.ppm",
@@ -358,12 +612,17 @@ int main(int argc, char **argv) {
            OPT_LORA, OPT_LORA_SCALE, OPT_LORA_STEPS, OPT_LORA_SHIFT,
            OPT_FIRST, OPT_LAST, OPT_REF_IMAGE, OPT_REF_IMAGE_SIZE,
            OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
-           OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM,
+           OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM, OPT_STILL,
+           OPT_SUPERRES, OPT_SUPERRES_OUTPUT, OPT_SUPERRES_CRF,
+           OPT_DRAFT_STEPS, OPT_LATENT_UPSCALER, OPT_ATTENTION,
+           OPT_SPARSE_START, OPT_SPARSE_TAU, OPT_NATIVE_MP4,
+           OPT_PORT, OPT_IDLE_UNLOAD,
            OPT_PROFILE, OPT_INFO };
     static const struct option options[] = {
         {"model-dir", required_argument, NULL, 'd'},
         {"prompt", required_argument, NULL, 'p'},
         {"output", required_argument, NULL, 'o'},
+        {"still", no_argument, NULL, OPT_STILL},
         {"width", required_argument, NULL, OPT_WIDTH},
         {"height", required_argument, NULL, OPT_HEIGHT},
         {"render-width", required_argument, NULL, OPT_RENDER_WIDTH},
@@ -422,8 +681,19 @@ int main(int argc, char **argv) {
         {"ref-video-audio", required_argument, NULL, OPT_REF_VIDEO_AUDIO},
         {"ref-audio", required_argument, NULL, OPT_REF_AUDIO},
         {"frames-dir", required_argument, NULL, OPT_FRAMES_DIR},
+        {"superres", required_argument, NULL, OPT_SUPERRES},
+        {"superres-output", required_argument, NULL, OPT_SUPERRES_OUTPUT},
+        {"superres-crf", required_argument, NULL, OPT_SUPERRES_CRF},
         {"show", no_argument, NULL, OPT_SHOW},
         {"zoom", required_argument, NULL, OPT_ZOOM},
+        {"draft-steps", required_argument, NULL, OPT_DRAFT_STEPS},
+        {"latent-upscaler", required_argument, NULL, OPT_LATENT_UPSCALER},
+        {"attention", required_argument, NULL, OPT_ATTENTION},
+        {"sparse-start", required_argument, NULL, OPT_SPARSE_START},
+        {"sparse-tau", required_argument, NULL, OPT_SPARSE_TAU},
+        {"native-mp4", no_argument, NULL, OPT_NATIVE_MP4},
+        {"port", required_argument, NULL, OPT_PORT},
+        {"idle-unload", required_argument, NULL, OPT_IDLE_UNLOAD},
         {"profile", no_argument, NULL, OPT_PROFILE},
         {"info", no_argument, NULL, OPT_INFO},
         {"help", no_argument, NULL, 'h'},
@@ -435,22 +705,46 @@ int main(int argc, char **argv) {
     h3_params params = H3_PARAMS_DEFAULT;
     h3_reference references[12];
     size_t reference_count = 0;
-    cli_state cli = {{0}, 0, -1, -1, H3_TERM_NONE, 0, NULL, 0};
+    cli_state cli = {0};
+    cli.completed = -1;
+    cli.total = -1;
+    cli.terminal = H3_TERM_NONE;
     int show = 0;
     int profile = 0;
     int info = 0;
     int frames_given = 0;
     int seconds_given = 0;
     int seed_given = 0;
+    int width_given = 0;
+    int height_given = 0;
+    int still = 0;
+    int output_given = 0;
+    int port = 8718;
+    int idle_unload = 300;
+    const char *still_output = NULL;
+    char still_path_buf[4096];
     int option;
+    /* `h3 serve ...`: everything after the subcommand is serve's own option
+     * set, so getopt sees the same flags with the subcommand stripped. */
+    int serving = argc > 1 && !strcmp(argv[1], "serve");
+    if (serving) {
+        argv += 1;
+        argc -= 1;
+    }
     while ((option = getopt_long(argc, argv, "d:p:o:h", options, NULL)) != -1) {
         switch (option) {
             case 'd': model_dir = optarg; break;
             case 'p': prompt = optarg; break;
-            case 'o': output = optarg; break;
+            case 'o': output = optarg; output_given = 1; break;
             case 'h': usage(argv[0]); return 0;
-            case OPT_WIDTH: params.width = parse_int(optarg, "width"); break;
-            case OPT_HEIGHT: params.height = parse_int(optarg, "height"); break;
+            case OPT_WIDTH:
+                params.width = parse_int(optarg, "width");
+                width_given = 1;
+                break;
+            case OPT_HEIGHT:
+                params.height = parse_int(optarg, "height");
+                height_given = 1;
+                break;
             case OPT_RENDER_WIDTH:
                 params.render_width = parse_int(optarg, "render width");
                 break;
@@ -637,7 +931,28 @@ int main(int argc, char **argv) {
                 break;
             }
             case OPT_FRAMES_DIR: cli.frames_dir = optarg; break;
+            case OPT_SUPERRES:
+                if (!strcmp(optarg, "off")) {
+                    params.superres_mode = H3_SUPERRES_OFF;
+                } else if (!strcmp(optarg, "hq4")) {
+                    params.superres_mode = H3_SUPERRES_HQ4;
+                } else {
+                    fprintf(stderr, "h3: --superres must be off or hq4\n");
+                    return 2;
+                }
+                break;
+            case OPT_SUPERRES_OUTPUT: params.superres_output = optarg; break;
+            case OPT_SUPERRES_CRF: {
+                int crf = parse_int(optarg, "superres crf");
+                if (crf > 51) {
+                    fprintf(stderr, "h3: --superres-crf must be 0..51\n");
+                    return 2;
+                }
+                params.superres_crf = crf;
+                break;
+            }
             case OPT_SHOW: show = 1; break;
+            case OPT_STILL: still = 1; break;
             case OPT_ZOOM:
                 if (!h3_terminal_set_zoom(parse_int(optarg, "zoom"))) {
                     fprintf(stderr, "h3: --zoom must be at least 1\n");
@@ -646,6 +961,37 @@ int main(int argc, char **argv) {
                 break;
             case OPT_PROFILE: profile = 1; break;
             case OPT_INFO: info = 1; break;
+            case OPT_DRAFT_STEPS:
+                params.draft_steps = parse_int(optarg, "draft steps");
+                break;
+            case OPT_LATENT_UPSCALER:
+                params.latent_upscaler_path = optarg;
+                break;
+            case OPT_ATTENTION:
+                if (!strcmp(optarg, "dense")) {
+                    params.sparse_attention = 0;
+                } else if (!strcmp(optarg, "sol")) {
+                    params.sparse_attention = 1;
+                } else {
+                    fprintf(stderr, "h3: --attention must be dense or sol\n");
+                    return 2;
+                }
+                break;
+            case OPT_SPARSE_START:
+                params.sparse_start = parse_fraction(optarg, "sparse start");
+                break;
+            case OPT_SPARSE_TAU:
+                params.sparse_tau = parse_positive(optarg, "sparse tau");
+                break;
+            case OPT_NATIVE_MP4:
+                setenv("H3_NATIVE_MP4", "1", 1);
+                break;
+            case OPT_PORT:
+                port = parse_int(optarg, "port");
+                break;
+            case OPT_IDLE_UNLOAD:
+                idle_unload = parse_int(optarg, "idle unload");
+                break;
             default: usage(argv[0]); return 2;
         }
     }
@@ -653,9 +999,96 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 2;
     }
+    if (serving) {
+        if (prompt) {
+            fprintf(stderr,
+                    "h3: serve mode takes jobs over HTTP, not -p/--prompt\n");
+            return 2;
+        }
+        return h3_serve_run(model_dir, port, idle_unload);
+    }
     if (frames_given && seconds_given) {
         fprintf(stderr, "h3: --seconds and --frames are mutually exclusive\n");
         return 2;
+    }
+    if (still) {
+        if (!prompt) {
+            fprintf(stderr,
+                    "h3: --still needs -p/--prompt; interactive mode still "
+                    "writes videos\n");
+            return 2;
+        }
+        if (seconds_given) {
+            fprintf(stderr,
+                    "h3: --still and --seconds are mutually exclusive\n");
+            return 2;
+        }
+        if (params.superres_mode == H3_SUPERRES_HQ4) {
+            fprintf(stderr,
+                    "h3: --still cannot be combined with --superres hq4\n");
+            return 2;
+        }
+        /* A still runs the full 22-frame chunk and keeps the best frame, so
+         * the defaults are 22 frames on a square 1024 canvas. */
+        if (!frames_given) params.frames = 22;
+        if (!width_given && !height_given) {
+            params.width = 1024;
+            params.height = 1024;
+        }
+        /* One image, not a video: the released 768p ceiling does not apply.
+         * Four times its pixel budget covers 1080p and 2K canvases. */
+        setenv("H3_CANVAS_LIMIT", "4128768", 1);
+        if (derive_still_output(output_given ? output : "outputs/h3.png",
+                                still_path_buf,
+                                sizeof(still_path_buf)) != 0) {
+            fprintf(stderr, "h3: still output path is empty or too long\n");
+            return 2;
+        }
+        still_output = still_path_buf;
+        params.still = 1;
+        params.output_path = "";
+        cli.still_path = still_output;
+        /* One image in, one image out: the 22 decoded frames stay in memory and
+         * only the selected one is encoded, so --frames-dir is ignored here
+         * rather than leaving 22 PPM intermediates behind. */
+        if (cli.frames_dir) {
+            fprintf(stderr,
+                    "h3: --still writes only the selected frame; "
+                    "--frames-dir ignored\n");
+            cli.frames_dir = NULL;
+        }
+        fprintf(stderr,
+                "h3: still %dx%d, best of %d frames -> %s\n",
+                params.width, params.height,
+                h3_align_frame_count(params.frames), still_output);
+    }
+    char superres_default_path[4096];
+    if (params.superres_mode == H3_SUPERRES_HQ4) {
+        /* Fail before the expensive generation when macOS / ML model are not
+         * ready; otherwise the main video would be done before we notice. */
+        char sr_err[512];
+        if (h3_superres_hq4_preflight(params.width, params.height,
+                                      sr_err, sizeof(sr_err)) != 0) {
+            fprintf(stderr, "h3: --superres hq4 unavailable: %s\n", sr_err);
+            return 2;
+        }
+        if (!params.superres_output) {
+            if (derive_superres_output(output, superres_default_path,
+                                       sizeof(superres_default_path)) != 0) {
+                fprintf(stderr,
+                        "h3: super-resolution output path too long\n");
+                return 2;
+            }
+            params.superres_output = superres_default_path;
+        }
+        fprintf(stderr, "h3: HQ 4x output: %s (%dx%d -> %dx%d, CRF %d)\n",
+                params.superres_output, params.width, params.height,
+                params.width * H3_SUPERRES_HQ4_SCALE,
+                params.height * H3_SUPERRES_HQ4_SCALE, params.superres_crf);
+    } else if (params.superres_output || params.superres_crf != 18) {
+        fprintf(stderr,
+                "h3: warning: --superres-output/--superres-crf ignored "
+                "without --superres hq4\n");
     }
     if (prompt && params.steps >= 2 && params.steps <= 7 &&
         params.denoise_reuse > 1) {
@@ -679,10 +1112,10 @@ int main(int argc, char **argv) {
     }
     if (info) print_info(ctx);
     if (prompt) {
-        params.output_path = output;
+        params.output_path = still ? "" : output;
         params.on_progress = cli_progress;
         params.callback_opaque = &cli;
-        if (cli.frames_dir) params.on_frame = cli_frame;
+        if (cli.frames_dir || still) params.on_frame = cli_frame;
         if (show) {
             cli.terminal = h3_terminal_detect();
             if (cli.terminal == H3_TERM_NONE) {
@@ -692,7 +1125,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "h3: graphical output uses %s\n",
                         h3_terminal_protocol_name(cli.terminal));
                 params.on_frame = cli_frame;
-                params.preview_denoise = 1;
+                if (!still) params.preview_denoise = 1;
             }
         }
         /* The conditioning cache is always on now: a single generation cannot
@@ -703,11 +1136,35 @@ int main(int argc, char **argv) {
         if (!result) {
             if (cli.active) fputc('\n', stderr);
             fprintf(stderr, "h3: %s\n", h3_last_error(ctx));
+            free(cli.best_rgb);
             h3_free(ctx);
             return 1;
         }
         h3_result_free(result);
-        if (output && *output) fprintf(stderr, "h3: wrote %s\n", output);
+        if (still) {
+            int wrote = cli.best_rgb &&
+                write_still_png(still_output, cli.best_rgb, cli.best_width,
+                                cli.best_height, cli.best_width * 3);
+            if (!wrote) {
+                fprintf(stderr, "h3: cannot write still image %s\n",
+                        still_output);
+                free(cli.best_rgb);
+                h3_free(ctx);
+                return 1;
+            }
+            fprintf(stderr,
+                    "h3: wrote still %s (frame %d of %d, sharpness %.1f, "
+                    "contrast %.1f, luma %.1f)\n",
+                    still_output, cli.best_index, cli.still_frames,
+                    cli.best_sharpness, cli.best_contrast, cli.best_luma);
+            free(cli.best_rgb);
+            cli.best_rgb = NULL;
+        } else if (output && *output) {
+            fprintf(stderr, "h3: wrote %s\n", output);
+        }
+        if (params.superres_mode == H3_SUPERRES_HQ4 &&
+            params.superres_output)
+            fprintf(stderr, "h3: wrote HQ 4x %s\n", params.superres_output);
         if (cli.frames_dir)
             fprintf(stderr, "h3: wrote frames to %s\n", cli.frames_dir);
     } else if (!info) {

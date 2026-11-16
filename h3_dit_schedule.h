@@ -30,6 +30,11 @@ h3_dit_schedule *h3_dit_schedule_precompute(
     char *error, size_t error_size);
 void h3_dit_schedule_free(h3_dit_schedule *schedule);
 
+/* The steps [first, first + steps) of `source`, sharing its tables. The caller
+ * frees the slice before the schedule it was cut from. */
+h3_dit_schedule *h3_dit_schedule_slice(h3_dit_schedule *source, int first,
+                                       int steps);
+
 int h3_dit_schedule_steps(const h3_dit_schedule *schedule);
 uint32_t h3_dit_schedule_time_rows(const h3_dit_schedule *schedule);
 uint32_t h3_dit_schedule_video_row(const h3_dit_schedule *schedule, int step);

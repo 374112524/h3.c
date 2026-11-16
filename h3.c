@@ -4,6 +4,9 @@
 #include "h3_host.h"
 #include "h3_dit.h"
 #include "h3_ffmpeg.h"
+#include "h3_mux.h"
+#include "h3_superres.h"
+#include "h3_upscaler.h"
 #include "h3_metal.h"
 #include "h3_multimodal.h"
 #include "h3_safetensors.h"
@@ -20,8 +23,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 static char h3_global_error[512];
+
+/* Wall-clock stage marks for H3_PROFILE. The GPU profile labels only cover
+ * work that goes through a Metal context, which hides the second prepare a
+ * draft run needs and the latent upscaler's own context. These marks time the
+ * phases the run is actually split into. */
+static double h3_stage_now(void) {
+    struct timespec stamp;
+    clock_gettime(CLOCK_MONOTONIC, &stamp);
+    return (double)stamp.tv_sec + (double)stamp.tv_nsec * 1e-9;
+}
+
+static void h3_stage_mark(double *last, const char *name) {
+    if (!getenv("H3_PROFILE")) return;
+    double now = h3_stage_now();
+    fprintf(stderr, "h3: stage %-24s %7.3fs\n", name, now - *last);
+    *last = now;
+}
 
 typedef struct {
     char *text;
@@ -59,6 +80,8 @@ void h3_cache_clear(h3_ctx *ctx) {
     ctx->dit = NULL;
     free(ctx->dit_key);
     ctx->dit_key = NULL;
+    free(ctx->dit_conditioning_key);
+    ctx->dit_conditioning_key = NULL;
     h3_video_vae_decoder_free(ctx->video_decoder);
     ctx->video_decoder = NULL;
     free(ctx->video_decoder_key);
@@ -251,7 +274,7 @@ static char *h3_prepared_key(const char *conditioning,
             &key,
             "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d|shift=%.6g/%.6g"
-            "|sampler=%s"
+            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%.3f:%.3f"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, params->frames,
             steps, params->dit_layers, params->core_reuse,
@@ -259,6 +282,9 @@ static char *h3_prepared_key(const char *conditioning,
             params->use_reference_rope,
             params->ssd_streaming, sigma_shift, audio_shift,
             sampler ? sampler : "euler",
+            params->draft_steps, render_width / 2, render_height / 2,
+            params->sparse_attention, (double)params->sparse_start,
+            (double)params->sparse_tau,
             params->use_slower_bf16_mlp,
             params->use_slower_bf16_qkv,
             params->use_slower_bf16_attention_output,
@@ -921,8 +947,8 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
             return 0;
         }
     }
-    if (params->frames < 5 || h3_align_frame_count(params->frames) > 362) {
-        h3_set_error(ctx, "frames must align within the released 5..362 range");
+    if (params->frames < 1 || h3_align_frame_count(params->frames) > 362) {
+        h3_set_error(ctx, "frames must align within the 1..362 range");
         return 0;
     }
     /* A single evaluation is only meaningful as a refinement pass: it jumps a
@@ -936,6 +962,75 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
     }
     if (params->denoise_reuse < 1 || params->denoise_reuse > 3) {
         h3_set_error(ctx, "denoise reuse must be in [1, 3]");
+        return 0;
+    }
+    if (params->draft_steps < 0 || params->draft_steps > H3_MAX_STEPS) {
+        h3_set_error(ctx, "draft steps must be in [0, %d]", H3_MAX_STEPS);
+        return 0;
+    }
+    if (params->draft_steps) {
+        /* The draft canvas is half in each direction, so both the output and
+         * the internal render canvas must halve onto the 32-pixel grid. */
+        int canvas_w = params->render_width ? params->render_width
+                                            : params->width;
+        int canvas_h = params->render_height ? params->render_height
+                                             : params->height;
+        if (params->draft_steps >= params->steps) {
+            h3_set_error(ctx,
+                "draft steps must be fewer than the denoising steps");
+            return 0;
+        }
+        if (canvas_w % 64 || canvas_h % 64) {
+            h3_set_error(ctx,
+                "draft steps need width and height multiples of 64 so the "
+                "half-size canvas stays on the 32-pixel grid");
+            return 0;
+        }
+        /* mmh3 grows a draft bilinearly when no upscaler is named; a checkpoint
+         * buys the sharper enlargement, not the ability, so it is optional. */
+        if ((params->first_frame && *params->first_frame) ||
+            (params->last_frame && *params->last_frame)) {
+            h3_set_error(ctx,
+                "draft steps do not run with keyframes");
+            return 0;
+        }
+        if (params->reference_count) {
+            h3_set_error(ctx,
+                "draft steps do not run with references");
+            return 0;
+        }
+        /* Dumping the result is fine; seeding from a dump is the other route. */
+        if (params->init_latent && *params->init_latent) {
+            h3_set_error(ctx,
+                "draft steps replace the two-pass init handoff and cannot be "
+                "combined with --init-latent");
+            return 0;
+        }
+        if (params->ssd_streaming) {
+            h3_set_error(ctx,
+                "draft steps need the resident transformer and cannot stream "
+                "blocks from disk");
+            return 0;
+        }
+    } else if (params->latent_upscaler_path &&
+               *params->latent_upscaler_path) {
+        h3_set_error(ctx, "the latent upscaler needs draft steps");
+        return 0;
+    }
+    if (params->sparse_attention != 0 && params->sparse_attention != 1) {
+        h3_set_error(ctx, "sparse attention must be zero or one");
+        return 0;
+    }
+    if (!(params->sparse_start >= 0.0f) || params->sparse_start >= 1.0f) {
+        h3_set_error(ctx, "sparse start must be in [0, 1)");
+        return 0;
+    }
+    if (!(params->sparse_tau >= 0.0f) || params->sparse_tau > 4.0f) {
+        h3_set_error(ctx, "sparse tau must be in [0, 4]");
+        return 0;
+    }
+    if (params->sparse_tau > 0.0f && params->sparse_tau < 0.5f) {
+        h3_set_error(ctx, "sparse tau below 0.5 routes almost everything");
         return 0;
     }
     if (params->dit_layers < H3_MIN_DIT_LAYERS ||
@@ -1321,8 +1416,213 @@ static float *h3_extract_vision_pair(const float *pixels, int frames,
  * translucent strand no number of tail steps removes, so interpolation and its
  * consistency-lift / VAE-round-trip variants were removed. Both streams are
  * re-noised to the schedule's first sigma with the caller's filled noise. */
-static int h3_seed_from_dump(const h3_dit *dit, const h3_params *params,
-                             float video_sigma, float audio_sigma,
+/* Enlarge one 2-D plane bilinearly, align_corners = false, which is what
+ * mmh3's `resize_video` does when a draft runs without a latent upscaler. */
+static void h3_bilinear_plane_2x(const float *source, float *target, int height,
+                                 int width, int out_height, int out_width) {
+    for (int y = 0; y < out_height; y++) {
+        float sy = ((float)y + 0.5f) * (float)height / (float)out_height - 0.5f;
+        if (sy < 0.0f) sy = 0.0f;
+        int top = (int)sy;
+        if (top > height - 1) top = height - 1;
+        int bottom = top + 1 < height ? top + 1 : height - 1;
+        float down = sy - (float)top;
+        for (int x = 0; x < out_width; x++) {
+            float sx = ((float)x + 0.5f) * (float)width / (float)out_width - 0.5f;
+            if (sx < 0.0f) sx = 0.0f;
+            int left = (int)sx;
+            if (left > width - 1) left = width - 1;
+            int right = left + 1 < width ? left + 1 : width - 1;
+            float across = sx - (float)left;
+            float upper = source[(size_t)top * width + left] * (1.0f - across) +
+                          source[(size_t)top * width + right] * across;
+            float lower =
+                source[(size_t)bottom * width + left] * (1.0f - across) +
+                source[(size_t)bottom * width + right] * across;
+            target[(size_t)y * out_width + x] =
+                upper * (1.0f - down) + lower * down;
+        }
+    }
+}
+
+/* Draft steps: the first N evaluations run on the half canvas, then the clean
+ * latent they predict is enlarged and re-noised to the next sigma, which is
+ * where the full-canvas steps take over (mmh3 generation.rs). The enlargement
+ * is the latent upscaler when one is given and a plain bilinear one otherwise,
+ * the same two routes mmh3 grows a draft by. The audio latent does not depend
+ * on the canvas, so it keeps its own trajectory throughout.
+ *
+ * `video` holds the enlarged canvas: the draft only uses its first
+ * draft_video_count elements. */
+static int h3_run_draft_steps(h3_dit *dit, h3_upscaler *upscaler,
+                              float *video, float *audio,
+                              size_t draft_video_count,
+                              size_t full_video_count, int draft_latent_h,
+                              int draft_latent_w,
+                              const h3_sigma_schedule *sigmas, int draft_steps,
+                              int latent_frames, h3_rng *noise_rng,
+                              h3_generation_progress *progress,
+                              char *error, size_t error_size) {
+    size_t audio_count = h3_dit_audio_elements(dit);
+    float *video_velocity = malloc(draft_video_count * sizeof(float));
+    float *audio_velocity = malloc(audio_count * sizeof(float));
+    float *enlarged = malloc(full_video_count * sizeof(float));
+    if (!video_velocity || !audio_velocity || !enlarged) {
+        free(video_velocity);
+        free(audio_velocity);
+        free(enlarged);
+        h3_set_error(progress->ctx, "out of memory allocating draft steps");
+        return 0;
+    }
+    int ok = 1;
+    double draft_forward = 0.0, draft_enlarge = 0.0;
+    for (int step = 0; step < draft_steps && ok; step++) {
+        h3_progress_emit(progress, "denoise", step, sigmas->steps);
+        double step_clock = h3_stage_now();
+        ok = h3_dit_forward(dit, step, video, audio, video_velocity,
+                            audio_velocity, error, error_size);
+        draft_forward += h3_stage_now() - step_clock;
+        if (!ok) break;
+        float sigma = sigmas->video[step];
+        float sigma_next = sigmas->video[step + 1];
+        if (step + 1 == draft_steps) {
+            step_clock = h3_stage_now();
+            /* The clean estimate, then the enlargement, then fresh noise at the
+             * next sigma. The noise continues the initial stream. */
+            /* The clean estimate the last draft step predicts, in this engine's
+             * velocity convention: `denoised = x + sigma * v` (h3_dit.c's RES
+             * and Euler paths both read it that way, v = x0 - eps). The sign
+             * matters: `x - sigma * v` is noise, not the latent. */
+            for (size_t i = 0; i < draft_video_count; i++)
+                video[i] += sigma * video_velocity[i];
+            if (upscaler) {
+                if (!h3_upscaler_forward_gpu(
+                        upscaler, video, latent_frames, draft_latent_h,
+                        draft_latent_w, enlarged, error, error_size)) {
+                    if (!error || !*error)
+                        h3_set_error(progress->ctx, "latent upscaler failed");
+                    ok = 0;
+                    break;
+                }
+            } else {
+                /* No upscaler: the bilinear enlargement mmh3 falls back on. */
+                size_t draft_plane = (size_t)latent_frames * draft_latent_h *
+                                     draft_latent_w;
+                size_t out_h = (size_t)draft_latent_h * 2;
+                size_t out_w = (size_t)draft_latent_w * 2;
+                size_t full_plane = (size_t)latent_frames * out_h * out_w;
+                for (int c = 0; c < H3_UPSCALER_CHANNELS; c++)
+                    for (int t = 0; t < latent_frames; t++)
+                        h3_bilinear_plane_2x(
+                            video + (size_t)c * draft_plane +
+                                (size_t)t * draft_latent_h * draft_latent_w,
+                            enlarged + (size_t)c * full_plane +
+                                (size_t)t * out_h * out_w,
+                            draft_latent_h, draft_latent_w, (int)out_h,
+                            (int)out_w);
+            }
+            if (getenv("H3_DRAFT_DEBUG")) {
+                /* The upscaler must beat a plain bilinear enlargement on the
+                 * same latent, and keep its magnitude. A frozen or empty
+                 * forward shows up here as a near-zero difference. */
+                double in_sum = 0, in_square = 0, out_sum = 0, out_square = 0;
+                double linear_sum = 0, difference = 0;
+                size_t plane = (size_t)latent_frames * draft_latent_h *
+                               draft_latent_w;
+                size_t out_h = (size_t)draft_latent_h * 2;
+                size_t out_w = (size_t)draft_latent_w * 2;
+                size_t out_plane = (size_t)latent_frames * out_h * out_w;
+                for (size_t i = 0; i < draft_video_count; i++) {
+                    in_sum += video[i];
+                    in_square += (double)video[i] * video[i];
+                }
+                for (size_t i = 0; i < full_video_count; i++) {
+                    out_sum += enlarged[i];
+                    out_square += (double)enlarged[i] * enlarged[i];
+                }
+                for (size_t c = 0; c < H3_UPSCALER_CHANNELS; c++)
+                    for (int t = 0; t < latent_frames; t++)
+                        for (size_t y = 0; y < out_h; y++)
+                            for (size_t x = 0; x < out_w; x++) {
+                                /* Nearest neighbour: only for the magnitude
+                                 * check, not a resampler. */
+                                size_t sy = y / 2, sx = x / 2;
+                                double source = video[c * plane +
+                                    ((size_t)t * draft_latent_h + sy) *
+                                    draft_latent_w + sx];
+                                size_t at = c * out_plane +
+                                    ((size_t)t * out_h + y) * out_w + x;
+                                linear_sum += source;
+                                difference += fabs(enlarged[at] - source);
+                            }
+                double n = (double)draft_video_count;
+                double on = (double)full_video_count;
+                fprintf(stderr,
+                        "h3: draft latent mean %.4f rms %.4f | enlarged mean "
+                        "%.4f rms %.4f | nearest mean %.4f | mean |enlarged - "
+                        "nearest| %.4f\n",
+                        in_sum / n, sqrt(in_square / n), out_sum / on,
+                        sqrt(out_square / on), linear_sum / on,
+                        difference / on);
+                const char *dump = getenv("H3_DRAFT_DUMP");
+                if (dump && *dump) {
+                    char path[512];
+                    for (int c = 0; c < H3_UPSCALER_CHANNELS; c++) {
+                        FILE *file;
+                        snprintf(path, sizeof(path), "%s/draft_c%02d.f32",
+                                 dump, c);
+                        file = fopen(path, "wb");
+                        if (file) {
+                            fwrite(video + (size_t)c * plane, sizeof(float),
+                                   plane, file);
+                            fclose(file);
+                        }
+                        snprintf(path, sizeof(path), "%s/enlarged_c%02d.f32",
+                                 dump, c);
+                        file = fopen(path, "wb");
+                        if (file) {
+                            fwrite(enlarged + (size_t)c * out_plane,
+                                   sizeof(float), out_plane, file);
+                            fclose(file);
+                        }
+                    }
+                    fprintf(stderr,
+                            "h3: draft latents dumped to %s (draft %dx%dx%d, "
+                            "enlarged %dx%dx%d)\n", dump, latent_frames,
+                            draft_latent_h, draft_latent_w, latent_frames,
+                            (int)out_h, (int)out_w);
+                }
+            }
+            h3_rng_fill_normal(noise_rng, video, full_video_count);
+            draft_enlarge = h3_stage_now() - step_clock;
+            if (getenv("H3_PROFILE"))
+                fprintf(stderr,
+                        "h3: stage draft evaluations %7.3fs | enlarge "
+                        "%7.3fs\n", draft_forward, draft_enlarge);
+            for (size_t i = 0; i < full_video_count; i++)
+                video[i] = (1.0f - sigma_next) * enlarged[i] +
+                           sigma_next * video[i];
+            ok = h3_euler_velocity_step(audio, audio_velocity, audio_count,
+                                        sigmas->audio[step],
+                                        sigmas->audio[step + 1]);
+        } else {
+            ok = h3_euler_velocity_step(video, video_velocity, draft_video_count,
+                                        sigma, sigma_next) &&
+                 h3_euler_velocity_step(audio, audio_velocity, audio_count,
+                                        sigmas->audio[step],
+                                        sigmas->audio[step + 1]);
+        }
+        if (ok) h3_progress_emit(progress, "denoise", step + 1, sigmas->steps);
+    }
+    free(video_velocity);
+    free(audio_velocity);
+    free(enlarged);
+    if (!ok && (!error || !*error))
+        h3_set_error(progress->ctx, "draft steps failed");
+    return ok;
+}
+
+static int h3_seed_from_dump(const h3_dit *dit, const h3_params *params,                             float video_sigma, float audio_sigma,
                              float *video, size_t video_elements,
                              float *audio, size_t audio_elements,
                              char *error, size_t error_size) {
@@ -1380,21 +1680,31 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         return NULL;
     }
     if (!h3_valid_params(ctx, params)) return NULL;
+    /* The video VAE's smallest trained decoder chunk is 22 frames (7 latent
+     * time tokens). The 2-token diagnostic path is limited to one 256px
+     * spatial tile and is unsupported by the resident decoder, so short and
+     * still requests still run the 22-frame chunk and simply deliver fewer
+     * frames. Rebind the local params so the conditioning cache key, layout
+     * and temporal shape all see the same frame count. */
+    h3_params effective = *params;
+    if (effective.frames < 22) {
+        fprintf(stderr,
+                "h3: frames %d raised to the trained 22-frame decoder chunk\n",
+                params->frames);
+        effective.frames = 22;
+    }
+    params = &effective;
     int render_width = params->render_width ? params->render_width :
                                                params->width;
     int render_height = params->render_height ? params->render_height :
                                                  params->height;
-    if (h3_align_frame_count(params->frames) < 22) {
-        h3_set_error(ctx,
-            "generation requires at least one trained 22-frame decoder chunk");
-        return NULL;
-    }
     int ref2va = params->reference_count != 0;
     if (ref2va && !ctx->model.ref2va_transformer.files) {
         h3_set_error(ctx, "ordered references require the Ref2VA checkpoint");
         return NULL;
     }
     h3_generation_progress progress = {ctx, params, 0};
+    double stage_clock = h3_stage_now();
     h3_lora *lora = NULL;
     int steps = params->steps;
     float lora_shift = params->lora_shift;
@@ -1521,6 +1831,11 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     memset(&text, 0, sizeof(text));
     h3_layout layout;
     memset(&layout, 0, sizeof(layout));
+    h3_layout draft_layout;
+    memset(&draft_layout, 0, sizeof(draft_layout));
+    int have_draft = 0;
+    h3_upscaler *upscaler = NULL;
+    h3_gpu *upscaler_gpu = NULL;
     h3_dit *dit = NULL;
     h3_video_vae_decoder *preview_decoder = NULL;
     h3_live_preview live_preview;
@@ -1560,8 +1875,16 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_set_error(ctx, "out of memory constructing conditioning cache key");
         goto cleanup;
     }
+    /* The transformer is conditioning-independent: its weights and its text
+     * refiner take any prompt, and reprepare swaps the text of a resident one.
+     * Its key therefore names only the conditioning shape (which entries
+     * exist), not the prompt — a resident server would otherwise reload the
+     * checkpoint on every rewording. */
+    char conditioning_shape[64];
+    snprintf(conditioning_shape, sizeof(conditioning_shape), "cond=%d/%d",
+             condition_video_rows ? 1 : 0, condition_audio_rows ? 1 : 0);
     prepared_key = h3_prepared_key(
-        conditioning_key, params, render_width, render_height, steps,
+        conditioning_shape, params, render_width, render_height, steps,
         schedule_shift, audio_schedule_shift, sampler);
     if (!prepared_key) {
         h3_set_error(ctx, "out of memory constructing prepared-model cache key");
@@ -1593,6 +1916,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         ctx->dit = NULL;
         free(ctx->dit_key);
         ctx->dit_key = NULL;
+        free(ctx->dit_conditioning_key);
+        ctx->dit_conditioning_key = NULL;
     }
     conditioning_hit = ctx->cache_enabled && ctx->conditioning_key &&
         !strcmp(ctx->conditioning_key, conditioning_key);
@@ -1678,6 +2003,90 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             if (cached_flags & 1) keyframes[keyframe_count++] = 0;
             if (cached_flags & 2)
                 keyframes[keyframe_count++] = temporal.frame_count - 1;
+        }
+        /* A two-pass tail with keyframes re-encodes them at THIS canvas with
+         * the full video VAE. Keyframe latents are the one conditioning whose
+         * token grid is shaped by the canvas they were encoded at; inheriting
+         * (or spatially replicating) the draft's rows leaves block artefacts
+         * in frame 0. Text, vision and reference-image conditioning still
+         * come from the cache, so the draft's reviewed realization is kept.
+         * The named images are real inputs now, not shape-check placeholders:
+         * the tail must repeat the draft's flags and pass frames sized for
+         * its own canvas. */
+        if (!ref2va && two_pass && params->init_latent && *params->init_latent &&
+            keyframe_count) {
+            int cached_flags = ctx->conditioning_keyframes;
+            int own_flags = (params->first_frame ? 1 : 0) |
+                            (params->last_frame ? 2 : 0);
+            if (own_flags != cached_flags) {
+                h3_set_error(ctx,
+                    "a two-pass tail re-encodes its keyframes: repeat the "
+                    "draft's --first-frame/--last-frame at the tail canvas");
+                goto cleanup;
+            }
+            int kf_lw = 0, kf_lh = 0;
+            h3_latent_canvas(render_width, render_height, &kf_lw, &kf_lh);
+            int kf_t = h3_video_encoder_latent_t(1);
+            size_t kf_span = (size_t)kf_t * (size_t)kf_lh *
+                             (size_t)kf_lw / 4 * 96;
+            if (!kf_span || kf_span > SIZE_MAX / keyframe_count ||
+                kf_span * keyframe_count > SIZE_MAX / sizeof(float)) {
+                h3_set_error(ctx, "keyframe conditioning geometry overflows");
+                goto cleanup;
+            }
+            size_t kf_elements = kf_span * keyframe_count;
+            float *fresh = malloc(kf_elements * sizeof(*fresh));
+            if (!fresh) {
+                h3_set_error(ctx, "out of memory re-encoding keyframes");
+                goto cleanup;
+            }
+            const char *kf_paths[2] = { params->first_frame,
+                                        params->last_frame };
+            h3_image_fit kf_fits[2] = { H3_IMAGE_FIT_STRETCH,
+                                        H3_IMAGE_FIT_COVER };
+            int kf_ok = 1;
+            for (size_t kf = 0; kf < keyframe_count && kf_ok; kf++) {
+                /* Cached flags decide the order: first at 0, last at 1. */
+                int which = (cached_flags & 1) ? (int)kf : (int)kf + 1;
+                float *pixels = NULL;
+                h3_video_latent latent;
+                memset(&latent, 0, sizeof(latent));
+                kf_ok = h3_ffmpeg_read_image_f32(
+                    kf_paths[which], render_width, render_height,
+                    kf_fits[which], &pixels, detail, sizeof(detail));
+                if (kf_ok)
+                    kf_ok = h3_video_vae_encode(
+                        vae_path, "h3_shaders.metal", pixels, 1,
+                        render_height, render_width,
+                        h3_video_encoder_progress_bridge, &progress,
+                        &latent, detail, sizeof(detail));
+                free(pixels);
+                if (kf_ok && (latent.time != kf_t ||
+                              latent.height != kf_lh ||
+                              latent.width != kf_lw)) {
+                    snprintf(detail, sizeof(detail),
+                        "keyframe VAE produced unexpected latent geometry");
+                    kf_ok = 0;
+                }
+                if (kf_ok)
+                    kf_ok = h3_dit_patchify_video(
+                        latent.values, 24, kf_t, kf_lh, kf_lw,
+                        fresh + kf * kf_span, kf_span);
+                h3_video_latent_free(&latent);
+                if (!kf_ok) break;
+            }
+            if (!kf_ok) {
+                free(fresh);
+                h3_set_error(ctx, "%s", detail);
+                goto cleanup;
+            }
+            free(condition_video_rows);
+            condition_video_rows = fresh;
+            condition_video_elements = kf_elements;
+            fprintf(stderr,
+                "h3: re-encoded %zu keyframe condition(s) at %dx%d for the "
+                "two-pass tail (cached text/vision kept)\n",
+                keyframe_count, render_width, render_height);
         }
         fprintf(stderr, "h3: conditioning cache hit\n");
     } else {
@@ -2176,16 +2585,79 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         for (int index = 0; index <= steps; index++) sigmas.audio[index] = 0.0f;
         fprintf(stderr, "h3: audio stream frozen at the dumped latent\n");
     }
+    /* Single-pass draft steps: the transformer loads on the half canvas with
+     * the draft's slice of the schedule, and both are swapped mid-run. */
+    h3_sigma_schedule draft_sigmas;
+    h3_sigma_schedule tail_sigmas;
+    memset(&draft_sigmas, 0, sizeof(draft_sigmas));
+    memset(&tail_sigmas, 0, sizeof(tail_sigmas));
+    have_draft = params->draft_steps > 0;
+    if (have_draft) {
+        h3_layout_spec draft_spec = spec;
+        draft_spec.latent_h = spec.latent_h / 2;
+        draft_spec.latent_w = spec.latent_w / 2;
+        if (!h3_layout_build(&draft_spec, &draft_layout, detail,
+                             sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
+        draft_sigmas = sigmas;
+        draft_sigmas.steps = params->draft_steps;
+        int tail = params->steps - params->draft_steps;
+        tail_sigmas.steps = tail;
+        tail_sigmas.video_shift = sigmas.video_shift;
+        tail_sigmas.audio_shift = sigmas.audio_shift;
+        for (int index = 0; index <= tail; index++) {
+            tail_sigmas.video[index] = sigmas.video[params->draft_steps + index];
+            tail_sigmas.audio[index] = sigmas.audio[params->draft_steps + index];
+        }
+        if (params->preview_denoise)
+            fprintf(stderr,
+                    "h3: draft steps disable the denoising preview\n");
+        if (getenv("H3_DRAFT_DEBUG")) {
+            fprintf(stderr, "h3: draft sigma %d steps:", draft_sigmas.steps);
+            for (int index = 0; index <= draft_sigmas.steps; index++)
+                fprintf(stderr, " %.4f", draft_sigmas.video[index]);
+            fprintf(stderr, "\nh3: tail sigma %d steps:", tail_sigmas.steps);
+            for (int index = 0; index <= tail_sigmas.steps; index++)
+                fprintf(stderr, " %.4f", tail_sigmas.video[index]);
+            fprintf(stderr, "\n");
+        }
+    }
     float spatial_rope_scale = !params->use_reference_rope &&
         render_width == 256 && render_height == 256 ? 0.5f : 1.0f;
+    h3_stage_mark(&stage_clock, "text and conditioning");
+    /* The resident transformer is conditioning-independent, so a reworded
+     * prompt only re-runs the token refiner here instead of reloading the
+     * checkpoint. */
+    int dit_new_text = ctx->dit && (!ctx->dit_conditioning_key ||
+        !conditioning_key ||
+        strcmp(ctx->dit_conditioning_key, conditioning_key));
     if (ctx->cache_enabled && ctx->dit && ctx->dit_key &&
         !strcmp(ctx->dit_key, prepared_key)) {
         dit = ctx->dit;
         dit_is_cached = 1;
-        if (!h3_dit_reset_run(
+        /* A cached transformer may have been left on either canvas by the
+         * previous run, so a draft run puts it back on the half canvas instead
+         * of only refreshing the conditions. */
+        int reused = have_draft ?
+            h3_dit_reprepare_layout(
+                dit, &draft_layout, &draft_sigmas, 0,
+                condition_video_rows, condition_video_elements,
+                condition_audio_rows, condition_audio_elements,
+                dit_new_text ? &text : NULL,
+                detail, sizeof(detail)) :
+            (dit_new_text ?
+            h3_dit_reprepare_layout(
+                dit, &layout, NULL, 0,
+                condition_video_rows, condition_video_elements,
+                condition_audio_rows, condition_audio_elements,
+                &text, detail, sizeof(detail)) :
+            h3_dit_reset_run(
                 dit, condition_video_rows, condition_video_elements,
                 condition_audio_rows, condition_audio_elements,
-                detail, sizeof(detail))) {
+                detail, sizeof(detail)));
+        if (!reused) {
             h3_set_error(ctx, "%s", detail);
             goto cleanup;
         }
@@ -2194,7 +2666,9 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_lora *owned = lora;
         lora = NULL;
         dit = h3_dit_load_conditioned(
-            dit_path, "h3_shaders.metal", &text, &layout, &sigmas, owned,
+            dit_path, "h3_shaders.metal", &text,
+            have_draft ? &draft_layout : &layout,
+            &sigmas, owned,
             (unsigned)params->dit_layers, (unsigned)params->core_reuse,
             params->token_reduction,
             params->ssd_streaming,
@@ -2217,7 +2691,9 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_lora *owned = lora;
         lora = NULL;
         dit = h3_dit_load_t2va(
-            dit_path, "h3_shaders.metal", &text, &layout, &sigmas, owned,
+            dit_path, "h3_shaders.metal", &text,
+            have_draft ? &draft_layout : &layout,
+            &sigmas, owned,
             (unsigned)params->dit_layers, (unsigned)params->core_reuse,
             params->token_reduction,
             params->ssd_streaming,
@@ -2239,13 +2715,25 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
+    h3_stage_mark(&stage_clock, "DiT prepared");
+    /* A fresh load materialized the whole sigma grid; the draft pass runs the
+     * head of it and the canvas swap later takes the tail. */
+    if (have_draft && !dit_is_cached &&
+        !h3_dit_slice_schedule(dit, &draft_sigmas, 0, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
     if (ctx->cache_enabled && !dit_is_cached) {
         char *key_copy = strdup(prepared_key);
+        char *conditioning_copy = conditioning_key ?
+            strdup(conditioning_key) : NULL;
         if (!key_copy) {
             fprintf(stderr, "h3: warning: could not retain prepared DiT key\n");
         } else {
             ctx->dit = dit;
             ctx->dit_key = key_copy;
+            free(ctx->dit_conditioning_key);
+            ctx->dit_conditioning_key = conditioning_copy;
             dit_is_cached = 1;
             fprintf(stderr, "h3: prepared DiT cache miss; model retained\n");
         }
@@ -2255,8 +2743,25 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     condition_video_rows = NULL;
     free(condition_audio_rows);
     condition_audio_rows = NULL;
+    const float sparse_tau = params->sparse_tau > 0.0f ? params->sparse_tau :
+                                                       1.3f;
+    /* The threshold is a property of the model, but a short test clip needs a
+     * lower one to exercise the routing at all. */
+    int sparse_min_tokens = H3_SPARSE_MIN_TOKENS;
+    if (getenv("H3_SPARSE_MIN_TOKENS"))
+        sparse_min_tokens = atoi(getenv("H3_SPARSE_MIN_TOKENS"));
+    if (!h3_dit_set_sparse_attention(
+            dit, params->sparse_attention, sparse_tau, params->sparse_start,
+            sparse_min_tokens, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    if (params->sparse_attention && getenv("H3_SPARSE_STATS"))
+        fprintf(stderr, "h3: Sol-Attn from step %.0f%% of the schedule, tau "
+                "%.2f, dense below %d tokens\n", 100.0 * params->sparse_start,
+                (double)sparse_tau, sparse_min_tokens);
     if (progress.cancelled) goto cleanup;
-    if (params->preview_denoise) {
+    if (params->preview_denoise && !have_draft) {
         h3_progress_emit(&progress, "preview VAE load", 0, 36);
         preview_decoder = h3_acquire_video_decoder(
             ctx, decoder_key, vae_path, latent_h, latent_w,
@@ -2280,7 +2785,10 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     size_t video_count = h3_dit_video_elements(dit);
     size_t audio_count = h3_dit_audio_elements(dit);
-    video = malloc(video_count * sizeof(*video));
+    /* The draft canvas holds a quarter of the tokens, so its latent buffer is
+     * the first quarter of the full one. */
+    size_t full_video_count = have_draft ? video_count * 4 : video_count;
+    video = malloc(full_video_count * sizeof(*video));
     audio = malloc(audio_count * sizeof(*audio));
     if (!video || !audio) {
         h3_set_error(ctx, "out of memory allocating joint H3 noise");
@@ -2291,7 +2799,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     h3_rng video_rng, audio_rng;
     h3_rng_seed(&video_rng, params->seed);
     h3_rng_seed(&audio_rng, params->seed);
-    h3_rng_fill_normal(&video_rng, video, video_count);
+    h3_rng_fill_normal(&video_rng, video,
+                       have_draft ? video_count : full_video_count);
     h3_rng_fill_normal(&audio_rng, audio, audio_count);
     /* The stochastic solver needs the run seed to redraw noise per step. */
     h3_dit_set_seed(dit, params->seed);
@@ -2300,6 +2809,62 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             audio, audio_count, detail, sizeof(detail))) {
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
+    }
+    if (have_draft) {
+        /* One load, two canvases: the draft steps run here, then the transformer
+         * is rebuilt on the full canvas with the tail of the schedule. */
+        if (params->latent_upscaler_path && *params->latent_upscaler_path) {
+            upscaler_gpu = h3_gpu_create("h3_shaders.metal", detail,
+                                         sizeof(detail));
+            if (!upscaler_gpu) {
+                h3_set_error(ctx, "%s", detail);
+                goto cleanup;
+            }
+            h3_stage_mark(&stage_clock, "upscaler context");
+            upscaler = h3_upscaler_load(params->latent_upscaler_path, detail,
+                                        sizeof(detail));
+            if (!upscaler) {
+                h3_set_error(ctx, "%s", detail);
+                goto cleanup;
+            }
+            h3_stage_mark(&stage_clock, "upscaler read");
+            if (!h3_upscaler_set_gpu(upscaler, upscaler_gpu, detail,
+                                     sizeof(detail))) {
+                h3_set_error(ctx, "%s",
+                             detail[0] ? detail : "cannot prepare the upscaler");
+                goto cleanup;
+            }
+        } else {
+            fprintf(stderr, "h3: no --latent-upscaler, enlarging the draft "
+                            "bilinearly\n");
+        }
+        h3_stage_mark(&stage_clock, "upscaler ready");
+        if (!h3_run_draft_steps(dit, upscaler, video, audio, video_count,
+                                full_video_count, latent_h / 2, latent_w / 2,
+                                &draft_sigmas, params->draft_steps,
+                                temporal.video_t, &video_rng, &progress, detail,
+                                sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
+        h3_stage_mark(&stage_clock, "draft steps");
+        h3_upscaler_free(upscaler);
+        upscaler = NULL;
+        h3_gpu_free(upscaler_gpu);
+        upscaler_gpu = NULL;
+        if (!h3_dit_reprepare_layout(dit, &layout, &tail_sigmas,
+                                     params->draft_steps, NULL, 0, NULL,
+                                     0, NULL, detail, sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
+        h3_stage_mark(&stage_clock, "full canvas prepared");
+        video_count = h3_dit_video_elements(dit);
+        audio_count = h3_dit_audio_elements(dit);
+        fprintf(stderr,
+                "h3: %d draft steps at %dx%d, %d steps at %dx%d\n",
+                params->draft_steps, latent_w / 2, latent_h / 2,
+                tail_sigmas.steps, latent_w, latent_h);
     }
     if (!h3_dit_denoise_euler_preview(
             dit, video, audio, params->denoise_reuse,
@@ -2312,10 +2877,13 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             ctx->dit = NULL;
             free(ctx->dit_key);
             ctx->dit_key = NULL;
+            free(ctx->dit_conditioning_key);
+            ctx->dit_conditioning_key = NULL;
             dit_is_cached = 0;
         }
         goto cleanup;
     }
+    h3_stage_mark(&stage_clock, "denoise");
     if (params->dump_latent) {
         h3_latent_grid grid;
         h3_dit_latent_grid(dit, &grid);
@@ -2333,12 +2901,17 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     if (!dit_is_cached) h3_dit_free(dit);
     dit = NULL;
     if (progress.cancelled) goto cleanup;
-    h3_progress_emit(&progress, "audio VAE", 0, 7);
-    if (!h3_audio_vae_decode(audio_vae_path, "h3_shaders.metal", audio,
-                             temporal.audio_t, h3_audio_vae_progress_bridge,
-                             &progress, &waveform, detail, sizeof(detail))) {
-        h3_set_error(ctx, "%s", detail);
-        goto cleanup;
+    /* A still has no soundtrack, so skip the audio VAE entirely. waveform
+     * stays zero-initialised and is only consumed by the MP4 writers below. */
+    if (!params->still) {
+        h3_progress_emit(&progress, "audio VAE", 0, 7);
+        if (!h3_audio_vae_decode(audio_vae_path, "h3_shaders.metal", audio,
+                                 temporal.audio_t,
+                                 h3_audio_vae_progress_bridge, &progress,
+                                 &waveform, detail, sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
     }
     free(audio);
     audio = NULL;
@@ -2369,6 +2942,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
+    h3_stage_mark(&stage_clock, "video VAE");
     free(video);
     video = NULL;
     if (progress.cancelled) goto cleanup;
@@ -2396,6 +2970,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     if (params->on_frame) {
         size_t frame_bytes = (size_t)output_width * (size_t)output_height * 3;
+        /* A still still delivers every decoded frame: the caller scores them
+         * and keeps the best one, which beats pinning frame 0. */
         for (int index = 0; index < frames.frames; index++) {
             h3_frame frame = {output_width, output_height, output_width * 3,
                               rgb8 + (size_t)index * frame_bytes,
@@ -2407,17 +2983,69 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             }
         }
     }
-    if (params->output_path && *params->output_path) {
-        h3_progress_emit(&progress, "FFmpeg", 0, frames.frames);
-        if (!h3_ffmpeg_write_av_rgb24_f32(
+    if (!params->still && params->output_path && *params->output_path) {
+        int native_mp4 = getenv("H3_NATIVE_MP4") != NULL;
+        int wrote = 0;
+        if (native_mp4) {
+            h3_progress_emit(&progress, "MP4", 0, frames.frames);
+            wrote = h3_mux_write_mp4(
                 params->output_path, rgb8, frames.frames, output_width,
                 output_height, H3_FPS, waveform.pcm, waveform.samples,
                 waveform.channels, waveform.sample_rate,
-                detail, sizeof(detail))) {
-            h3_set_error(ctx, "%s", detail);
-            goto cleanup;
+                detail, sizeof(detail));
+            h3_progress_emit(&progress, "MP4", frames.frames, frames.frames);
+            if (!wrote)
+                fprintf(stderr,
+                        "h3: native MP4 writer failed (%s), falling back to "
+                        "ffmpeg\n", detail);
         }
-        h3_progress_emit(&progress, "FFmpeg", frames.frames, frames.frames);
+        if (!wrote) {
+            h3_progress_emit(&progress, "FFmpeg", 0, frames.frames);
+            if (!h3_ffmpeg_write_av_rgb24_f32(
+                    params->output_path, rgb8, frames.frames, output_width,
+                    output_height, H3_FPS, waveform.pcm, waveform.samples,
+                    waveform.channels, waveform.sample_rate,
+                    detail, sizeof(detail))) {
+                h3_set_error(ctx, "%s", detail);
+                goto cleanup;
+            }
+            h3_progress_emit(&progress, "FFmpeg", frames.frames,
+                             frames.frames);
+        }
+
+        /* Optional HQ 4x pass: one extra MP4 written from the in-memory decoded
+         * frames plus the generated audio. The main output is already on disk,
+         * so a failure here is reported but never destroys it. No PPM/PNG
+         * staging, no re-decode, and no audio remux. */
+        if (params->superres_mode == H3_SUPERRES_HQ4 &&
+            params->superres_output && *params->superres_output) {
+            uint8_t *sr_pixels = NULL;
+            h3_progress_emit(&progress, "SuperRes", 0, frames.frames);
+            if (h3_superres_hq4_rgb24(rgb8, frames.frames, output_width,
+                                      output_height, &sr_pixels,
+                                      detail, sizeof(detail)) != 0) {
+                free(sr_pixels);
+                h3_set_error(ctx,
+                             "super-resolution failed (main output kept): %s",
+                             detail);
+                goto cleanup;
+            }
+            h3_progress_emit(&progress, "SuperRes", frames.frames,
+                             frames.frames);
+            if (!h3_ffmpeg_write_av_rgb24_f32_crf(
+                    params->superres_output, sr_pixels, frames.frames,
+                    output_width * H3_SUPERRES_HQ4_SCALE,
+                    output_height * H3_SUPERRES_HQ4_SCALE, H3_FPS,
+                    waveform.pcm, waveform.samples, waveform.channels,
+                    waveform.sample_rate, params->superres_crf,
+                    detail, sizeof(detail))) {
+                free(sr_pixels);
+                h3_set_error(ctx, "cannot write super-resolved video: %s",
+                             detail);
+                goto cleanup;
+            }
+            free(sr_pixels);
+        }
     }
     result = calloc(1, sizeof(*result));
     if (!result) {
@@ -2426,7 +3054,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     result->width = output_width;
     result->height = output_height;
-    result->frames = frames.frames;
+    result->frames = params->still ? 1 : frames.frames;
     result->fps = H3_FPS;
     result->sample_rate = waveform.sample_rate;
     result->seed = params->seed;
@@ -2461,6 +3089,9 @@ cleanup:
     free(condition_audio_rows);
     h3_text_embedding_free(&text);
     h3_layout_free(&layout);
+    h3_layout_free(&draft_layout);
+    h3_upscaler_free(upscaler);
+    h3_gpu_free(upscaler_gpu);
     if (!dit_is_cached) h3_dit_free(dit);
     if (!decoder_is_cached) h3_video_vae_decoder_free(preview_decoder);
     free(video); free(audio); free(rgb8);

@@ -5,17 +5,19 @@ CFLAGS := -std=c11 -O3 -MMD -MP -Wall -Wextra -Wpedantic -Wshadow \
 OBJCFLAGS := $(CFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Foundation -framework Metal \
 	-framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
-	-framework Accelerate
-LDLIBS := $(FRAMEWORKS) -licucore -lm
+	-framework Accelerate -framework AVFoundation \
+	-weak_framework VideoToolbox -framework CoreVideo -framework CoreMedia
+LDLIBS := $(FRAMEWORKS) -licucore -lm -lz
 
 LIB_C := h3.c h3_host.c h3_safetensors.c h3_weights.c h3_cache.c \
-	h3_latent_io.c h3_text_encoder.c h3_dit_schedule.c h3_dit.c h3_lora.c
+	h3_latent_io.c h3_upscaler.c h3_sparse.c h3_text_encoder.c \
+	h3_dit_schedule.c h3_dit.c h3_lora.c
 
 LIB_C += h3_video_vae.c h3_video_encoder.c h3_audio_vae.c h3_ffmpeg.c \
 	h3_terminal.c h3_vision_encoder.c h3_multimodal.c
-LIB_M := h3_metal.m h3_gpu.m h3_tokenizer.m
+LIB_M := h3_metal.m h3_gpu.m h3_tokenizer.m h3_superres.m h3_mux.m
 LIB_OBJ := $(LIB_C:.c=.o) $(LIB_M:.m=.o)
-CLI_OBJ := main.o h3_cli.o linenoise.o
+CLI_OBJ := main.o h3_cli.o h3_serve.o linenoise.o
 
 .PHONY: all test parity real-parity clean
 
@@ -28,6 +30,12 @@ libh3.a: $(LIB_OBJ)
 	$(AR) rcs $@ $^
 
 h3_tests: tests/test_h3.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+h3_upscaler_test: tests/test_upscaler.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+h3_sparse_test: tests/test_sparse.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
 h3_metal_tests: tests/test_metal.o $(LIB_OBJ)
@@ -215,6 +223,10 @@ tests/%.o: tests/%.c
 # Vendored from Iris. Keep the main project strict without rewriting this small
 # terminal editor for conversion diagnostics unrelated to H3.
 linenoise.o: CFLAGS += -Wno-conversion -Wno-variadic-macro-arguments-omitted
+
+# HQ 4x touches macOS 26 APIs behind __builtin_available; VideoToolbox is
+# weakly linked above so the binary still launches on older systems.
+h3_superres.o: OBJCFLAGS += -Wno-unguarded-availability
 
 -include $(wildcard *.d tests/*.d)
 

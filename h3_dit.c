@@ -2,6 +2,7 @@
 
 #include "h3_cache.h"
 #include "h3_dit_schedule.h"
+#include "h3_sparse.h"
 #include "h3_weights.h"
 
 #include <math.h>
@@ -73,6 +74,9 @@ struct h3_dit {
     h3_gpu *gpu;
     h3_weight_store *weights;
     h3_dit_schedule *schedule;
+    /* Set when `schedule` is a slice of a whole-grid schedule, which the dit
+     * keeps alive for the second pass of a draft run. */
+    h3_dit_schedule *schedule_owner;
     h3_lora *lora;
     /* Pre-quantized block cache (H3_INT8_CACHE): see int8_cache_restore. */
     char int8_cache_dir[640];
@@ -131,6 +135,13 @@ struct h3_dit {
     int activation_aliases;
     int fused_patch_projection;
     int fused_patch_pack;
+    /* Sol-Attn: the plan over the current canvas, rebuilt when the canvas
+     * changes, plus the knobs that decide when it runs. */
+    h3_sparse_plan *sparse;
+    int sparse_enabled;
+    float sparse_tau;
+    float sparse_start;
+    int sparse_min_tokens;
     int token_reduction;
     int token_reduction_active;
     int token_reduction_attention_only;
@@ -153,6 +164,9 @@ struct h3_dit {
     int latent_w;
     int audio_t;
     uint32_t text_rows;
+    /* The prompt's modality tags, owned here so a canvas swap can rebuild the
+     * per-step modulation row maps without the text embedding. */
+    uint8_t *text_tags;
     uint32_t video_condition_rows;
     uint32_t audio_condition_rows;
     uint32_t audio_rows;
@@ -240,6 +254,8 @@ struct h3_dit {
     h3_gpu_tensor *previous_audio_velocity;
     h3_gpu_tensor *previous_video_velocity;
 };
+
+static void free_run_state(h3_dit *dit);
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
     if (!error || !error_size) return;
@@ -342,18 +358,26 @@ oom:
     return 0;
 }
 
+/* Validate a packed layout against the prompt's token count. `text` is NULL
+ * when an already-loaded transformer swaps canvases: the token count and the
+ * modality tags come from the first load and cannot change within a run. */
 static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
                            char *error, size_t error_size) {
     const h3_layout *layout = &dit->layout;
-    if (!text || !text->values || text->width != TEXT_DIM || !text->tokens ||
-        layout->signature[0] != (int)text->tokens ||
-        !layout->segments || layout->segment_count < 3 ||
+    if (text && (!text->values || text->width != TEXT_DIM || !text->tokens)) {
+        fail(error, error_size,
+             "DiT requires a valid text presentation");
+        return 0;
+    }
+    uint32_t text_tokens = text ? (uint32_t)text->tokens : dit->text_rows;
+    if (!layout->segments || layout->segment_count < 3 ||
+        layout->signature[0] != (int)text_tokens ||
         layout->segments[0].kind != H3_SEG_TEXT ||
         layout->segments[layout->segment_count - 1].kind != H3_SEG_VIDEO ||
         layout->signature[1] < 1 || layout->signature[2] < 2 ||
         layout->signature[3] < 2 || layout->signature[4] < 1 ||
         layout->signature[2] % 2 || layout->signature[3] % 2 ||
-        layout->seq_len > UINT32_MAX || text->tokens > UINT32_MAX ||
+        layout->seq_len > UINT32_MAX ||
         layout->img_cond_rows > UINT32_MAX ||
         layout->audio_cond_rows > UINT32_MAX ||
         layout->audio_target_rows > UINT32_MAX ||
@@ -394,7 +418,7 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
         }
         cursor = segment->stop;
     }
-    if (cursor != layout->seq_len || text_rows != text->tokens ||
+    if (cursor != layout->seq_len || text_rows != text_tokens ||
         video_condition != layout->img_cond_rows ||
         audio_condition != layout->audio_cond_rows ||
         video_target != layout->img_target_rows ||
@@ -405,8 +429,8 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
         fail(error, error_size, "DiT layout row-source counts are inconsistent");
         return 0;
     }
-    if (text->tags) {
-        for (size_t index = 0; index < text->tokens; index++) {
+    if (text && text->tags) {
+        for (size_t index = 0; index < text_tokens; index++) {
             if (text->tags[index] >= H3_DIT_MODALITIES) {
                 fail(error, error_size, "DiT text presentation has an invalid tag");
                 return 0;
@@ -417,7 +441,7 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
     dit->latent_h = layout->signature[2];
     dit->latent_w = layout->signature[3];
     dit->audio_t = layout->signature[4];
-    dit->text_rows = (uint32_t)text->tokens;
+    dit->text_rows = text_tokens;
     dit->video_condition_rows = (uint32_t)video_condition;
     dit->audio_condition_rows = (uint32_t)audio_condition;
     dit->audio_rows = (uint32_t)layout->audio_target_rows;
@@ -1096,8 +1120,9 @@ static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
     return ok;
 }
 
-static int prepare_maps(h3_dit *dit, const h3_text_embedding *text,
+static int prepare_maps(h3_dit *dit, const uint8_t *tags, size_t tokens,
                         char *error, size_t error_size) {
+    (void)tokens;
     int steps = h3_dit_schedule_steps(dit->schedule);
     dit->row_maps = calloc((size_t)steps, sizeof(*dit->row_maps));
     if (dit->token_reduction)
@@ -1121,7 +1146,7 @@ static int prepare_maps(h3_dit *dit, const h3_text_embedding *text,
     }
     for (int step = 0; step < steps; step++) {
         if (!h3_dit_schedule_row_map(dit->schedule, step, &dit->layout,
-                                     text->tags, text->tokens, rows,
+                                     tags, dit->text_rows, rows,
                                      dit->sequence)) {
             fail(error, error_size, "cannot construct modulation row map");
             free(rows); free(reduced); free(audio); free(video);
@@ -2167,7 +2192,17 @@ static h3_dit *load_dit(const char *weight_directory,
     h3_gpu_profile_mark(dit->gpu, "schedule precompute");
     int ok = dit->schedule && prepare_rope(dit, error, error_size);
     h3_gpu_profile_mark(dit->gpu, "rope");
-    if (ok) ok = prepare_maps(dit, text, error, error_size);
+    if (ok && text->tags && dit->text_rows) {
+        dit->text_tags = malloc(dit->text_rows);
+        if (!dit->text_tags) {
+            fail(error, error_size, "out of memory copying text modality tags");
+            ok = 0;
+        } else {
+            memcpy(dit->text_tags, text->tags, dit->text_rows);
+        }
+    }
+    if (ok) ok = prepare_maps(dit, dit->text_tags, dit->text_rows, error,
+                              error_size);
     if (ok) ok = prepare_projection_maps(dit, error, error_size);
     if (ok) ok = prepare_token_reduction_maps(dit, error, error_size);
     h3_gpu_profile_mark(dit->gpu, "row maps");
@@ -2478,11 +2513,38 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     }
     int int8_attention_output = dit->int8_attention_out &&
         !getenv("H3_DISABLE_INT8_ATTENTION_OUT");
+    /* Sol-Attn replaces the dense SDPA on the tiles it routes; the pooled
+     * key/value path of token reduction is a different reduction and keeps
+     * its own SDPA. */
+    int sparse_attention = dit->sparse_enabled && !kv_pool &&
+        (int)dit->layout.seq_len >= dit->sparse_min_tokens &&
+        (float)step >= dit->sparse_start *
+            (float)h3_dit_schedule_steps(dit->schedule);
+    if (sparse_attention &&
+        (!dit->sparse || !h3_sparse_plan_fits(dit->sparse, &dit->layout, HEADS,
+                                              dit->sparse_tau))) {
+        h3_sparse_plan_free(dit->sparse);
+        dit->sparse = h3_sparse_plan_new(dit->gpu, &dit->layout, HEADS,
+                                         dit->sparse_tau, error, error_size);
+        if (!dit->sparse) return 0;
+    }
     int head_major_attention_output = int8_attention_output &&
         !dit->use_slower_row_major_attention_output &&
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
-    if (kv_pool)
+    if (sparse_attention) {
+        if (!h3_sparse_attention(dit->sparse, dit->attention_heads,
+                                 dit->query, dit->key, dit->value, error,
+                                 error_size))
+            return 0;
+        head_major_attention_output = 0;
+        if (getenv("H3_SPARSE_STATS")) {
+            double fraction = 0.0;
+            if (h3_sparse_routed_fraction(dit->sparse, &fraction))
+                fprintf(stderr, "h3: Sol-Attn step %d routed %.1f%% of the "
+                        "tiles\n", step, 100.0 * fraction);
+        }
+    } else if (kv_pool)
         OP(h3_gpu_sdpa_bf16_split(
             dit->gpu, dit->attention_heads, dit->query, dit->token_key_pool,
             dit->token_value_pool, rows, dit->reduced_sequence, HEADS,
@@ -3041,6 +3103,43 @@ void h3_dit_set_seed(h3_dit *dit, uint64_t seed) {
     if (dit) dit->run_seed = seed;
 }
 
+int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
+                                float start_fraction, int min_tokens,
+                                char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    if (!enabled) {
+        dit->sparse_enabled = 0;
+        h3_sparse_plan_free(dit->sparse);
+        dit->sparse = NULL;
+        return 1;
+    }
+    if (!(tau >= 0.5f) || tau > 4.0f) {
+        fail(error, error_size, "sparse tau must be in [0.5, 4]");
+        return 0;
+    }
+    if (!(start_fraction >= 0.0f) || start_fraction >= 1.0f) {
+        fail(error, error_size, "sparse start must be in [0, 1)");
+        return 0;
+    }
+    if (min_tokens < 0) {
+        fail(error, error_size, "sparse minimum tokens must not be negative");
+        return 0;
+    }
+    dit->sparse_enabled = 1;
+    dit->sparse_tau = tau;
+    dit->sparse_start = start_fraction;
+    dit->sparse_min_tokens = min_tokens;
+    /* The plan belongs to one canvas: drop whatever the last run left. */
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    return 1;
+}
+
+const h3_sparse_plan *h3_dit_sparse_plan(const h3_dit *dit) {
+    return dit && dit->sparse_enabled ? dit->sparse : NULL;
+}
+
 void h3_dit_sigma_end(const h3_dit *dit, float *video, float *audio) {
     if (video) *video = dit ? dit->sigmas.video[dit->sigmas.steps] : 0.0f;
     if (audio) *audio = dit ? dit->sigmas.audio[dit->sigmas.steps] : 0.0f;
@@ -3100,6 +3199,141 @@ int h3_dit_reset_run(h3_dit *dit,
     }
     dit->core_forward_count = 0;
     dit->core_residual_ready = 0;
+    return 1;
+}
+
+/* Point the dit at the steps `[first, first + sigmas->steps)` of the grid its
+ * schedule was materialized for. The tables stay where they are, so a second
+ * pass costs a row map instead of another fifty AdaLN projections and the
+ * shard read that feeds them (measured 7.4 s of a 128 s run). */
+int h3_dit_slice_schedule(h3_dit *dit, const h3_sigma_schedule *sigmas,
+                          int first, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit || !dit->schedule || !sigmas) {
+        fail(error, error_size, "a schedule is required to slice the grid");
+        return 0;
+    }
+    h3_dit_schedule *base =
+        dit->schedule_owner ? dit->schedule_owner : dit->schedule;
+    h3_dit_schedule *slice = h3_dit_schedule_slice(base, first, sigmas->steps);
+    if (!slice) {
+        fail(error, error_size,
+             "the prepared schedule does not carry steps %d..%d", first,
+             first + sigmas->steps);
+        return 0;
+    }
+    if (dit->schedule && dit->schedule != base)
+        h3_dit_schedule_free(dit->schedule);
+    dit->schedule = slice;
+    dit->schedule_owner = base;
+    dit->sigmas = *sigmas;
+    dit->core_forward_count = 0;
+    dit->core_residual_ready = 0;
+    return 1;
+}
+
+int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
+                            const h3_sigma_schedule *sigmas,
+                            int schedule_first_step,
+                            const float *condition_video_rows,
+                            size_t condition_video_elements,
+                            const float *condition_audio_rows,
+                            size_t condition_audio_elements,
+                            const h3_text_embedding *text,
+                            char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit || !layout) {
+        fail(error, error_size, "prepared DiT and layout are required");
+        return 0;
+    }
+    if (dit->ssd_streaming) {
+        fail(error, error_size,
+             "a canvas swap needs the resident blocks, not SSD streaming");
+        return 0;
+    }
+    /* A text embedding here means a new prompt on a resident transformer: the
+     * token refiner runs again (even at the same token count, the content is
+     * what changed) and the text rows move with it. Without one the refined
+     * text is canvas-independent and survives the swap, because the caller no
+     * longer holds the embedding. */
+    int have_text = text && text->values && text->tokens;
+    const int token_reduction = dit->token_reduction;
+    const uint32_t text_rows = have_text ? (uint32_t)text->tokens :
+                                           dit->text_rows;
+    h3_gpu_tensor *refined_text = have_text ? NULL : dit->refined_text;
+    dit->refined_text = NULL;
+    free_run_state(dit);
+    if (!have_text) dit->refined_text = refined_text;
+    h3_layout_free(&dit->layout);
+    if (!copy_layout(dit, layout, error, error_size)) return 0;
+    dit->text_rows = text_rows;
+    if (!validate_layout(dit, have_text ? text : NULL, error, error_size))
+        return 0;
+    if (!configure_token_reduction(dit, token_reduction, error, error_size))
+        return 0;
+    if (have_text) {
+        if (!refine_text(dit, text, error, error_size)) return 0;
+        if (text->tags) {
+            free(dit->text_tags);
+            dit->text_tags = malloc(dit->text_rows);
+            if (!dit->text_tags) {
+                fail(error, error_size,
+                     "out of memory copying text modality tags");
+                return 0;
+            }
+            memcpy(dit->text_tags, text->tags, dit->text_rows);
+        }
+    }
+    if (sigmas) {
+        /* The passes of a draft run are slices of the grid the transformer was
+         * prepared with, so the tables are reused instead of rebuilt. A cached
+         * transformer prepared with another step count falls back to
+         * materializing them again. */
+        if (!h3_dit_slice_schedule(dit, sigmas, schedule_first_step, error,
+                                   error_size)) {
+            h3_dit_schedule_free(dit->schedule_owner);
+            dit->schedule_owner = NULL;
+            h3_dit_schedule_free(dit->schedule);
+            dit->schedule = NULL;
+            dit->sigmas = *sigmas;
+            dit->schedule = h3_dit_schedule_precompute(
+                dit->weights, dit->gpu, &dit->sigmas,
+                dit->video_condition_rows != 0,
+                dit->audio_condition_rows != 0, NULL, NULL, error,
+                error_size);
+            if (!dit->schedule) return 0;
+            configure_gate_ranked_blocks(dit);
+            h3_dit_schedule_prune(dit->schedule, dit->block_active,
+                                  H3_DIT_BLOCKS);
+        }
+    }
+    size_t wanted_video = (size_t)dit->video_condition_rows * VIDEO_PATCH;
+    size_t wanted_audio = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+    if (condition_video_elements != wanted_video ||
+        condition_audio_elements != wanted_audio ||
+        (wanted_video && !condition_video_rows) ||
+        (wanted_audio && !condition_audio_rows)) {
+        fail(error, error_size,
+             "canvas condition rows do not match the packed layout");
+        return 0;
+    }
+    int ok = prepare_rope(dit, error, error_size);
+    if (ok) ok = prepare_maps(dit, dit->text_tags, dit->text_rows, error,
+                              error_size);
+    if (ok) ok = prepare_projection_maps(dit, error, error_size);
+    if (ok) ok = prepare_token_reduction_maps(dit, error, error_size);
+    if (ok) ok = allocate_activations(dit, error, error_size);
+    if (!ok) return 0;
+    if ((wanted_video && !h3_gpu_tensor_write_f32_range(
+             dit->video_input, 0, condition_video_rows, wanted_video)) ||
+        (wanted_audio && !h3_gpu_tensor_write_f32_range(
+             dit->audio_input, 0, condition_audio_rows, wanted_audio))) {
+        fail(error, error_size, "cannot write canvas condition rows");
+        return 0;
+    }
+    dit->core_forward_count = 0;
+    dit->core_residual_ready = 0;
+    dit->token_reduction_active = 0;
     return 1;
 }
 
@@ -3988,12 +4222,14 @@ int h3_dit_denoise_euler(h3_dit *dit, float *video_latent,
         progress, progress_opaque, NULL, NULL, error, error_size);
 }
 
-void h3_dit_free(h3_dit *dit) {
-    if (!dit) return;
+/* Release every tensor whose shape comes from the packed layout, the
+ * sequence or the sigma schedule. The block weights, the patch and final
+ * heads and the schedule itself are canvas independent and survive, which
+ * is what lets a draft-steps run swap canvases without re-reading them. */
+static void free_run_state(h3_dit *dit) {
     /* Everything whose size comes from the packed layout, the sequence or the
      * sigma schedule. */
-    const int steps = h3_dit_schedule_steps(dit->schedule);
-    if (dit->row_maps) for (int step = 0; step < steps; step++)
+    const int steps = h3_dit_schedule_steps(dit->schedule);    if (dit->row_maps) for (int step = 0; step < steps; step++)
         h3_gpu_tensor_free(dit->row_maps[step]);
     if (dit->reduced_row_maps) for (int step = 0; step < steps; step++)
         h3_gpu_tensor_free(dit->reduced_row_maps[step]);
@@ -4003,6 +4239,10 @@ void h3_dit_free(h3_dit *dit) {
         h3_gpu_tensor_free(dit->final_video_maps[step]);
     free(dit->row_maps); dit->row_maps = NULL;
     free(dit->reduced_row_maps); dit->reduced_row_maps = NULL;
+    /* The routing plan is sized by the sequence, so a canvas swap rebuilds it
+     * lazily on the first sparse step. */
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
     free(dit->final_audio_maps); dit->final_audio_maps = NULL;
     free(dit->final_video_maps); dit->final_video_maps = NULL;
     free_tensor(&dit->refined_text);
@@ -4057,10 +4297,19 @@ void h3_dit_free(h3_dit *dit) {
     FREE(audio_output_bf16); FREE(video_output_bf16);
     FREE(previous_audio_velocity); FREE(previous_video_velocity);
 #undef FREE
+}
+
+void h3_dit_free(h3_dit *dit) {
+    if (!dit) return;
+    free_run_state(dit);
     h3_dit_schedule_free(dit->schedule);
     dit->schedule = NULL;
+    h3_dit_schedule_free(dit->schedule_owner);
+    dit->schedule_owner = NULL;
     /* Weight-owned state: the block matrices with the LoRA already merged in,
      * the patch and final heads, and the loaders underneath them. */
+    free(dit->text_tags);
+    dit->text_tags = NULL;
     free_tensor(&dit->video_patch_w); free_tensor(&dit->video_patch_b);
     free_tensor(&dit->audio_patch_w); free_tensor(&dit->audio_patch_b);
     for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)

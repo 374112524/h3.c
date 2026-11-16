@@ -185,8 +185,15 @@ static void print_help(void) {
     puts("\nType a prompt on a line by itself to generate a video.");
 }
 
+/* Short requests still run the smallest trained decoder chunk (22 frames), so
+ * report what the engine will actually execute rather than the 5-frame floor. */
+static int cli_effective_frames(int requested) {
+    int aligned = h3_align_frame_count(requested);
+    return aligned < 22 ? 22 : aligned;
+}
+
 static void print_status(const h3_cli_state *state) {
-    int aligned = h3_align_frame_count(state->params.frames);
+    int aligned = cli_effective_frames(state->params.frames);
     printf("Size: %dx%d", state->params.width, state->params.height);
     if (state->params.render_width)
         printf(" (render %dx%d)", state->params.render_width,
@@ -630,9 +637,9 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         set_integer(argument, "Frames", 1, INT32_MAX, &state->params.frames);
     } else if (!strcasecmp(command, "seconds")) {
         if (!*argument) {
-            printf("Seconds: %.3g (%d aligned frames)\n",
-                   (double)h3_align_frame_count(state->params.frames) / H3_FPS,
-                   h3_align_frame_count(state->params.frames));
+            printf("Seconds: %.3g (%d frames)\n",
+                   (double)cli_effective_frames(state->params.frames) / H3_FPS,
+                   cli_effective_frames(state->params.frames));
         } else {
             char *end = NULL;
             errno = 0;
@@ -645,8 +652,8 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
                 fprintf(stderr, "h3: invalid duration\n");
             } else {
                 state->params.frames = (int)llround(frames);
-                printf("Seconds: %.3g (%d aligned frames)\n", seconds,
-                       h3_align_frame_count(state->params.frames));
+                printf("Seconds: %.3g (%d frames)\n", seconds,
+                       cli_effective_frames(state->params.frames));
             }
         }
     } else if (!strcasecmp(command, "steps")) {

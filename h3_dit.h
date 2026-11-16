@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 typedef struct h3_dit h3_dit;
+typedef struct h3_sparse_plan h3_sparse_plan;
 
 typedef void (*h3_dit_progress)(const char *phase, int completed, int total,
                                 void *opaque);
@@ -91,7 +92,52 @@ int h3_dit_reset_run(h3_dit *dit,
                      size_t condition_audio_elements,
                      char *error, size_t error_size);
 
+/* Swap the canvas — or the prompt — of an already-loaded transformer. The
+ * block weights, the patch and final heads and the sigma schedule survive;
+ * only the tensors the packed layout or the sequence sizes are rebuilt, which
+ * is what lets a draft-steps run move from the half canvas to the full one and
+ * a resident server take a new prompt without re-reading the checkpoint.
+ *
+ * `text` re-runs the token refiner with a new prompt (a resident server does
+ * this; NULL keeps the refined text, which a canvas swap wants, since the
+ * caller no longer holds the embedding). `sigmas` replaces the schedule with
+ * the steps `[schedule_first_step, schedule_first_step + sigmas->steps)` of
+ * the grid the transformer was prepared with — a draft-steps run loads on the
+ * whole grid and takes its two passes as slices of it, so no AdaLN table is
+ * materialized twice; a slice the prepared grid does not carry falls back to
+ * computing the tables again. NULL keeps the current schedule. Condition rows
+ * belong to the new layout and may be NULL/0 when the layout has none. */
+int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
+                            const h3_sigma_schedule *sigmas,
+                            int schedule_first_step,
+                            const float *condition_video_rows,
+                            size_t condition_video_elements,
+                            const float *condition_audio_rows,
+                            size_t condition_audio_elements,
+                            const h3_text_embedding *text,
+                            char *error, size_t error_size);
+
+/* Aim the schedule at `[first, first + sigmas->steps)` of the prepared grid. */
+int h3_dit_slice_schedule(h3_dit *dit, const h3_sigma_schedule *sigmas,
+                          int first, char *error, size_t error_size);
+
 size_t h3_dit_video_elements(const h3_dit *dit);
+/* The sequence length below which sparse attention never pays: routing costs
+ * a pooling and a routing pass over every tile, which a short sequence spends
+ * more on than the dense attention it avoids. mmh3 starts at the same place. */
+#define H3_SPARSE_MIN_TOKENS 12288
+
+/* Sol-Attn for the DiT's self-attention. `start_fraction` keeps the first
+ * steps of the schedule dense, and sequences shorter than `min_tokens` always
+ * run dense: routing a short sequence costs more than it saves. `tau` is the
+ * routing threshold in standard deviations of the pooled scores. Passing zero
+ * for `enabled` restores the exact dense path. */
+int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
+                                float start_fraction, int min_tokens,
+                                char *error, size_t error_size);
+/* Whether the current canvas and step run sparse, and the plan behind it, for
+ * a caller that wants to report the routing. NULL when dense. */
+const h3_sparse_plan *h3_dit_sparse_plan(const h3_dit *dit);
 /* Seed the stochastic sampler's per-run noise generators. */
 void h3_dit_set_seed(h3_dit *dit, uint64_t seed);
 /* The sigma a pass leaves its samples at: zero once the schedule has run to

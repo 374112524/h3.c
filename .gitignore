@@ -11,6 +11,7 @@ bench_mps/
 *.d
 *.air
 *.metallib
+tests/*.bin
 h3
 h3_*test
 h3_*tests

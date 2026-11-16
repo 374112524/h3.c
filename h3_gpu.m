@@ -528,6 +528,15 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
                 @"h3_linear_int8_grouped_local_nax_r128x64"];
             [names addObject:
                 @"h3_linear_int8_grouped_local_nax_r128x128"];
+            /* Sol-Attn block-sparse attention (mmh3 --attention sol). */
+            [names addObject:@"h3_sparse_pool_bf16"];
+            [names addObject:@"h3_sparse_center_keys_f32"];
+            [names addObject:@"h3_sol_route_f32"];
+            [names addObject:@"h3_sparse_attention_bf16"];
+            /* Latent upscaler (mmh3 draft steps). */
+            [names addObject:@"h3_latent_group_norm_silu_f32"];
+            [names addObject:@"h3_depthwise_conv3d_temporal_f32"];
+            [names addObject:@"h3_latent_resize_bilinear2x_f32"];
         }
         NSMutableDictionary *pipelines = [NSMutableDictionary dictionary];
         for (NSString *name in names) {
@@ -2231,13 +2240,15 @@ static H3Conv *h3_gpu_conv3d_graph(
         uint32_t kernel_depth, uint32_t kernel_height, uint32_t kernel_width,
         uint32_t stride_depth, uint32_t stride_height, uint32_t stride_width,
         uint32_t output_depth, uint32_t output_height, uint32_t output_width,
-        int has_bias) {
+        uint32_t pad_depth, uint32_t pad_height, uint32_t pad_width,
+        int has_bias, int half_compute) {
     @autoreleasepool {
         NSString *key = [NSString stringWithFormat:
-            @"3:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%d", batch, depth,
-            height, width, input_channels, output_channels, kernel_depth,
-            kernel_height, kernel_width, stride_depth, stride_height,
-            stride_width, has_bias];
+            @"3:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%d:%d", batch,
+            depth, height, width, input_channels, output_channels,
+            kernel_depth, kernel_height, kernel_width, stride_depth,
+            stride_height, stride_width, pad_depth, pad_height, pad_width,
+            has_bias, half_compute];
         H3Conv *cached = gpu.convCache[key];
         if (cached) return cached;
         H3Conv *conv = [[H3Conv alloc] init];
@@ -2260,14 +2271,30 @@ static H3Conv *h3_gpu_conv3d_graph(
                 descriptorWithStrideInX:stride_width
                 strideInY:stride_height strideInZ:stride_depth
                 dilationRateInX:1 dilationRateInY:1 dilationRateInZ:1 groups:1
-                paddingLeft:0 paddingRight:0 paddingTop:0 paddingBottom:0
-                paddingFront:0 paddingBack:0
+                paddingLeft:pad_width paddingRight:pad_width
+                paddingTop:pad_height paddingBottom:pad_height
+                paddingFront:pad_depth paddingBack:pad_depth
                 paddingStyle:MPSGraphPaddingStyleExplicit
                 dataLayout:MPSGraphTensorNamedDataLayoutNDHWC
                 weightsLayout:MPSGraphTensorNamedDataLayoutOIDHW];
+        /* The latent upscaler's 512-channel blocks are tensor-core shaped but
+         * MPSGraph runs an FP32 convolution3D on the FP32 units, which measured
+         * 1.6 TFLOP/s — six times below what the same shapes reach in half.
+         * Casting to half inside the graph keeps the buffers and the caller's
+         * arithmetic FP32 and still lands the multiply on the tensor cores. */
+        MPSGraphTensor *source = conv.input, *weights = conv.weight;
+        if (half_compute) {
+            source = [conv.graph castTensor:conv.input
+                                     toType:MPSDataTypeFloat16 name:nil];
+            weights = [conv.graph castTensor:conv.weight
+                                      toType:MPSDataTypeFloat16 name:nil];
+        }
         MPSGraphTensor *result = [conv.graph
-            convolution3DWithSourceTensor:conv.input weightsTensor:conv.weight
+            convolution3DWithSourceTensor:source weightsTensor:weights
             descriptor:descriptor name:nil];
+        if (half_compute)
+            result = [conv.graph castTensor:result toType:MPSDataTypeFloat32
+                                       name:nil];
         if (has_bias) {
             conv.bias = [conv.graph placeholderWithShape:conv.biasShape
                                                 dataType:MPSDataTypeFloat32
@@ -2281,7 +2308,13 @@ static H3Conv *h3_gpu_conv3d_graph(
     }
 }
 
-int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+/* The latent upscaler's convolutions run on the tensor cores when this is on;
+ * `H3_CONV3D_F32=1` puts them back on the FP32 units for a numerical check. */
+static int h3_gpu_conv3d_half_compute(void) {
+    return getenv("H3_CONV3D_F32") == NULL;
+}
+
+static int h3_gpu_conv3d_pad_impl(h3_gpu *opaque, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
                       const h3_gpu_tensor *weight,
                       const h3_gpu_tensor *bias, uint32_t batch,
@@ -2289,16 +2322,23 @@ int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
                       uint32_t input_channels, uint32_t output_channels,
                       uint32_t kernel_depth, uint32_t kernel_height,
                       uint32_t kernel_width, uint32_t stride_depth,
-                      uint32_t stride_height, uint32_t stride_width) {
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t pad_depth, uint32_t pad_height,
+                      uint32_t pad_width, int half_compute) {
     H3GPU *gpu = GPU(opaque);
     if (!batch || !depth || !height || !width || !input_channels ||
         !output_channels || !kernel_depth || !kernel_height || !kernel_width ||
         !stride_depth || !stride_height || !stride_width ||
-        depth < kernel_depth || height < kernel_height || width < kernel_width)
+        depth + 2 * pad_depth < kernel_depth ||
+        height + 2 * pad_height < kernel_height ||
+        width + 2 * pad_width < kernel_width)
         return 0;
-    uint32_t output_depth = (depth - kernel_depth) / stride_depth + 1;
-    uint32_t output_height = (height - kernel_height) / stride_height + 1;
-    uint32_t output_width = (width - kernel_width) / stride_width + 1;
+    uint32_t output_depth = (depth + 2 * pad_depth - kernel_depth) /
+                            stride_depth + 1;
+    uint32_t output_height = (height + 2 * pad_height - kernel_height) /
+                             stride_height + 1;
+    uint32_t output_width = (width + 2 * pad_width - kernel_width) /
+                            stride_width + 1;
     size_t input_count = (size_t)batch * depth * height * width * input_channels;
     size_t weight_count = (size_t)output_channels * input_channels *
                           kernel_depth * kernel_height * kernel_width;
@@ -2317,7 +2357,8 @@ int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
     H3Conv *conv = h3_gpu_conv3d_graph(
         gpu, batch, depth, height, width, input_channels, output_channels,
         kernel_depth, kernel_height, kernel_width, stride_depth, stride_height,
-        stride_width, output_depth, output_height, output_width, bias != NULL);
+        stride_width, output_depth, output_height, output_width, pad_depth,
+        pad_height, pad_width, bias != NULL, half_compute);
     if (!conv) return 0;
     @autoreleasepool {
         MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
@@ -2354,6 +2395,357 @@ int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
     stats.mps_conv_dispatches++;
     gpu.stats = stats;
     return 1;
+}
+
+/* Explicit-padding entry point. The VAE encoder pads on its own, but the
+ * latent upscaler's 3x3x3 residual blocks use symmetric zero padding, and
+ * MPSGraph can apply it without a padded copy. */
+int h3_gpu_conv3d_padded_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t pad_depth,
+                      uint32_t pad_height, uint32_t pad_width) {
+    return h3_gpu_conv3d_pad_impl(opaque, output, input, weight, bias, batch,
+                                  depth, height, width, input_channels,
+                                  output_channels, kernel_depth, kernel_height,
+                                  kernel_width, 1, 1, 1, pad_depth, pad_height,
+                                  pad_width, h3_gpu_conv3d_half_compute());
+}
+
+/* Callers pad the source explicitly, so the plain entry takes no padding. */
+int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width) {
+    return h3_gpu_conv3d_pad_impl(opaque, output, input, weight, bias, batch,
+                                  depth, height, width, input_channels,
+                                  output_channels, kernel_depth, kernel_height,
+                                  kernel_width, stride_depth, stride_height,
+                                  stride_width, 0, 0, 0, 0);
+}
+
+/* Latent-upscaler group norm + SiLU over the whole clip: one threadgroup per
+ * channel group, channels-last activations. */
+typedef struct {
+    uint32_t depth;
+    uint32_t height;
+    uint32_t width;
+    uint32_t channels;
+    uint32_t groups;
+    float epsilon;
+} latent_norm_args;
+
+int h3_gpu_latent_group_norm_silu_f32(
+                     h3_gpu *opaque, h3_gpu_tensor *output,
+                     const h3_gpu_tensor *input,
+                     const h3_gpu_tensor *weight,
+                     const h3_gpu_tensor *bias, uint32_t batch,
+                     uint32_t depth, uint32_t height, uint32_t width,
+                     uint32_t channels, uint32_t groups, float epsilon) {
+    H3GPU *gpu = GPU(opaque);
+    if (!batch || !depth || !height || !width || !channels || !groups ||
+        channels % groups || !(epsilon > 0.0f)) return 0;
+    size_t count = (size_t)batch * depth * height * width * channels;
+    if (!h3_gpu_require_elements(gpu, input, count, @"latent norm input") ||
+        TENSOR(input).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, weight, channels,
+                                 @"latent norm weight") ||
+        TENSOR(weight).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, bias, channels, @"latent norm bias") ||
+        TENSOR(bias).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, output, count, @"latent norm output") ||
+        TENSOR(output).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    latent_norm_args args = {depth, height, width, channels, groups, epsilon};
+    return h3_gpu_dispatch_rows(gpu, @"h3_latent_group_norm_silu_f32", groups,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+/* Depthwise temporal convolution of the latent upscaler: one group per
+ * channel, kernel taps along the depth axis, symmetric zero padding. The
+ * tensors are channels-last [batch, depth, height, width, channels] and the
+ * weight holds [channels][kernel]. */
+typedef struct {
+    uint32_t depth;
+    uint32_t height;
+    uint32_t width;
+    uint32_t channels;
+    uint32_t kernel;
+    uint32_t pad;
+} latent_temporal_conv_args;
+
+int h3_gpu_depthwise_conv3d_temporal_f32(
+                     h3_gpu *opaque, h3_gpu_tensor *output,
+                     const h3_gpu_tensor *input,
+                     const h3_gpu_tensor *weight,
+                     const h3_gpu_tensor *bias, uint32_t batch,
+                     uint32_t depth, uint32_t height, uint32_t width,
+                     uint32_t channels, uint32_t kernel) {
+    H3GPU *gpu = GPU(opaque);
+    if (!batch || !depth || !height || !width || !channels || !kernel ||
+        !(kernel & 1u)) return 0;
+    size_t count = (size_t)batch * depth * height * width * channels;
+    if (!h3_gpu_require_elements(gpu, input, count,
+                                 @"temporal conv input") ||
+        TENSOR(input).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, weight,
+                                 (size_t)channels * kernel,
+                                 @"temporal conv weight") ||
+        TENSOR(weight).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, output, count,
+                                 @"temporal conv output") ||
+        TENSOR(output).dtype != H3_GPU_F32 ||
+        (bias && (!h3_gpu_require_elements(gpu, bias, channels,
+                                           @"temporal conv bias") ||
+                  TENSOR(bias).dtype != H3_GPU_F32)) ||
+        !h3_gpu_require_command(gpu)) return 0;
+    latent_temporal_conv_args args = {
+        depth, height, width, channels, kernel, kernel / 2
+    };
+    uint64_t rows = (uint64_t)depth * height * width * channels;
+    if (rows > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_1d(gpu, @"h3_depthwise_conv3d_temporal_f32",
+                              (uint32_t)rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            if (bias)
+                [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+            else
+                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+/* Per-frame spatial bilinear enlargement of the latent upscaler, align_corners
+ * = false with edge clamping, channels-last like the convolutions above. */
+typedef struct {
+    uint32_t depth;
+    uint32_t height;
+    uint32_t width;
+    uint32_t out_height;
+    uint32_t out_width;
+    uint32_t channels;
+} latent_resize_args;
+
+int h3_gpu_resize_bilinear2x_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                     const h3_gpu_tensor *input, uint32_t batch,
+                     uint32_t depth, uint32_t height, uint32_t width,
+                     uint32_t channels) {
+    H3GPU *gpu = GPU(opaque);
+    if (!batch || !depth || !height || !width || !channels) return 0;
+    uint32_t out_height = height * 2, out_width = width * 2;
+    size_t input_count = (size_t)batch * depth * height * width * channels;
+    size_t output_count = (size_t)batch * depth * out_height * out_width *
+                          channels;
+    if (!h3_gpu_require_elements(gpu, input, input_count,
+                                 @"latent resize input") ||
+        TENSOR(input).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, output, output_count,
+                                 @"latent resize output") ||
+        TENSOR(output).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    latent_resize_args args = {
+        depth, height, width, out_height, out_width, channels
+    };
+    uint64_t rows = (uint64_t)depth * out_height * out_width * channels;
+    if (rows > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_1d(gpu, @"h3_latent_resize_bilinear2x_f32",
+                              (uint32_t)rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
+}
+
+/* Sol-Attn: the pooled tile statistics, the key centering, the routing and the
+ * attention over the routed tiles. See h3_sparse.h for the algorithm. */
+int h3_gpu_sparse_pool_bf16(h3_gpu *opaque, h3_gpu_tensor *pooled_query,
+                            h3_gpu_tensor *pooled_key,
+                            h3_gpu_tensor *pooled_value,
+                            const h3_gpu_tensor *query,
+                            const h3_gpu_tensor *key,
+                            const h3_gpu_tensor *value,
+                            const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->tokens || !args->heads || !args->tiles) return 0;
+    size_t rows = (size_t)args->tokens * args->heads * H3_SPARSE_HEAD;
+    size_t pooled = (size_t)args->heads * args->tiles * H3_SPARSE_HEAD;
+    if (!h3_gpu_require_elements(gpu, query, rows, @"sparse query") ||
+        !h3_gpu_require_elements(gpu, key, rows, @"sparse key") ||
+        !h3_gpu_require_elements(gpu, value, rows, @"sparse value") ||
+        TENSOR(query).dtype != H3_GPU_BF16 ||
+        TENSOR(key).dtype != H3_GPU_BF16 ||
+        TENSOR(value).dtype != H3_GPU_BF16 ||
+        !h3_gpu_require_elements(gpu, pooled_query, pooled,
+                                 @"sparse pooled query") ||
+        !h3_gpu_require_elements(gpu, pooled_key, pooled,
+                                 @"sparse pooled key") ||
+        !h3_gpu_require_elements(gpu, pooled_value, pooled,
+                                 @"sparse pooled value") ||
+        TENSOR(pooled_query).dtype != H3_GPU_F32 ||
+        TENSOR(pooled_key).dtype != H3_GPU_F32 ||
+        TENSOR(pooled_value).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    h3_sparse_args parameters = *args;
+    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_pool_bf16",
+                                args->tiles * ((args->heads + 1) / 2),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(pooled_query).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(pooled_value).buffer offset:0 atIndex:5];
+            [encoder setBytes:&parameters length:sizeof(parameters)
+                      atIndex:6];
+        });
+}
+
+int h3_gpu_sparse_center_keys_f32(h3_gpu *opaque, h3_gpu_tensor *pooled_key,
+                                  h3_gpu_tensor *key_mean,
+                                  h3_gpu_tensor *key_variance,
+                                  const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->heads || !args->tiles) return 0;
+    size_t pooled = (size_t)args->heads * args->tiles * H3_SPARSE_HEAD;
+    if (!h3_gpu_require_elements(gpu, pooled_key, pooled,
+                                 @"sparse pooled key") ||
+        !h3_gpu_require_elements(gpu, key_mean,
+                                 (size_t)args->heads * H3_SPARSE_HEAD,
+                                 @"sparse key mean") ||
+        !h3_gpu_require_elements(gpu, key_variance,
+                                 (size_t)args->heads * H3_SPARSE_HEAD,
+                                 @"sparse key variance") ||
+        TENSOR(pooled_key).dtype != H3_GPU_F32 ||
+        TENSOR(key_mean).dtype != H3_GPU_F32 ||
+        TENSOR(key_variance).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    h3_sparse_args parameters = *args;
+    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_center_keys_f32",
+                                (args->heads + 1) / 2,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(key_mean).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(key_variance).buffer offset:0 atIndex:2];
+            [encoder setBytes:&parameters length:sizeof(parameters)
+                      atIndex:3];
+        });
+}
+
+int h3_gpu_sol_route_f32(h3_gpu *opaque, h3_gpu_tensor *routes,
+                         h3_gpu_tensor *counts, h3_gpu_tensor *tails,
+                         const h3_gpu_tensor *pooled_query,
+                         const h3_gpu_tensor *pooled_key,
+                         const h3_gpu_tensor *pooled_value,
+                         const h3_gpu_tensor *key_variance,
+                         const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->heads || !args->tiles) return 0;
+    size_t rows = (size_t)args->heads * args->tiles;
+    size_t pooled = rows * H3_SPARSE_HEAD;
+    if (args->tiles > H3_SPARSE_MAX_TILES) {
+        h3_gpu_set_error(gpu, @"sparse attention takes up to %d tiles, not %u",
+                         H3_SPARSE_MAX_TILES, args->tiles);
+        return 0;
+    }
+    if (!h3_gpu_require_elements(gpu, pooled_query, pooled,
+                                 @"sparse pooled query") ||
+        !h3_gpu_require_elements(gpu, pooled_key, pooled,
+                                 @"sparse pooled key") ||
+        !h3_gpu_require_elements(gpu, pooled_value, pooled,
+                                 @"sparse pooled value") ||
+        !h3_gpu_require_elements(gpu, key_variance,
+                                 (size_t)args->heads * H3_SPARSE_HEAD,
+                                 @"sparse key variance") ||
+        /* 16-bit tile indices in BF16-sized storage, uint32 counts in
+         * F32-sized storage: the kernels read the bytes. */
+        !h3_gpu_require_elements(gpu, routes, rows * args->tiles,
+                                 @"sparse routes") ||
+        !h3_gpu_require_elements(gpu, counts, rows, @"sparse counts") ||
+        !h3_gpu_require_elements(gpu, tails,
+                                 rows * (H3_SPARSE_HEAD + 2),
+                                 @"sparse tails") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    h3_sparse_args parameters = *args;
+    return h3_gpu_dispatch_rows(gpu, @"h3_sol_route_f32", (uint32_t)rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(pooled_query).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(pooled_value).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(key_variance).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(routes).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
+            [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
+            [encoder setBytes:&parameters length:sizeof(parameters)
+                      atIndex:7];
+        });
+}
+
+int h3_gpu_sparse_attention_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                                 const h3_gpu_tensor *query,
+                                 const h3_gpu_tensor *key,
+                                 const h3_gpu_tensor *value,
+                                 const h3_gpu_tensor *routes,
+                                 const h3_gpu_tensor *counts,
+                                 const h3_gpu_tensor *tails,
+                                 const h3_gpu_tensor *key_mean,
+                                 const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->tokens || !args->heads || !args->tiles) return 0;
+    size_t rows = (size_t)args->tokens * args->heads * H3_SPARSE_HEAD;
+    size_t table = (size_t)args->heads * args->tiles;
+    if (!h3_gpu_require_elements(gpu, query, rows, @"sparse query") ||
+        !h3_gpu_require_elements(gpu, key, rows, @"sparse key") ||
+        !h3_gpu_require_elements(gpu, value, rows, @"sparse value") ||
+        !h3_gpu_require_elements(gpu, output, rows, @"sparse output") ||
+        TENSOR(query).dtype != H3_GPU_BF16 ||
+        TENSOR(key).dtype != H3_GPU_BF16 ||
+        TENSOR(value).dtype != H3_GPU_BF16 ||
+        TENSOR(output).dtype != H3_GPU_BF16 ||
+        !h3_gpu_require_elements(gpu, routes, table * args->tiles,
+                                 @"sparse routes") ||
+        !h3_gpu_require_elements(gpu, counts, table, @"sparse counts") ||
+        !h3_gpu_require_elements(gpu, tails, table * (H3_SPARSE_HEAD + 2),
+                                 @"sparse tails") ||
+        !h3_gpu_require_elements(gpu, key_mean,
+                                 (size_t)args->heads * H3_SPARSE_HEAD,
+                                 @"sparse key mean") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    h3_sparse_args parameters = *args;
+    uint64_t groups = (uint64_t)args->heads * args->tiles * 8;
+    if (groups > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_attention_bf16",
+                                (uint32_t)groups,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(routes).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
+            [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
+            [encoder setBuffer:TENSOR(key_mean).buffer offset:0 atIndex:7];
+            [encoder setBytes:&parameters length:sizeof(parameters)
+                      atIndex:8];
+        });
 }
 
 int h3_gpu_conv1d_stride_f32(h3_gpu *opaque, h3_gpu_tensor *output,

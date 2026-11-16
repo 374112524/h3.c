@@ -32,6 +32,11 @@ struct h3_ctx {
      * them from its own flags, because the draft is what decided the layout. */
     int conditioning_keyframes;
     char *dit_key;
+    /* The conditioning the resident transformer's text was refined from. The
+     * transformer itself is conditioning-independent (its key no longer names
+     * the prompt), so a new prompt re-runs the token refiner instead of
+     * reloading the checkpoint. */
+    char *dit_conditioning_key;
     struct h3_dit *dit;
     char *video_decoder_key;
     struct h3_video_vae_decoder *video_decoder;

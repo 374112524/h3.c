@@ -492,10 +492,11 @@ must be strictly descending, have exactly `steps+1` values, end at 0 unless a
 pass-1 dump path is given, stay at 1000 for its first value unless a pass-2 input
 latent is given, and `--steps 1` only counts as a refinement pass. A pass-2 input
 latent that does not exist yet is refused with a hint to run pass 1 first. The
-两趟 tab chains the two: when pass 1 finishes with a dump the console runs the
-released latent upscaler in node mode (its `--height`/`--width` are derived from
-the tail canvas) and then submits the two-step 768p tail with the refiner LoRA
-and `--token-reduction`. The engine no longer interpolates a mismatched dump.
+两趟 tab shows the three-step chain (draft, node lift, tail) and lets the operator
+pick a 768p or 960p tail canvas; the lift's `--height`/`--width` are derived from
+that choice and a 960p tail adds `--oversize`. Ticking auto-chain submits the
+two-step refiner tail when pass 1 finishes; otherwise the console only loads the
+parameters and waits. The engine no longer interpolates a mismatched dump.
 
 The form is rendered from the same table the server uses to build argv and env,
 so the command line in the preview is the command line that runs - copy it out
@@ -509,6 +510,93 @@ are deliberately not exposed. The engine is untouched - it receives the same
 flags it already accepts; verified by starting the anchor preset from the page
 and clicking 开始生成, which reproduced `2047c792433a29fdc3b424c26e4d53fe` in
 74.3 s and printed 与锚点逐位一致 in the result card.
+
+### 12. Optional HQ 4x super resolution (macOS 26+)
+
+`--superres hq4` writes one extra 4x MP4 **after** the main video is finished.
+It is off by default and does not change the normal output at all. The extra
+file is built from the in-memory decoded frames plus the generated audio, so
+there is no PPM/PNG staging, no re-decode and no audio remux.
+
+```sh
+./h3 -d ./MiniMax-H3 -p "A paper boat on calm water." \
+  --width 864 --height 480 --frames 22 --steps 4 \
+  --superres hq4 -o outputs/clip.mp4
+# writes outputs/clip.mp4 and outputs/clip_hq4x.mp4 (3456x1920)
+```
+
+`--superres-output PATH` overrides the derived `<stem>_hq4x.mp4` name.
+
+`--superres-crf N` sets the H.264 CRF for **only** the 4x file (default 18; the
+main output is unchanged). This matters more than it looks: HQ 4x generates
+fine high-frequency detail and the default CRF quantizes most of it away.
+Measured on one 864x480 -> 3456x1920 frame, relative to the lossless 4x frame:
+CRF 18 keeps ~39% of the edge sharpness, CRF 12 ~73%, CRF 10 ~92%, at roughly
+1x / 4x / 6.6x file size. Use 10-12 when the 4x file is a delivery master and
+keep 18 when it is just an intermediate.
+
+- Backed by Apple `VTFrameProcessor` / `VTSuperResolutionScalerConfiguration`,
+  weak-linked so the binary still launches on older macOS. On an unsupported
+  system, or before the on-device ML model has been downloaded, `--superres hq4`
+  fails a preflight **before** generation starts instead of wasting a render.
+- `inputType=image` (single frame, no temporal references) is deliberate. H3 VAE
+  frames carry no sub-pixel jitter, depth or ground-truth motion, so the video
+  backend would reproject unrelated history into the current frame (the same
+  failure mode as MetalFX Temporal on these frames).
+- The HQ input must be at most 1920 on each side; that cap applies to the input,
+  not the 4x output. Output is always exactly 4x with no cover/fit resampling -
+  use an external scaler when the delivery size differs.
+- Pixel output is bit-identical to the standalone `outputs/vtsr/vtsr.m --mode hq
+  --type image` tool (verified `maxdiff=0`); roughly 0.15-0.33 s/frame at
+  864x480 on this machine, plus the extra H.264 encode.
+
+### 13. Generate a still image
+
+`--still` writes one PNG instead of a video and defaults to 22 frames at
+1024x1024. The engine still runs the smallest trained decoder chunk (22
+frames, 7 latent time tokens) because the video VAE needs it, keeps the
+sharpest frame, and discards the rest; audio decoding and MP4 encoding are
+skipped entirely.
+
+```sh
+./h3 -d ./MiniMax-H3 -p "A red fox sits in fresh snow at dawn." \
+  --still --steps 6 -o outputs/fox.png
+```
+
+Frame selection is reference-free: Laplacian variance (fine detail) weighted
+by a contrast term and an exposure guard. The chosen frame and its score are
+reported, so a surprising pick is visible rather than silent:
+
+```text
+h3: wrote still outputs/fox.png (frame 7 of 22, sharpness 1843.2, contrast 52.4, luma 131.0)
+```
+
+The 22 decoded frames stay in memory: nothing but the selected PNG is written.
+`--frames-dir` is ignored under `--still` so no PPM intermediates are left
+behind (the `~/.cache/h3` entry is the reusable int8/conditioning cache, not a
+per-run artifact).
+
+`--still` raises the canvas ceiling to four times the released 768p budget
+(4,128,768 pixels), which covers 1080p and 2K without `--oversize`:
+
+```sh
+./h3 -d ./MiniMax-H3 -p "..." --still \
+  --width 2048 --height 1152 --steps 6 -o outputs/fox-2k.png
+```
+
+`--frames 1` is accepted and means "one image": the engine raises it to the
+22-frame chunk and still delivers only the best frame. Without `--still`, a
+request below 22 frames runs the same chunk and produces that short video.
+`--still` is mutually exclusive with `--seconds` and `--superres hq4`.
+
+Stills accept the ordered Ref2VA references too: repeat `--ref-image` and the
+prompt addresses them as `<Picture 1>`, `<Picture 2>`, and so on.
+
+```sh
+./h3 -d ./MiniMax-H3 -p "Picture 1 is the subject, Picture 2 is the setting." \
+  --still --width 1024 --height 1024 \
+  --ref-image subject.png --ref-image setting.png -o outputs/multi.png
+```
 
 ## Tests and runtime requirements
 
@@ -1195,6 +1283,72 @@ six steps: it runs without hitting the memory wall in 17.2 minutes, but the
 extra pixels are not backed by extra detail — texture scale grows with the
 canvas instead of resolving more, and the 1:1 crops are softer than a native
 768p frame. Treat it as a framing/compositing escape hatch, not a quality path.
+
+### Draft steps, Sol-Attn, resident server, native MP4 (mmh3 ports)
+
+Four ideas ported from the mmh3 reference implementation (see
+`outputs/mmh3_port_plan.md` for the plan and `outputs/mmh3_assessment.md` for
+the original evaluation). Each is independent and off by default.
+
+**Draft steps** (`--draft-steps N`, one pass): the first N denoise steps run on
+a half-size canvas, a latent upscaler enlarges the latent 2x, and the remaining
+steps finish at full size in the same run — no second sampling pass, no
+`--dump-latent`/`--init-latent` round trip. The step estimate becomes the
+upscaled latent: `x0 = x + sigma * v` at the last draft step, enlarged, then
+re-noised to the next sigma on the full canvas. Give `--latent-upscaler PATH`
+the released 3D-conv upscaler safetensors; without it the route falls back to
+bilinear enlargement, which leaves a soft residual visible as ghosting. The
+schedule runs once: the tail reads rows of the same precomputed AdaLN table
+through a slice view, so the full canvas costs only a re-layout, and the
+convolutions run fp16 on the tensor cores (`H3_CONV3D_F32=1` restores fp32).
+Order matters: draft steps cost about 0.5 s per step at 384x224 plus the
+enlargement, so they only pay off when the saved tail time outweighs them —
+on 768x448 with a warm AdaLN cache, a 2-step draft came out neutral, and the
+route is worth testing rather than assumed. Diagnostics: `H3_DRAFT_DEBUG=1`
+prints the estimate/sigma bookkeeping, `H3_DRAFT_DUMP=<dir>` writes the
+pre-enlarge latent, `H3_UPSCALER_TRACE=1` prints per-layer stats, and
+`H3_UPSCALER_NO_STANDARDIZE=1` skips the checkpoint's input standardization.
+
+**Sol-Attn** (`--attention sol`): ported sparse attention. Keys pool into
+64-token blocks, each query block routes to a neighbor tile when its max
+pooled score exceeds `tau * sqrt(spread) * log2_scale` (sink blocks and the
+two adjacent tiles always stay exact); skipped tiles collapse into a weighted
+tail. Below 12,288 video tokens it stays dense (`H3_SPARSE_MIN_TOKENS` moves
+the threshold). The GPU bf16 kernel matches the reference's f64 oracle in
+`outputs/mmh3_ref/crates/mmh3-core/examples/sparse_ref.rs`: at 498 tokens /
+8 heads, routed fraction 0.7480 both sides, worst sample difference 0.002
+(`tests/test_sparse.c` regenerates the case: `./h3_sparse_test gen CASE`,
+`cargo run --release -p mmh3-core --example sparse_ref -- CASE REF`,
+`./h3_sparse_test check CASE REF`). The routed fraction counts key tiles that
+stay exact; the rest merge into the tail. Calibration matters more than the
+kernel: at the reference default `--sparse-tau 1.3` on a real 512x288 canvas
+every query collapses into the tail (0% exact) — the real attention
+distribution is flatter than the synthetic case — and the run is a few
+percent slower than plain dense because pooling buys nothing. At
+`--sparse-tau 0.5` about half the rows hold ~48% exact tiles. `--sparse-start
+N` delays sparsity until fraction N of the schedule, and `H3_SPARSE_STATS=1`
+prints the per-step routed fraction. Treat the route as an experiment lever
+for very large canvases, not a default speedup on this engine.
+
+**Resident server** (`h3 serve -d MODEL_DIR`): loads the model once and answers
+HTTP jobs serially on `127.0.0.1` (default port 8718, `--port N`). Endpoints:
+`GET /v1/status` (loaded, jobs, last output, last error), `POST /v1/generate`
+(a flat JSON object mirroring the CLI flags — `prompt`, `width`, `height`,
+`frames`, `steps`, `seed`, `draft_steps`, `attention`, `lora`, ... — one job
+per request), `POST /v1/unload` (drop the weights now), `POST /v1/load`
+(switch or reload a checkpoint). The DiT prepared state is keyed by
+conditioning shape rather than prompt, so a second job with a different
+prompt skips the ~12 s weight residency and only re-runs the token refiner;
+measured on this machine, job 2 was ~21 s faster than a cold load.
+`--idle-unload SECONDS` (default 300) frees everything after idle time;
+the server prints nothing per request unless `H3_SERVE_DEBUG=1`.
+
+**Native MP4** (`--native-mp4` or `H3_NATIVE_MP4=1`): encodes H.264 + AAC
+with AVAssetWriter/VideoToolbox instead of shelling out to ffmpeg. Any muxer
+failure is reported by string and the run falls back to the ffmpeg writer, so
+the native path cannot hold a finished generation hostage. The two tracks are
+fed through `requestMediaDataWhenReadyOnQueue` because a CLI process has no
+run loop; `H3_MUX_DEBUG=1` prints the writer status transitions.
 
 ### Checkpoint layout and media pipeline
 

@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "h3_superres.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -144,13 +145,50 @@ typedef struct {
      * resamples a latent. Both stay NULL for the single-pass path. */
     const char *dump_latent;
     const char *init_latent;
+    /* Optional post-generation super resolution. Off by default, in which case
+     * no VideoToolbox code runs at all. With H3_SUPERRES_HQ4 the engine writes
+     * one extra 4x MP4 after the main output, from the in-memory decoded frames
+     * plus the generated audio (no re-decode, no audio remux). */
+    h3_superres_mode superres_mode;
+    /* NULL means "not requested"; the CLI derives <stem>_hq4x.mp4. */
+    const char *superres_output;
+    /* H.264 CRF for the extra super-resolved MP4 only (the main output stays
+     * at the engine default of 18). Lower values keep the fine high-frequency
+     * detail HQ 4x generates; 18 quantizes much of it away. */
+    int superres_crf;
+    /* Deliver only the first decoded frame as a still image: skip the audio
+     * decode and the MP4 encode. The engine still runs the smallest trained
+     * 22-frame decoder chunk because the video VAE requires it. */
+    int still;
+    /* Single-pass draft steps (ported from mmh3 --draft-steps). The first N
+     * steps run on a canvas of half the width and height, then the clean
+     * latent is enlarged by the released latent upscaler and the remaining
+     * steps run at full size, re-seeded from the next sigma. Zero keeps the
+     * existing two-pass path, which stays the default. */
+    int draft_steps;
+    /* Latent upscaler checkpoint used to enlarge the draft latent. Only read
+     * when draft_steps > 0. */
+    const char *latent_upscaler_path;
+    /* Block-sparse DiT self-attention: one for Sol-Attn (mmh3 --attention
+     * sol). Zero keeps the exact dense path. */
+    int sparse_attention;
+    /* Fraction of the schedule after which sparse attention starts, in
+     * [0, 1). The first steps stay dense so the layout has settled before
+     * tiles are routed. */
+    float sparse_start;
+    /* Sol-Attn's routing threshold in standard deviations of the pooled
+     * scores, in [0.5, 4]. Higher is sparser; 1.3 is the ComfyUI default and
+     * zero selects it. The method is training-free, so this is the only knob
+     * it has. */
+    float sparse_tau;
 } h3_params;
 
 #define H3_PARAMS_DEFAULT { \
     H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, H3_DEFAULT_FRAMES, H3_DEFAULT_STEPS, \
     UINT64_C(42), NULL, NULL, 1.0f, 0, 0.0f, NULL, NULL, NULL, 0, \
     H3_REFERENCE_IMAGE_MATCH, \
-    1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL \
+    1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, \
+    H3_SUPERRES_OFF, NULL, 18, 0, 0, NULL, 0, 0.0f, 0.0f \
 }
 
 typedef struct {

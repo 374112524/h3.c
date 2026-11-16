@@ -349,6 +349,42 @@ int h3_gpu_conv3d_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       uint32_t kernel_depth, uint32_t kernel_height,
                       uint32_t kernel_width, uint32_t stride_depth,
                       uint32_t stride_height, uint32_t stride_width);
+/* Same convolution with symmetric zero padding on every axis (the latent
+ * upscaler's 3x3x3 residual blocks). */
+int h3_gpu_conv3d_padded_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t pad_depth,
+                      uint32_t pad_height, uint32_t pad_width);
+/* Latent-upscaler group norm + SiLU with whole-clip statistics, one group per
+ * channel group, channels-last [batch, depth, height, width, channels]. */
+int h3_gpu_latent_group_norm_silu_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t channels, uint32_t groups, float epsilon);
+/* Latent-upscaler depthwise temporal convolution: one group per channel,
+ * odd kernel along the depth axis, zero padded. Channels-last
+ * [batch, depth, height, width, channels]; weight is [channels][kernel]. */
+int h3_gpu_depthwise_conv3d_temporal_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t channels, uint32_t kernel);
+/* Latent-upscaler per-frame spatial bilinear 2x enlargement
+ * (align_corners = false, edge clamped), channels-last. */
+int h3_gpu_resize_bilinear2x_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t channels);
 int h3_gpu_vae_encoder_group_norm_silu_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -356,6 +392,62 @@ int h3_gpu_vae_encoder_group_norm_silu_f32(
                       const h3_gpu_tensor *bias, uint32_t batch,
                       uint32_t depth, uint32_t height, uint32_t width,
                       uint32_t channels, uint32_t groups, float epsilon);
+
+/* Sol-Attn, the block-sparse self-attention of mmh3 (see h3_sparse.h). The
+ * sequence is cut into tiles of h3_sparse_block tokens, and a (head, query
+ * tile) row of the routing tables lives at head * tiles + tile.
+ *
+ * The four calls run in order: the pooled per-tile statistics, the key
+ * centering, the routing, and the attention itself. `routes` holds the routed
+ * tile indices per row (storage for the 16-bit values, allocated with
+ * h3_gpu_tensor_new_bf16), `counts` the number of them per row (storage for
+ * uint32, allocated with h3_gpu_tensor_new_f32), and `tails` the pooled
+ * softmax state per row: h3_sparse_head values, then the maximum and the
+ * weight sum. */
+#define H3_SPARSE_BLOCK 64
+#define H3_SPARSE_HEAD 128
+/* The most tiles a routing threadgroup scores in threadgroup memory. */
+#define H3_SPARSE_MAX_TILES 2048
+
+typedef struct {
+    uint32_t tokens;
+    uint32_t heads;
+    uint32_t tiles;
+    uint32_t sink_key_begin;
+    uint32_t sink_key_end;
+    uint32_t sink_query_begin;
+    uint32_t sink_query_end;
+    float tau;
+    float log2_scale;
+} h3_sparse_args;
+
+int h3_gpu_sparse_pool_bf16(h3_gpu *gpu, h3_gpu_tensor *pooled_query,
+                            h3_gpu_tensor *pooled_key,
+                            h3_gpu_tensor *pooled_value,
+                            const h3_gpu_tensor *query,
+                            const h3_gpu_tensor *key,
+                            const h3_gpu_tensor *value,
+                            const h3_sparse_args *args);
+int h3_gpu_sparse_center_keys_f32(h3_gpu *gpu, h3_gpu_tensor *pooled_key,
+                                  h3_gpu_tensor *key_mean,
+                                  h3_gpu_tensor *key_variance,
+                                  const h3_sparse_args *args);
+int h3_gpu_sol_route_f32(h3_gpu *gpu, h3_gpu_tensor *routes,
+                         h3_gpu_tensor *counts, h3_gpu_tensor *tails,
+                         const h3_gpu_tensor *pooled_query,
+                         const h3_gpu_tensor *pooled_key,
+                         const h3_gpu_tensor *pooled_value,
+                         const h3_gpu_tensor *key_variance,
+                         const h3_sparse_args *args);
+int h3_gpu_sparse_attention_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                                 const h3_gpu_tensor *query,
+                                 const h3_gpu_tensor *key,
+                                 const h3_gpu_tensor *value,
+                                 const h3_gpu_tensor *routes,
+                                 const h3_gpu_tensor *counts,
+                                 const h3_gpu_tensor *tails,
+                                 const h3_gpu_tensor *key_mean,
+                                 const h3_sparse_args *args);
 
 /* Portable BF16 storage path. Arithmetic accumulates in F32 and rounds at
  * operation boundaries, matching the released checkpoint's compute dtype. */

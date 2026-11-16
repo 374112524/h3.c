@@ -185,6 +185,161 @@ kernel void h3_silu_f32(device const float *input [[buffer(0)]],
     output[gid] = value / (1.0f + exp(-value));
 }
 
+/* Latent-upscaler group norm + SiLU. Unlike the VAE encoder's per-plane norm,
+ * the upscaler takes the statistics of the whole clip: one threadgroup per
+ * channel group, over every frame. Activations are channels-last. */
+struct latent_norm_args {
+    uint32_t depth;
+    uint32_t height;
+    uint32_t width;
+    uint32_t channels;
+    uint32_t groups;
+    float epsilon;
+};
+
+kernel void h3_latent_group_norm_silu_f32(
+                        device const float *input [[buffer(0)]],
+                        device const float *weight [[buffer(1)]],
+                        device const float *bias [[buffer(2)]],
+                        device float *output [[buffer(3)]],
+                        constant latent_norm_args &args [[buffer(4)]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint width [[threads_per_threadgroup]]) {
+    if (group >= args.groups) return;
+    uint span = args.channels / args.groups;
+    uint64_t pixels = (uint64_t)args.depth * args.height * args.width;
+    uint64_t elements = pixels * span;
+    uint channel_base = group * span;
+    threadgroup float reductions[256];
+    float local = 0.0f;
+    for (uint64_t index = tid; index < elements; index += width) {
+        uint64_t pixel = index / span;
+        uint channel = channel_base + index % span;
+        local += input[pixel * args.channels + channel];
+    }
+    reductions[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = width / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = reductions[0] / float(elements);
+    local = 0.0f;
+    for (uint64_t index = tid; index < elements; index += width) {
+        uint64_t pixel = index / span;
+        uint channel = channel_base + index % span;
+        float centered = input[pixel * args.channels + channel] - mean;
+        local = fma(centered, centered, local);
+    }
+    reductions[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = width / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(elements) + args.epsilon);
+    for (uint64_t index = tid; index < elements; index += width) {
+        uint64_t pixel = index / span;
+        uint channel = channel_base + index % span;
+        uint64_t offset = pixel * args.channels + channel;
+        float value = (input[offset] - mean) * inverse * weight[channel] +
+                      bias[channel];
+        output[offset] = value / (1.0f + exp(-value));
+    }
+}
+
+/* Latent-upscaler depthwise temporal convolution. Tensors are channels-last
+ * [batch, depth, height, width, channels]; each channel has its own odd-length
+ * kernel along the depth axis and the clip is zero padded in time. */
+struct latent_temporal_conv_args {
+    uint32_t depth;
+    uint32_t height;
+    uint32_t width;
+    uint32_t channels;
+    uint32_t taps;
+    uint32_t pad;
+};
+
+kernel void h3_depthwise_conv3d_temporal_f32(
+                        device const float *input [[buffer(0)]],
+                        device const float *weight [[buffer(1)]],
+                        device const float *bias [[buffer(2)]],
+                        device float *output [[buffer(3)]],
+                        constant latent_temporal_conv_args &args [[buffer(4)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint channels = args.channels;
+    uint64_t spatial = (uint64_t)args.height * args.width;
+    uint64_t total = (uint64_t)args.depth * spatial * channels;
+    if (gid >= total) return;
+    uint channel = gid % channels;
+    uint64_t pixel = gid / channels;
+    uint frame = pixel / spatial;
+    float sum = bias[channel];
+    for (uint tap = 0; tap < args.taps; tap++) {
+        int source = (int)frame + (int)tap - (int)args.pad;
+        if (source < 0 || source >= (int)args.depth) continue;
+        uint64_t offset = ((uint64_t)source * spatial + pixel % spatial) *
+                          channels + channel;
+        sum = fma(weight[channel * args.taps + tap], input[offset], sum);
+    }
+    output[gid] = sum;
+}
+
+/* Latent-upscaler enlargement: per-frame spatial bilinear 2x with
+ * align_corners = false and edge clamping, channels-last. */
+struct latent_resize_args {
+    uint32_t depth;
+    uint32_t height;
+    uint32_t width;
+    uint32_t out_height;
+    uint32_t out_width;
+    uint32_t channels;
+};
+
+kernel void h3_latent_resize_bilinear2x_f32(
+                        device const float *input [[buffer(0)]],
+                        device float *output [[buffer(1)]],
+                        constant latent_resize_args &args [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint channels = args.channels;
+    uint64_t out_plane = (uint64_t)args.out_height * args.out_width;
+    uint64_t total = (uint64_t)args.depth * out_plane * channels;
+    if (gid >= total) return;
+    uint channel = gid % channels;
+    uint64_t pixel = gid / channels;
+    uint frame = pixel / out_plane;
+    uint spatial = pixel % out_plane;
+    uint row = spatial / args.out_width;
+    uint column = spatial % args.out_width;
+    /* source = (destination + 0.5) * (in / out) - 0.5, out = 2 in. */
+    float source_y = (float(row) + 0.5f) * 0.5f - 0.5f;
+    float source_x = (float(column) + 0.5f) * 0.5f - 0.5f;
+    int y0 = (int)floor(source_y);
+    int x0 = (int)floor(source_x);
+    float wy = source_y - (float)y0;
+    float wx = source_x - (float)x0;
+    int y1 = y0 + 1, x1 = x0 + 1;
+    y0 = clamp(y0, 0, (int)args.height - 1);
+    y1 = clamp(y1, 0, (int)args.height - 1);
+    x0 = clamp(x0, 0, (int)args.width - 1);
+    x1 = clamp(x1, 0, (int)args.width - 1);
+    uint64_t plane = (uint64_t)args.height * args.width;
+    uint64_t base = (uint64_t)frame * plane * channels;
+    float top_left = input[base + ((uint64_t)y0 * args.width + x0) * channels +
+                           channel];
+    float top_right = input[base + ((uint64_t)y0 * args.width + x1) * channels +
+                            channel];
+    float bottom_left = input[base + ((uint64_t)y1 * args.width + x0) *
+                              channels + channel];
+    float bottom_right = input[base + ((uint64_t)y1 * args.width + x1) *
+                               channels + channel];
+    float top = top_left + (top_right - top_left) * wx;
+    float bottom = bottom_left + (bottom_right - bottom_left) * wx;
+    output[gid] = top + (bottom - top) * wy;
+}
+
+
 /* Merge a low-rank LoRA update into a BF16 weight matrix in one pass.
  * The down matrix holds the scattered up-projection rows [rows, rank] and
  * the up matrix holds the transposed down-projection [columns, rank]. The
@@ -4650,3 +4805,491 @@ kernel void h3_diff_norm2_f32(device const float *current [[buffer(0)]],
     if (tid == 0) partials[gid] = sums[0];
 }
 
+
+/* --- Latent upscaler (LBH-123-AI 3D CNN) -------------------------------- */
+
+struct h3_upscaler_norm_args {
+    uint batch;
+    uint depth;
+    uint height;
+    uint width;
+    uint channels;
+    uint groups;
+    float epsilon;
+};
+
+/* GroupNorm over the whole clip (all frames share one mean/variance) followed
+ * by SiLU. The released upscaler normalizes the clip, not each frame, so this
+ * cannot reuse the per-frame VAE encoder norm. */
+kernel void h3_upscaler_group_norm_silu_f32(
+                            device const float *input [[buffer(0)]],
+                            device const float *weight [[buffer(1)]],
+                            device const float *bias [[buffer(2)]],
+                            device float *output [[buffer(3)]],
+                            constant h3_upscaler_norm_args &args [[buffer(4)]],
+                            uint3 group [[threadgroup_position_in_grid]],
+                            uint3 thread_position [[thread_position_in_threadgroup]],
+                            uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    if (row >= args.batch * args.groups) return;
+    uint channels_per_group = args.channels / args.groups;
+    uint group_index = row % args.groups;
+    uint batch_index = row / args.groups;
+    uint plane = args.height * args.width;
+    uint frame_values = plane * args.channels;
+    uint group_values = plane * channels_per_group;
+    uint elements = args.depth * group_values;
+    size_t base = (size_t)batch_index * args.depth * frame_values;
+    threadgroup float reductions[256];
+    float local = 0.0f;
+    for (uint index = tid; index < elements; index += threadgroup_size.x) {
+        uint time = index / group_values;
+        uint inner = index % group_values;
+        uint spatial = inner / channels_per_group;
+        uint channel = group_index * channels_per_group +
+                       inner % channels_per_group;
+        local += input[base + (size_t)time * frame_values +
+                       (size_t)spatial * args.channels + channel];
+    }
+    reductions[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threadgroup_size.x / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = reductions[0] / float(elements);
+    local = 0.0f;
+    for (uint index = tid; index < elements; index += threadgroup_size.x) {
+        uint time = index / group_values;
+        uint inner = index % group_values;
+        uint spatial = inner / channels_per_group;
+        uint channel = group_index * channels_per_group +
+                       inner % channels_per_group;
+        size_t source = base + (size_t)time * frame_values +
+                        (size_t)spatial * args.channels + channel;
+        float centered = input[source] - mean;
+        local = fma(centered, centered, local);
+    }
+    reductions[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threadgroup_size.x / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(elements) + args.epsilon);
+    for (uint index = tid; index < elements; index += threadgroup_size.x) {
+        uint time = index / group_values;
+        uint inner = index % group_values;
+        uint spatial = inner / channels_per_group;
+        uint channel = group_index * channels_per_group +
+                       inner % channels_per_group;
+        size_t destination = base + (size_t)time * frame_values +
+                             (size_t)spatial * args.channels + channel;
+        float value = (input[destination] - mean) * inverse * weight[channel] +
+                      bias[channel];
+        output[destination] = value / (1.0f + exp(-value));
+    }
+}
+
+struct h3_upscaler_temporal_args {
+    uint frames;
+    uint pixels;
+    uint channels;
+    uint ksize;   /* 原字段名 kernel 是 Metal 保留字，整份文件会编译不过 */
+};
+
+/* Depthwise convolution along time with zeros past either end:
+ * y[t,p,c] = b[c] + sum_k w[c,k] * x[t + k - kernel/2, p, c]. */
+kernel void h3_upscaler_temporal_f32(
+                            device const float *input [[buffer(0)]],
+                            device const float *weight [[buffer(1)]],
+                            device const float *bias [[buffer(2)]],
+                            device float *output [[buffer(3)]],
+                            constant h3_upscaler_temporal_args &args [[buffer(4)]],
+                            uint index [[thread_position_in_grid]]) {
+    uint frame_values = args.pixels * args.channels;
+    if (index >= args.frames * frame_values) return;
+    uint channel = index % args.channels;
+    uint inner = index % frame_values;
+    int frame = int(index / frame_values);
+    int frames = int(args.frames);
+    float sum = bias[channel];
+    for (uint tap = 0; tap < args.ksize; tap++) {
+        int source = frame + int(tap) - int(args.ksize / 2);
+        if (source >= 0 && source < frames)
+            sum = fma(weight[channel * args.ksize + tap],
+                      input[(size_t)source * frame_values + inner], sum);
+    }
+    output[index] = sum;
+}
+
+struct h3_upscaler_resize_args {
+    uint frames;
+    uint height;
+    uint width;
+    uint channels;
+    uint output_height;
+    uint output_width;
+};
+
+/* Bilinear resize of every frame with pixel centers aligned as
+ * align_corners=False aligns them, edges clamped. */
+kernel void h3_upscaler_resize_f32(
+                            device const float *input [[buffer(0)]],
+                            device float *output [[buffer(1)]],
+                            constant h3_upscaler_resize_args &args [[buffer(2)]],
+                            uint index [[thread_position_in_grid]]) {
+    uint output_values = args.frames * args.output_height * args.output_width *
+                         args.channels;
+    if (index >= output_values) return;
+    uint channel = index % args.channels;
+    uint pixel = index / args.channels;
+    uint column = pixel % args.output_width;
+    uint row = pixel / args.output_width % args.output_height;
+    uint frame = pixel / (args.output_width * args.output_height);
+    float sy = max((float(row) + 0.5f) * float(args.height) /
+                   float(args.output_height) - 0.5f, 0.0f);
+    float sx = max((float(column) + 0.5f) * float(args.width) /
+                   float(args.output_width) - 0.5f, 0.0f);
+    uint top = min(uint(sy), args.height - 1);
+    uint bottom = min(top + 1, args.height - 1);
+    uint left = min(uint(sx), args.width - 1);
+    uint right = min(left + 1, args.width - 1);
+    float down = sy - float(top);
+    float across = sx - float(left);
+    size_t plane = (size_t)frame * args.height * args.width * args.channels +
+                   channel;
+    size_t stride = args.channels;
+    float upper = input[plane + (size_t)(top * args.width + left) * stride] *
+                      (1.0f - across) +
+                  input[plane + (size_t)(top * args.width + right) * stride] *
+                      across;
+    float lower = input[plane + (size_t)(bottom * args.width + left) * stride] *
+                      (1.0f - across) +
+                  input[plane + (size_t)(bottom * args.width + right) * stride] *
+                      across;
+    output[index] = upper * (1.0f - down) + lower * down;
+}
+
+/* Sol-Attn, the training-free block-sparse attention mmh3 runs when a
+ * sequence is long (arXiv 2607.24027), over the DiT's heads of 128.
+ *
+ * The sequence is cut into tiles of 64 consecutive tokens, and each query tile
+ * attends token by token only the tiles it routes: its neighbours, the
+ * conditioning prefix, and every tile whose pooled score clears tau standard
+ * deviations of the query tile's pooled score distribution. The tiles it skips
+ * still contribute one pooled term each, the mean key scored against the query
+ * tile's mean key and carrying the summed values, weighted by the tile's
+ * length, so the softmax covers the whole sequence at a fraction of the work.
+ *
+ * 1. h3_sparse_pool_bf16: per head and tile, the mean query, the mean key and
+ *    the summed value.
+ * 2. h3_sparse_center_keys_f32: per head, the mean and variance of the tile
+ *    keys, which are then centered, so the pooled scores of unrelated tiles
+ *    stay near zero.
+ * 3. h3_sol_route_f32: per head and query tile, the pooled scores, the routed
+ *    tiles in ascending order, and the merged softmax state of every skipped
+ *    tile: its maximum, its weight sum and its weighted value sum.
+ * 4. h3_sparse_attention_bf16: attention over the routed tiles, merged with
+ *    the pooled tail.
+ *
+ * A (head, query tile) row lives at head * tiles + tile. The tail of a row
+ * holds 128 values, then its maximum and its weight sum. `starts` and
+ * `lengths` are implicit: Sol-Attn tiles are exactly 64 tokens from a multiple
+ * of 64, and only the last one can be shorter.
+ */
+constant constexpr uint h3_sparse_head = 128;
+constant constexpr uint h3_sparse_block = 64;
+/* Tiles a routing threadgroup scores in threadgroup memory. 2048 tiles are
+ * 131072 tokens, far past the longest sequence the DiT runs. */
+constant constexpr uint h3_sparse_max_tiles = 2048;
+constant constexpr uint h3_sparse_tail = h3_sparse_head + 2;
+
+struct h3_sparse_args {
+    uint32_t tokens;
+    uint32_t heads;
+    uint32_t tiles;
+    /* Key tiles every query attends exactly: the text and audio prefix. */
+    uint32_t sink_key_begin;
+    uint32_t sink_key_end;
+    /* Query tiles that attend every key exactly: the audio rows. */
+    uint32_t sink_query_begin;
+    uint32_t sink_query_end;
+    float tau;
+    float log2_scale;
+};
+
+inline float h3_sparse_tile_length(uint32_t tokens, uint tile) {
+    return float(min(h3_sparse_block, tokens - tile * h3_sparse_block));
+}
+
+inline float h3_sparse_load(device const ushort *values, uint64_t index) {
+    return h3_bf16_to_f32(values[index]);
+}
+
+/* The sum or the maximum over a threadgroup of eight SIMD groups, which every
+ * thread gets. */
+template <bool MAXIMUM>
+inline float h3_sparse_reduce(float value, threadgroup float *scratch,
+                              uint simd, uint lane) {
+    value = MAXIMUM ? simd_max(value) : simd_sum(value);
+    if (lane == 0) scratch[simd] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float result = scratch[0];
+    for (uint i = 1; i < 8; i++)
+        result = MAXIMUM ? max(result, scratch[i]) : result + scratch[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}
+
+/* Two heads a threadgroup, a thread a dimension. */
+kernel void h3_sparse_pool_bf16(device const ushort *query [[buffer(0)]],
+                                device const ushort *key [[buffer(1)]],
+                                device const ushort *value [[buffer(2)]],
+                                device float *pooled_query [[buffer(3)]],
+                                device float *pooled_key [[buffer(4)]],
+                                device float *pooled_value [[buffer(5)]],
+                                constant h3_sparse_args &args [[buffer(6)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    const uint tiles = args.tiles, heads = args.heads;
+    const uint tile = group % tiles;
+    const uint head = group / tiles * 2 + tid / h3_sparse_head;
+    const uint d = tid % h3_sparse_head;
+    if (head >= heads) return;
+    const uint start = tile * h3_sparse_block;
+    const uint rows = min(h3_sparse_block, args.tokens - start);
+    float queries = 0.0f, keys = 0.0f, values = 0.0f;
+    for (uint r = 0; r < rows; r++) {
+        const uint64_t at =
+            ((uint64_t)(start + r) * heads + head) * h3_sparse_head + d;
+        queries += h3_sparse_load(query, at);
+        keys += h3_sparse_load(key, at);
+        values += h3_sparse_load(value, at);
+    }
+    const uint64_t out = ((uint64_t)head * tiles + tile) * h3_sparse_head + d;
+    pooled_query[out] = queries / float(rows);
+    pooled_key[out] = keys / float(rows);
+    pooled_value[out] = values;
+}
+
+kernel void h3_sparse_center_keys_f32(
+                                device float *pooled_key [[buffer(0)]],
+                                device float *key_mean [[buffer(1)]],
+                                device float *key_variance [[buffer(2)]],
+                                constant h3_sparse_args &args [[buffer(3)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    const uint tiles = args.tiles, heads = args.heads;
+    const uint head = group * 2 + tid / h3_sparse_head;
+    const uint d = tid % h3_sparse_head;
+    if (head >= heads) return;
+    device float *keys = pooled_key + (uint64_t)head * tiles * h3_sparse_head + d;
+    float sum = 0.0f;
+    for (uint t = 0; t < tiles; t++)
+        sum += keys[(uint64_t)t * h3_sparse_head];
+    const float mean = sum / float(tiles);
+    float squares = 0.0f;
+    for (uint t = 0; t < tiles; t++) {
+        const float centered = keys[(uint64_t)t * h3_sparse_head] - mean;
+        keys[(uint64_t)t * h3_sparse_head] = centered;
+        squares = fma(centered, centered, squares);
+    }
+    key_mean[head * h3_sparse_head + d] = mean;
+    key_variance[head * h3_sparse_head + d] = squares / float(tiles);
+}
+
+/* scores[t] = (query . pooled[t]) * scale for every tile, a SIMD group a
+ * tile at a time. */
+inline void h3_sparse_pooled_scores(threadgroup const float *query,
+                                    device const float *pooled, uint tiles,
+                                    float scale, threadgroup float *scores,
+                                    uint simd, uint lane) {
+    for (uint t = simd; t < tiles; t += 8) {
+        device const float *row = pooled + (uint64_t)t * h3_sparse_head;
+        float partial = 0.0f;
+        for (uint c = 0; c < h3_sparse_head; c += 32)
+            partial += query[lane + c] * row[lane + c];
+        const float score = simd_sum(partial) * scale;
+        if (lane == 0) scores[t] = score;
+    }
+}
+
+/* sum(weights[t] * values[t]) for this thread's dimension, the two halves of
+ * the threadgroup taking every other tile. The first half answers. */
+inline float h3_sparse_weighted_values(threadgroup const float *weights,
+                                       device const float *values, uint tiles,
+                                       threadgroup float *halves, uint tid) {
+    const uint d = tid % h3_sparse_head;
+    float sum = 0.0f;
+    for (uint t = tid / h3_sparse_head; t < tiles; t += 2)
+        sum = fma(weights[t], values[(uint64_t)t * h3_sparse_head + d], sum);
+    if (tid >= h3_sparse_head) halves[d] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sum + halves[d];
+}
+
+/* A threadgroup a query tile of one head. The scores are in log2 units. */
+kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
+                             device const float *pooled_key [[buffer(1)]],
+                             device const float *pooled_value [[buffer(2)]],
+                             device const float *key_variance [[buffer(3)]],
+                             device ushort *routes [[buffer(4)]],
+                             device float *counts [[buffer(5)]],
+                             device float *tails [[buffer(6)]],
+                             constant h3_sparse_args &args [[buffer(7)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_position_in_threadgroup]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[h3_sparse_max_tiles];
+    threadgroup uchar exact[h3_sparse_max_tiles];
+    threadgroup float centroid[h3_sparse_head], halves[h3_sparse_head];
+    threadgroup float scratch[8];
+    const uint tiles = args.tiles;
+    const float tau = args.tau, log2_scale = args.log2_scale;
+    const uint query = group % tiles, head = group / tiles, row = group;
+    const bool dense_query =
+        query >= args.sink_query_begin && query < args.sink_query_end;
+
+    float spread = 0.0f;
+    if (tid < h3_sparse_head) {
+        const float c = pooled_query[(uint64_t)row * h3_sparse_head + tid];
+        centroid[tid] = c;
+        spread = c * c * key_variance[head * h3_sparse_head + tid];
+    }
+    spread = h3_sparse_reduce<false>(spread, scratch, simd, lane);
+    const float threshold = tau * sqrt(spread * log2_scale * log2_scale + 1e-6f);
+    h3_sparse_pooled_scores(centroid,
+                            pooled_key + (uint64_t)head * tiles * h3_sparse_head,
+                            tiles, log2_scale, scores, simd, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float maximum = -FLT_MAX;
+    for (uint t = tid; t < tiles; t += 256) {
+        const bool flag = dense_query || scores[t] > threshold ||
+                          max(query, t) - min(query, t) <= 1 ||
+                          (t >= args.sink_key_begin && t < args.sink_key_end);
+        exact[t] = flag ? 1 : 0;
+        if (!flag) maximum = max(maximum, scores[t]);
+    }
+    maximum = h3_sparse_reduce<true>(maximum, scratch, simd, lane);
+    float sum = 0.0f;
+    for (uint t = tid; t < tiles; t += 256) {
+        const float weight = exact[t] ? 0.0f : exp2(scores[t] - maximum);
+        scores[t] = weight;
+        sum = fma(weight, h3_sparse_tile_length(args.tokens, t), sum);
+    }
+    sum = h3_sparse_reduce<false>(sum, scratch, simd, lane);
+
+    const float tail = h3_sparse_weighted_values(
+        scores, pooled_value + (uint64_t)head * tiles * h3_sparse_head, tiles,
+        halves, tid);
+    device float *out = tails + (uint64_t)row * h3_sparse_tail;
+    if (tid < h3_sparse_head) out[tid] = tail;
+    if (tid == 0) {
+        out[h3_sparse_head] = maximum;
+        out[h3_sparse_head + 1] = sum;
+    }
+
+    if (simd == 0) {
+        device ushort *route = routes + (uint64_t)row * tiles;
+        uint count = 0;
+        for (uint first = 0; first < tiles; first += 32) {
+            const uint t = first + lane;
+            const uint flag = t < tiles && exact[t];
+            const uint before = simd_prefix_exclusive_sum(flag);
+            if (flag) route[count + before] = ushort(t);
+            count += simd_sum(flag);
+        }
+        if (lane == 0) counts[row] = float(count);
+    }
+}
+
+/* Attention over the routed tiles, merged with the tail. Eight queries of one
+ * tile share each key tile, a SIMD group a query. */
+kernel void h3_sparse_attention_bf16(
+                        device const ushort *query [[buffer(0)]],
+                        device const ushort *key [[buffer(1)]],
+                        device const ushort *value [[buffer(2)]],
+                        device ushort *output [[buffer(3)]],
+                        device const ushort *routes [[buffer(4)]],
+                        device const float *counts [[buffer(5)]],
+                        device const float *tails [[buffer(6)]],
+                        device const float *key_mean [[buffer(7)]],
+                        constant h3_sparse_args &args [[buffer(8)]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint TILE = 16, D = h3_sparse_head, PARTS = D / 32;
+    threadgroup float keys[TILE * D], values[TILE * D];
+    const uint tiles = args.tiles, heads = args.heads;
+    const float scale_log2 = args.log2_scale;
+    const uint head = group / (tiles * 8), tile = group / 8 % tiles;
+    const uint row = head * tiles + tile;
+    const uint r = group % 8 * 8 + simd;
+    const uint token = tile * h3_sparse_block + r;
+    const bool live = token < args.tokens && r < h3_sparse_block;
+
+    float queries[PARTS], acc[PARTS], offset = 0.0f;
+    for (uint c = 0; c < PARTS; c++) {
+        queries[c] = live ? h3_sparse_load(
+            query, ((uint64_t)token * heads + head) * D + lane + c * 32) : 0.0f;
+        acc[c] = 0.0f;
+        offset = fma(queries[c], key_mean[head * D + lane + c * 32], offset);
+    }
+    /* The pooled keys are centered, so every exact score carries the same
+     * correction: the query against the mean key. */
+    offset = simd_sum(offset) * scale_log2;
+
+    float maximum = -INFINITY, total = 0.0f;
+    device const ushort *route = routes + (uint64_t)row * tiles;
+    for (uint entry = 0; entry < uint(counts[row]); entry++) {
+        const uint first = route[entry] * h3_sparse_block;
+        const uint rows = uint(h3_sparse_tile_length(args.tokens, route[entry]));
+        for (uint base = 0; base < rows; base += TILE) {
+            const uint length = min(TILE, rows - base);
+            for (uint i = tid; i < length * D; i += 256) {
+                const uint64_t at =
+                    ((uint64_t)(first + base + i / D) * heads + head) * D +
+                    i % D;
+                keys[i] = h3_sparse_load(key, at);
+                values[i] = h3_sparse_load(value, at);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live) {
+                for (uint t = 0; t < length; t++) {
+                    float dot = 0.0f;
+                    for (uint c = 0; c < PARTS; c++)
+                        dot = fma(queries[c], keys[t * D + lane + c * 32], dot);
+                    const float score = simd_sum(dot) * scale_log2 - offset;
+                    const float next = max(maximum, score);
+                    const float correction = exp2(maximum - next);
+                    const float probability = exp2(score - next);
+                    for (uint c = 0; c < PARTS; c++)
+                        acc[c] = fma(acc[c], correction,
+                                     probability * values[t * D + lane + c * 32]);
+                    total = fma(total, correction, probability);
+                    maximum = next;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (!live) return;
+
+    device const float *tail = tails + (uint64_t)row * h3_sparse_tail;
+    for (uint c = 0; c < PARTS; c++) {
+        const uint d = lane + c * 32;
+        const uint64_t at = ((uint64_t)token * heads + head) * D + d;
+        const float merged = max(maximum, tail[D]);
+        const float routed = exp2(maximum - merged);
+        const float pooled = exp2(tail[D] - merged);
+        const float denominator = total * routed + tail[D + 1] * pooled;
+        const float result = denominator > 0.0f
+            ? (acc[c] * routed + tail[d] * pooled) / denominator : 0.0f;
+        output[at] = h3_f32_to_bf16(result);
+    }
+}

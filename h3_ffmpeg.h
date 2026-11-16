@@ -46,4 +46,12 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
                                  int channels, int sample_rate,
                                  char *error, size_t error_size);
 
+/* Same, with an explicit H.264 CRF (0..51); out-of-range values fall back to
+ * the default 18. Used by the optional super-resolved output. */
+int h3_ffmpeg_write_av_rgb24_f32_crf(const char *path, const uint8_t *frames,
+                                     int frame_count, int width, int height,
+                                     int fps, const float *pcm, int samples,
+                                     int channels, int sample_rate, int crf,
+                                     char *error, size_t error_size);
+
 #endif

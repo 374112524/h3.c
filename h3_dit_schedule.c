@@ -24,6 +24,9 @@ struct h3_dit_schedule {
     uint32_t *audio_condition_rows;
     h3_gpu_tensor *blocks[H3_DIT_BLOCKS];
     h3_gpu_tensor *final;
+    /* A slice of another schedule's tables: it owns its row maps only, and the
+     * tables belong to `owner`, which is the schedule it was cut from. */
+    h3_dit_schedule *owner;
 };
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
@@ -492,14 +495,69 @@ failed:
 
 void h3_dit_schedule_free(h3_dit_schedule *schedule) {
     if (!schedule) return;
-    for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
-        h3_gpu_tensor_free(schedule->blocks[block]);
-    h3_gpu_tensor_free(schedule->final);
+    if (!schedule->owner) {
+        for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
+            h3_gpu_tensor_free(schedule->blocks[block]);
+        h3_gpu_tensor_free(schedule->final);
+    }
     free(schedule->video_rows);
     free(schedule->audio_rows);
     free(schedule->visual_condition_rows);
     free(schedule->audio_condition_rows);
     free(schedule);
+}
+
+/* The steps `[first, first + steps)` of `source`, over the same tables. A
+ * draft run's two passes want slices of one grid — the half canvas takes the
+ * head, the full canvas the tail — and materializing the tables twice is the
+ * expensive half of preparing a transformer, so the second pass shares them.
+ * The tables hold a row per step of the whole grid, which is why a slice only
+ * has to point its row maps at the absolute rows. */
+h3_dit_schedule *h3_dit_schedule_slice(h3_dit_schedule *source, int first,
+                                       int steps) {
+    if (!source || first < 0 || steps < 1) return NULL;
+    h3_dit_schedule *owner = source->owner ? source->owner : source;
+    if (first > owner->steps || steps > owner->steps - first) return NULL;
+    h3_dit_schedule *slice = calloc(1, sizeof(*slice));
+    if (!slice) return NULL;
+    slice->gpu = owner->gpu;
+    slice->steps = steps;
+    /* The tables span the owner's grid, and nothing sizes buffers from a
+     * slice's time_rows. */
+    slice->time_rows = owner->time_rows;
+    slice->owner = owner;
+    slice->video_rows = malloc((size_t)steps * sizeof(*slice->video_rows));
+    slice->audio_rows = malloc((size_t)steps * sizeof(*slice->audio_rows));
+    if (owner->visual_condition_rows)
+        slice->visual_condition_rows = malloc(
+            (size_t)steps * sizeof(*slice->visual_condition_rows));
+    if (owner->audio_condition_rows)
+        slice->audio_condition_rows = malloc(
+            (size_t)steps * sizeof(*slice->audio_condition_rows));
+    if (!slice->video_rows || !slice->audio_rows ||
+        (owner->visual_condition_rows && !slice->visual_condition_rows) ||
+        (owner->audio_condition_rows && !slice->audio_condition_rows)) {
+        free(slice->video_rows);
+        free(slice->audio_rows);
+        free(slice->visual_condition_rows);
+        free(slice->audio_condition_rows);
+        free(slice);
+        return NULL;
+    }
+    for (int index = 0; index < steps; index++) {
+        slice->video_rows[index] = owner->video_rows[first + index];
+        slice->audio_rows[index] = owner->audio_rows[first + index];
+        if (slice->visual_condition_rows)
+            slice->visual_condition_rows[index] =
+                owner->visual_condition_rows[first + index];
+        if (slice->audio_condition_rows)
+            slice->audio_condition_rows[index] =
+                owner->audio_condition_rows[first + index];
+    }
+    for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
+        slice->blocks[block] = owner->blocks[block];
+    slice->final = owner->final;
+    return slice;
 }
 
 int h3_dit_schedule_steps(const h3_dit_schedule *schedule) {
@@ -574,6 +632,8 @@ double h3_dit_schedule_gate_score(const h3_dit_schedule *schedule,
 void h3_dit_schedule_prune(h3_dit_schedule *schedule,
                            const uint8_t *active_blocks, size_t count) {
     if (!schedule || !active_blocks || count != H3_DIT_BLOCKS) return;
+    /* The tables of a slice belong to the schedule it was cut from. */
+    if (schedule->owner) return;
     for (unsigned block = 0; block < H3_DIT_BLOCKS; block++) {
         if (active_blocks[block]) continue;
         h3_gpu_tensor_free(schedule->blocks[block]);
