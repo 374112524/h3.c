@@ -86,6 +86,7 @@ static void free_tensor(h3_gpu_tensor **tensor) {
 static int prepare_rows(h3_dit_schedule *schedule,
                         const h3_sigma_schedule *sigmas,
                         int visual_condition, int audio_condition,
+                        float cond_aug,
                         float **features_out, char *error,
                         size_t error_size) {
     schedule->steps = sigmas->steps;
@@ -127,8 +128,11 @@ static int prepare_rows(h3_dit_schedule *schedule,
     for (int step = 0; step < sigmas->steps; step++) {
         float video = 1.0f - sigmas->video[step];
         float audio = 1.0f - sigmas->audio[step];
+        /* ComfyUI pins the visual condition row to max(t_video, vis_aug).
+         * Parametrizing the pin keeps cond_aug's two effects consistent:
+         * mixing the latent and labelling its timestep use the same aug. */
         if (visual_condition)
-            schedule->visual_condition_rows[step] = video >= 0.999f ?
+            schedule->visual_condition_rows[step] = video >= cond_aug ?
                 schedule->video_rows[step] : visual_condition_row;
         if (audio_condition)
             schedule->audio_condition_rows[step] = audio >= 1.0f ?
@@ -151,7 +155,7 @@ static int prepare_rows(h3_dit_schedule *schedule,
         times[schedule->video_rows[step]] = 1.0f - sigmas->video[step];
         times[schedule->audio_rows[step]] = 1.0f - sigmas->audio[step];
     }
-    if (visual_condition) times[visual_condition_row] = 0.999f;
+    if (visual_condition) times[visual_condition_row] = cond_aug;
     if (audio_condition) times[audio_condition_row] = 1.0f;
     for (uint32_t row = 0; row < count; row++) {
         for (uint32_t index = 0; index < TIME_INPUT / 2; index++) {
@@ -363,7 +367,7 @@ static int adaln_variant_append(char *variant, size_t capacity, size_t *length,
 h3_dit_schedule *h3_dit_schedule_precompute(
     const h3_weight_store *weights, h3_gpu *gpu,
     const h3_sigma_schedule *sigmas, int visual_condition,
-    int audio_condition,
+    int audio_condition, float cond_aug,
     h3_dit_schedule_progress progress, void *progress_opaque,
     char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
@@ -380,18 +384,25 @@ h3_dit_schedule *h3_dit_schedule_precompute(
     schedule->gpu = gpu;
     float *features = NULL;
     if (!prepare_rows(schedule, sigmas, visual_condition, audio_condition,
-                      &features, error, error_size)) goto failed;
+                      cond_aug, &features, error, error_size)) goto failed;
     char cache_variant[256], cache_dir[512], cache_path[608];
     snprintf(cache_variant, sizeof(cache_variant),
-             "adaln|steps=%d|video=%.6g|audio=%.6g|rows=%u|vc=%d|ac=%d",
+             "adaln|steps=%d|video=%.6g|audio=%.6g|rows=%u|vc=%d|ac=%d|vaug=%.6g",
              sigmas->steps, sigmas->video_shift, sigmas->audio_shift,
-             schedule->time_rows, visual_condition, audio_condition);
+             schedule->time_rows, visual_condition, audio_condition,
+             (double)cond_aug);
     /* A knot grid or a frozen audio stream changes the timestep rows at the
      * same step count, so both belong in the key. Runs without either keep the
      * released variant string. Appending must never truncate: a collided
-     * variant would restore tables built for a different schedule. */
-    const char *frozen = getenv("H3_AUDIO_FROZEN");
-    if (frozen && !strcmp(frozen, "0")) frozen = NULL;
+     * variant would restore tables built for a different schedule.
+     *
+     * Read the freeze from the grid, not from H3_AUDIO_FROZEN: pass 2 now
+     * freezes by default with no env var set, so a raw env read would key a
+     * frozen tail identically to a live first pass and reuse its tables. A
+     * frozen grid has audio[0] == 0 (the caller zeroes every step); a live one
+     * starts above zero. This also covers draft/tail slices, whose audio
+     * array is copied from the same frozen grid. */
+    const char *frozen = sigmas->audio[0] == 0.0f ? "1" : NULL;
     size_t variant_length = strlen(cache_variant);
     int variant_complete =
         adaln_variant_append(cache_variant, sizeof(cache_variant),

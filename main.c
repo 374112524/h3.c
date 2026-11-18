@@ -50,7 +50,8 @@ static void usage(const char *program) {
         "                         externally), and pair with a --knots grid\n"
         "                         starting below 1000\n"
         "      --oversize         Allow a canvas beyond the released 768p ceiling\n"
-        "      --audio-frozen     Pass 2: keep the saved audio instead of redenoising it\n"
+        "      --audio-frozen     Force frozen audio (pass 2 does this by default)\n"
+        "      --audio-unfrozen   Opt out of the pass-2 default and redenoise audio\n"
         "      --reuse N          Denoiser reuse: 1 close, 2 fast, 3 aggressive\n"
         "      --layers N         DiT blocks: 50 exact, 45 fast, 40 aggressive\n"
         "      --core-reuse N     Core refresh: 1 exact, 4 fast, 6 aggressive\n"
@@ -83,6 +84,10 @@ static void usage(const char *program) {
         "      --ref-image PATH    Append an ordered Ref2VA image; repeat the\n"
         "                         flag to condition on several images\n"
         "      --ref-image-size S  Image sizing: match (default) or max\n"
+        "      --ref-strength N    Reference influence 0-2 (default 1.0);\n"
+        "                         scales reference tokens' value in attention\n"
+        "      --cond-aug N        Condition determinism 0-1 (default 0.999);\n"
+        "                         noise mixed into keyframe/reference conditions\n"
         "      --ref-video PATH    Append video, including embedded audio\n"
         "      --ref-silent-video PATH  Append video without its audio\n"
         "      --ref-video-audio VIDEO AUDIO  Append video + soundtrack\n"
@@ -584,7 +589,7 @@ int main(int argc, char **argv) {
            OPT_FRAMES, OPT_SECONDS, OPT_STEPS, OPT_SAMPLER, OPT_SHIFT,
            OPT_VIDEO_SHIFT, OPT_AUDIO_SHIFT, OPT_KNOTS,
            OPT_DUMP_LATENT, OPT_INIT_LATENT,
-           OPT_OVERSIZE, OPT_AUDIO_FROZEN,
+           OPT_OVERSIZE, OPT_AUDIO_FROZEN, OPT_AUDIO_UNFROZEN,
            OPT_REUSE,
            OPT_LAYERS,
            OPT_CORE_REUSE,
@@ -607,6 +612,7 @@ int main(int argc, char **argv) {
            OPT_SEED,
            OPT_LORA, OPT_LORA_SCALE, OPT_LORA_STEPS, OPT_LORA_SHIFT,
            OPT_FIRST, OPT_LAST, OPT_REF_IMAGE, OPT_REF_IMAGE_SIZE,
+           OPT_REF_STRENGTH, OPT_COND_AUG,
            OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
            OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM, OPT_STILL,
            OPT_SUPERRES, OPT_SUPERRES_OUTPUT, OPT_SUPERRES_CRF,
@@ -636,6 +642,7 @@ int main(int argc, char **argv) {
         {"init-latent", required_argument, NULL, OPT_INIT_LATENT},
         {"oversize", no_argument, NULL, OPT_OVERSIZE},
         {"audio-frozen", no_argument, NULL, OPT_AUDIO_FROZEN},
+        {"audio-unfrozen", no_argument, NULL, OPT_AUDIO_UNFROZEN},
         {"reuse", required_argument, NULL, OPT_REUSE},
         {"layers", required_argument, NULL, OPT_LAYERS},
         {"core-reuse", required_argument, NULL, OPT_CORE_REUSE},
@@ -674,6 +681,8 @@ int main(int argc, char **argv) {
         {"last-frame", required_argument, NULL, OPT_LAST},
         {"ref-image", required_argument, NULL, OPT_REF_IMAGE},
         {"ref-image-size", required_argument, NULL, OPT_REF_IMAGE_SIZE},
+        {"ref-strength", required_argument, NULL, OPT_REF_STRENGTH},
+        {"cond-aug", required_argument, NULL, OPT_COND_AUG},
         {"ref-video", required_argument, NULL, OPT_REF_VIDEO},
         {"ref-silent-video", required_argument, NULL, OPT_REF_SILENT_VIDEO},
         {"ref-video-audio", required_argument, NULL, OPT_REF_VIDEO_AUDIO},
@@ -798,6 +807,9 @@ int main(int argc, char **argv) {
             case OPT_AUDIO_FROZEN:
                 setenv("H3_AUDIO_FROZEN", "1", 1);
                 break;
+            case OPT_AUDIO_UNFROZEN:
+                setenv("H3_AUDIO_FROZEN", "0", 1);
+                break;
             case OPT_AUDIO_SHIFT:
                 if (!set_shift_env(optarg, "audio-shift", "H3_AUDIO_SHIFT"))
                     return 2;
@@ -897,6 +909,32 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 break;
+            case OPT_REF_STRENGTH: {
+                char *end = NULL;
+                errno = 0;
+                double parsed = strtod(optarg, &end);
+                if (errno || !end || *end || !isfinite(parsed) ||
+                    parsed < 0.0 || parsed > 2.0) {
+                    fprintf(stderr,
+                        "h3: --ref-strength must be in [0, 2]\n");
+                    return 2;
+                }
+                params.ref_strength = (float)parsed;
+                break;
+            }
+            case OPT_COND_AUG: {
+                char *end = NULL;
+                errno = 0;
+                double parsed = strtod(optarg, &end);
+                if (errno || !end || *end || !isfinite(parsed) ||
+                    parsed < 0.0 || parsed > 1.0) {
+                    fprintf(stderr,
+                        "h3: --cond-aug must be in [0, 1]\n");
+                    return 2;
+                }
+                params.cond_aug = (float)parsed;
+                break;
+            }
             case OPT_REF_VIDEO: {
                 h3_reference *reference = append_reference(
                     references, &reference_count);

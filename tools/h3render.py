@@ -181,7 +181,8 @@ def resolve(role, recipe):
 
 def build(prompt, frames, seed, role, out, recipe=None,
           refs=(), first_frame=None, last_frame=None, frames_dir=None,
-          lora_scale=1.0, model=MODEL, width=864, height=480,
+          lora_scale=1.0, ref_strength=1.0, cond_aug=0.999,
+          model=MODEL, width=864, height=480,
           extra=(), audio=None, video_ref=None, shift=None, sampler=None, knots=None,
           still=False, oversize=False,
           dump_latent=None, init_latent=None, audio_frozen=False):
@@ -193,6 +194,9 @@ def build(prompt, frames, seed, role, out, recipe=None,
            所以 frames 传 22 最省；输出必须是图片路径，且与二采/逐帧 PPM 互斥。
     oversize：放开 768p 画布上限到 4 倍（覆盖 1080p / 2K）；still 会自动放开。
     dump_latent / init_latent / audio_frozen：二采三件套，init 必须指向已存在的 dump。
+    引擎已把 audio_frozen 作为二采默认：给了 init_latent 就自动冻结音频，
+    audio_frozen 仅用于显式强制（现在等价于默认）；要二采重新去噪音频需
+    extra=("--audio-unfrozen",)。
     """
     if recipe is None:
         recipe = "film480-flex-sr" if still else "film480"
@@ -204,12 +208,13 @@ def build(prompt, frames, seed, role, out, recipe=None,
         if dump_latent or init_latent or audio_frozen:
             _fail("--still 不做二采：--dump-latent/--init-latent/--audio-frozen 不可同用")
     if audio_frozen and not init_latent:
-        _fail("--audio-frozen 只在二采（init_latent）时有意义")
+        _fail("--audio-frozen 只在二采（init_latent）时有意义；"
+              "二采现在默认冻结，无需显式传")
     if init_latent and not os.path.exists(init_latent):
         _fail(f"二采 latent 不在盘上：{init_latent}")
-    if recipe == "twopass-tail" and not (init_latent and audio_frozen):
-        _fail("twopass-tail 是二采尾：必须同时给 init_latent（lift 后的 dump）"
-              "与 audio_frozen（台词由一采定死）")
+    if recipe == "twopass-tail" and not init_latent:
+        _fail("twopass-tail 是二采尾：必须给 init_latent（lift 后的 dump）；"
+              "音频冻结已是引擎默认，无需再传 audio_frozen")
     if frames not in FRAME_CHOICES:
         _fail(f"帧数 {frames} 不合法，只能 {FRAME_CHOICES}（5+17k 且 ≥22）")
     canvas_frames, canvas_why = next(
@@ -261,6 +266,10 @@ def build(prompt, frames, seed, role, out, recipe=None,
         cmd += ["--token-reduction"]
     for p in refs:
         cmd += ["--ref-image", p]
+    if ref_strength != 1.0:
+        cmd += ["--ref-strength", str(ref_strength)]
+    if cond_aug != 0.999:
+        cmd += ["--cond-aug", str(cond_aug)]
     if first_frame:
         cmd += ["--first-frame", first_frame]
     if last_frame:
@@ -441,7 +450,8 @@ if __name__ == "__main__":
               " —— 引擎固定跑 22 帧后选最佳帧")
         print("still 默认 recipe: film480-flex-sr（六步、不压 token；要省时间显式传 film480-flex）")
         print("一采草稿: film480（六步、不压 token）"
-              "  二采尾: twopass-tail（2 步、压 token，需 init_latent + audio_frozen）")
+              "  二采尾: twopass-tail（2 步、压 token，需 init_latent；"
+              "音频默认冻结）")
         print("\nshift 由 (路由, 步数) 的官方 profile 决定：")
         for (role, steps), p in sorted(PROFILES.items()):
             print(f"  {role:7} {steps}步 -> shift {p['shift']}, audio {p['audio_shift']}, "

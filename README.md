@@ -676,6 +676,55 @@ and so on.
   --ref-image subject.png --ref-image setting.png -o outputs/multi.png
 ```
 
+### Reference strength (`--ref-strength`)
+
+`--ref-strength N` controls how strongly the ordered Ref2VA references steer
+the result, in `[0, 2]` (default `1.0`). It scales the reference tokens' value
+rows inside every DiT self-attention block — the same mechanism as ComfyUI's
+`reference_strength` in Wan Animate (`v[:, :hw] *= reference_strength`) — so it
+changes how much the references contribute without touching their attention
+weights or the target streams. It applies to `--ref-image`, `--ref-video`,
+`--ref-silent-video`, `--ref-video-audio` and `--ref-audio`; first/last-frame
+keyframes are not affected.
+
+- `1.0` (default) is the exact reference path — byte-for-byte unchanged.
+- `0` ignores the references' appearance (identity/colour/texture stop
+  following), useful for finding the prompt-only baseline without removing the
+  reference tokens from the layout.
+- `2` doubles their contribution; values above ~1.5 tend to overfit the
+  reference pose/texture.
+
+```sh
+./h3 -d ./MiniMax-H3 -p "the man from the reference, walking, dusk" \
+  --ref-image man.png --ref-strength 0.6 -o out.png
+```
+
+The value is also settable in the interactive shell with `!ref-strength N`
+(`!ref-strength` shows the current value) and in the web console under
+"参考强度 Ref2VA". The resident server accepts `"ref-strength": N` in the
+generate request.
+
+### Condition determinism (`--cond-aug`)
+
+`--cond-aug N` sets how deterministic the visual keyframe/Ref2VA conditions
+are, in `[0, 1]` (default `0.999`). It is the same mechanism as ComfyUI's
+`visual_cond_noise_aug`: each condition latent is mixed with seeded Gaussian
+noise as `aug*latent + (1-aug)*noise` (the RNG restarts from `--seed` for each
+condition), and the condition tokens' timestep is pinned at `aug`. This is a
+different axis from `--ref-strength`: that one scales the reference tokens'
+attention value; this one changes how clean the conditioning signal itself is.
+
+- `0.999` (default) mixes 0.1% noise — byte-identical to the historic h3.c
+  behaviour and ComfyUI's default.
+- `1.0` makes the conditions fully exact (no injected noise).
+- Lower values (`0.7`, `0.5`, …) make the conditioning progressively less
+  deterministic; the references still enter the layout but carry a noisier
+  signal, which reduces how tightly identity/appearance is reproduced.
+
+The value is settable with `!cond-aug N` in the interactive shell, under
+"条件确定性" in the web console, and as `"cond-aug": N` in resident-server
+requests. `--ref-strength` and `--cond-aug` compose independently.
+
 ## Tests and runtime requirements
 
 ```sh
@@ -1190,11 +1239,15 @@ that resolution.
 `--knots` supplies the second pass's sigma ladder. Pika H3 Flex's last two
 schedule points are `--knots 100,40,0` (sigma 0.5714, 0.3333, 0 at video shift
 12), which reproduces the tail of its own six-step recipe on a larger canvas.
-`--audio-frozen` zeroes the audio schedule so every audio Euler delta is zero and
-the dialogue recorded by the first pass survives the refinement unchanged; it
-requires `--init-latent`. A knot grid starting below 1000 is rejected without
-`--init-latent` because there would be nothing to re-noise. A missing or
-truncated dump fails before any weight loads.
+A second pass (`--init-latent`) freezes the audio by default: the audio schedule
+is zeroed so every Euler delta is zero and the dialogue recorded by the first
+pass survives the refinement unchanged. No flag is needed. `--audio-frozen` is
+kept as an explicit (now redundant) form for pass 2 and is rejected on a first
+pass, where frozen audio with no dump to carry would stay pure noise. Pass the
+new `--audio-unfrozen` to opt out and let the tail re-denoise the audio. A knot
+grid starting below 1000 is rejected without `--init-latent` because there
+would be nothing to re-noise. A missing or truncated dump fails before any
+weight loads.
 
 **Within a two-pass run the conditioning is the draft's, full stop.** Because
 either flag marks the run as part of a pair (`--dump-latent` for the draft,
@@ -1330,8 +1383,11 @@ python3 tools/latent_lift_2d.py /tmp/seed.latent \
        -o /tmp/seed.lifted.latent    # node mode, exact 2x, header rewritten
 h3 ... --lora pika_flex_plus_regenerate_r16.safetensors --steps 2 --shift 12 \
        --audio-shift 3 --knots 500,125,0 --init-latent /tmp/seed.lifted.latent \
-       --audio-frozen --token-reduction --width 1344 --height 768
+       --token-reduction --width 1344 --height 768
 ```
+
+`--audio-frozen` is implied by `--init-latent`; add `--audio-unfrozen` only if
+the tail should re-denoise the audio instead.
 
 The tail needs no `--ref-image` or `--first-frame` repeated on its command line:
 it inherits the draft's conditioning, including its reference tokens.

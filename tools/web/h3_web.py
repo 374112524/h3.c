@@ -133,6 +133,14 @@ def media_fields():
               hint="面积 ≤414720px（如 864x480）时跨画布不变，可安全携带 conditioning"),
         field("ref_image_size", "参考图尺寸策略", "enum", "media", None,
               options=["match", "max"], flag="--ref-image-size"),
+        field("ref_strength", "参考强度 Ref2VA", "float", "media", 1.0,
+              min=0.0, max=2.0, step=0.05, flag="--ref-strength",
+              hint="缩放参考 token 在注意力中的 value（ComfyUI reference_strength）："
+                   "1.0 原样，0 忽略外观，2 加倍"),
+        field("cond_aug", "条件确定性", "float", "media", 0.999,
+              min=0.0, max=1.0, step=0.001, flag="--cond-aug",
+              hint="ComfyUI visual_cond_noise_aug：条件 latent 掺噪 aug*latent+(1-aug)*noise，"
+                   "条件 timestep 钉在 aug。0.999 默认（0.1% 噪声），1.0 完全确定，0 完全不确定"),
         field("ref_videos", "参考视频（含内嵌音频）", "paths", "media", [],
               kinds=[".mp4", ".mov"], flag="--ref-video"),
         field("ref_silent_videos", "参考视频（静音）", "paths", "media", [],
@@ -201,7 +209,10 @@ def twopass_fields():
               hint="默认不勾：命中不上一律失败，避免悄悄换一份文本实现。"
                    "勾选=未命中时只警告并重新编码，A/B 不再可比"),
         field("audio_frozen", "音频冻结", "bool", "twopass", False,
-              flag="--audio-frozen", env=[("H3_AUDIO_FROZEN", "1")]),
+              flag="--audio-frozen", env=[("H3_AUDIO_FROZEN", "1")],
+              hint="二采（填了二采输入 latent）默认冻结，无需勾选；"
+                   "勾选只是显式强制。要让二采重新去噪音频，在附加参数写 "
+                   "--audio-unfrozen"),
     ]
 
 
@@ -415,9 +426,9 @@ PRESETS = [
              "会自动按目标画布算这两个数。"
              "refiner 合并件只属精修档，拿去跑全步数会换镜头。"
              "缓存目录必须和一采一致，否则引擎直接报错",
-     "values": {"prompt": S17, "width": 1344, "height": 768, "frames": 56, "steps": 2,
-                "sampler": "euler", "knots": "500,125,0", "audio_frozen": True,
-                "token_reduction": True,
+    "values": {"prompt": S17, "width": 1344, "height": 768, "frames": 56, "steps": 2,
+               "sampler": "euler", "knots": "500,125,0",
+               "token_reduction": True,
                 "lora": str(REFINER_MERGE),
                 "init_latent": str(CONSOLE_HOME / "latent" / "pass1.lifted.bin"),
                 "vae_bf16": True, "int8_cache": str(INT8_CACHE),

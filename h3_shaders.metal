@@ -456,6 +456,36 @@ kernel void h3_scale_add_bf16(device const ushort *residual [[buffer(0)]],
     output[index] = h3_f32_to_bf16(value);
 }
 
+/* Reference-strength: scale the value rows of one attention tensor in place.
+ * row-major V is [token, heads*head_dim]; head-major V is [head, token,
+ * head_dim]. Only tokens in [begin, end) — the ordered reference blocks —
+ * are scaled, matching ComfyUI's v[:, :hw] *= reference_strength. */
+struct scale_value_rows_args {
+    uint tokens;
+    uint heads;
+    uint head_dim;
+    uint begin;
+    uint end;
+    uint head_major;
+    float strength;
+};
+
+kernel void h3_scale_value_rows_bf16(
+        device ushort *value [[buffer(0)]],
+        constant scale_value_rows_args &args [[buffer(1)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.y;
+    uint column = gid.x;
+    uint width = args.heads * args.head_dim;
+    if (row >= args.end || column >= width) return;
+    if (row < args.begin) return;
+    uint index = args.head_major
+        ? (column / args.head_dim) * args.tokens * args.head_dim +
+              row * args.head_dim + (column % args.head_dim)
+        : row * width + column;
+    value[index] = h3_f32_to_bf16(h3_bf16_to_f32(value[index]) * args.strength);
+}
+
 kernel void h3_layer_norm_f32(device const float *input [[buffer(0)]],
                               device const float *weight [[buffer(1)]],
                               device const float *bias [[buffer(2)]],

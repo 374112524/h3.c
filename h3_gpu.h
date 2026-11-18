@@ -258,6 +258,15 @@ int h3_gpu_scale_add_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                           const h3_gpu_tensor *branch,
                           const h3_gpu_tensor *scale, uint32_t rows,
                           uint32_t width);
+/* Scale the value rows of an attention tensor in place by a scalar, for the
+ * reference-strength knob. `value` is [tokens, heads*head_dim] when the QKV
+ * path wrote row-major, or [heads, tokens, head_dim] when it wrote head-major
+ * (as reported by h3_gpu_head_major_attention_inputs()). Rows [begin, end)
+ * are the reference tokens; every other row is left untouched. */
+int h3_gpu_scale_value_rows_bf16(h3_gpu *gpu, h3_gpu_tensor *value,
+                                 uint32_t tokens, uint32_t heads,
+                                 uint32_t head_dim, uint32_t begin,
+                                 uint32_t end, float strength);
 
 /* H3 AudioVAE uses time-major [batch,length,channels] activations and stores
  * Conv1d/ConvTranspose1d weights in PyTorch OIK/IOK order respectively. */

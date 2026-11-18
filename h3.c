@@ -161,10 +161,29 @@ static int h3_key_file(h3_key *key, const char *role, const char *path) {
                          status.st_mtimespec.tv_nsec);
 }
 
+/* Two passes carry the dialogue from the first pass's dump, so freezing the
+ * audio is the default for every --init-latent run: re-denoising only drifts
+ * the recorded line. The env var is an override, not the source of truth:
+ * unset keeps the default (on for pass 2, off for pass 1); "0" explicitly
+ * opts out and lets the tail re-denoise; any other non-empty value forces it
+ * on (legacy form). Kept here so validation and schedule building cannot
+ * disagree. */
+static int h3_audio_is_frozen(const h3_params *params) {
+    const char *text = getenv("H3_AUDIO_FROZEN");
+    if (text && *text && !strcmp(text, "0")) return 0;
+    if (text && *text) return 1;
+    return params && params->init_latent && *params->init_latent;
+}
+
 /* Env knobs that change the DiT structure or the decoder plan are read once
  * per load, so they belong in the cache keys even though they never appear in
  * h3_params. Without them a cached DiT could be reused with a different
- * token-reduction range or tile plan. */
+ * token-reduction range or tile plan.
+ *
+ * H3_AUDIO_FROZEN stays as its raw text here: unset/0/1 are three distinct
+ * cache entries, and the resolved freeze state independently keys the AdaLN
+ * schedule in h3_dit_schedule.c. Two-pass conditioning differs already, so
+ * an unset env cannot collide between pass 1 (live) and pass 2 (frozen). */
 static int h3_structure_key(h3_key *key) {
     const char *const names[] = {
         "H3_TOKEN_REDUCTION_BLOCKS", "H3_TOKEN_REDUCTION_SCALE",
@@ -274,7 +293,8 @@ static char *h3_prepared_key(const char *conditioning,
             &key,
             "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d|shift=%.6g/%.6g"
-            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%d:%.3f"
+            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%d:%.3f|ref-str=%.6g"
+            "|cond-aug=%.6g"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, params->frames,
             steps, params->dit_layers, params->core_reuse,
@@ -284,7 +304,8 @@ static char *h3_prepared_key(const char *conditioning,
             sampler ? sampler : "euler",
             params->draft_steps, render_width / 2, render_height / 2,
             params->sparse_attention, params->sparse_start,
-            (double)params->sparse_tau,
+            (double)params->sparse_tau, (double)params->ref_strength,
+            (double)params->cond_aug,
             params->use_slower_bf16_mlp,
             params->use_slower_bf16_qkv,
             params->use_slower_bf16_attention_output,
@@ -725,12 +746,16 @@ static void h3_conditioning_disk_store(const h3_ctx *ctx) {
     remove(temporary);
 }
 
-static void h3_augment_span(float *values, size_t count, uint64_t seed) {
+static void h3_augment_span(float *values, size_t count, uint64_t seed,
+                            float cond_aug) {
     h3_rng rng;
     h3_rng_seed(&rng, seed);
+    /* Keep the default byte-identical to the historic hard-coded 0.999 path:
+     * 1.0f - 0.999f rounds slightly differently than the 0.001f literal. */
+    float noise_weight = cond_aug == 0.999f ? 0.001f : (1.0f - cond_aug);
     for (size_t index = 0; index < count; index++)
-        values[index] = 0.999f * values[index] +
-                        0.001f * h3_rng_normal(&rng);
+        values[index] = cond_aug * values[index] +
+                        noise_weight * h3_rng_normal(&rng);
 }
 
 static int h3_augment_conditions(const h3_params *params, int ref2va,
@@ -751,7 +776,8 @@ static int h3_augment_conditions(const h3_params *params, int ref2va,
         if (count && (span > SIZE_MAX / count || span * count != video_elements))
             return 0;
         for (size_t index = 0; index < count; index++) {
-            h3_augment_span(video + video_offset, span, params->seed);
+            h3_augment_span(video + video_offset, span, params->seed,
+                            params->cond_aug);
             video_offset += span;
         }
         return video_offset == video_elements && audio_elements == 0;
@@ -767,13 +793,15 @@ static int h3_augment_conditions(const h3_params *params, int ref2va,
                 (size_t)reference->latent_h * (size_t)reference->latent_w /
                 4 * 96;
             if (span > video_elements - video_offset) return 0;
-            h3_augment_span(video + video_offset, span, params->seed);
+            h3_augment_span(video + video_offset, span, params->seed,
+                            params->cond_aug);
             video_offset += span;
         }
         if (reference->audio_t) {
             size_t span = (size_t)reference->audio_t * 2 * 32;
             if (span > audio_elements - audio_offset) return 0;
-            h3_augment_span(audio + audio_offset, span, params->seed + 1);
+            h3_augment_span(audio + audio_offset, span, params->seed + 1,
+                            params->cond_aug);
             audio_offset += span;
         }
     }
@@ -1117,10 +1145,12 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         return 0;
     }
     /* Reject an impossible two-pass request before any weight is loaded: the
-     * second pass only makes sense against a readable dump, and freezing the
-     * audio with nothing to carry would leave it as pure noise. */
+     * second pass only makes sense against a readable dump, and an explicit
+     * freeze with nothing to carry would leave the audio as pure noise. The
+     * default freeze is derived from init_latent itself, so only an explicit
+     * H3_AUDIO_FROZEN=1 with no dump is an error. */
     const char *frozen_audio = getenv("H3_AUDIO_FROZEN");
-    int audio_frozen = frozen_audio && *frozen_audio &&
+    int audio_frozen_explicit = frozen_audio && *frozen_audio &&
         strcmp(frozen_audio, "0");
     if (params->dump_latent && !*params->dump_latent) {
         h3_set_error(ctx, "the latent dump path is empty");
@@ -1143,9 +1173,11 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
             return 0;
         }
     }
-    if (audio_frozen && !(params->init_latent && *params->init_latent)) {
-        h3_set_error(ctx, "H3_AUDIO_FROZEN needs --init-latent to carry; "
-                     "otherwise the audio stream would stay noise");
+    if (audio_frozen_explicit &&
+        !(params->init_latent && *params->init_latent)) {
+        h3_set_error(ctx, "H3_AUDIO_FROZEN=1 needs --init-latent to carry; "
+                     "otherwise the audio stream would stay noise. Two-pass "
+                     "runs freeze audio by default, so this flag is optional");
         return 0;
     }
     if (params->core_reuse > 1 && params->denoise_reuse > 1) {
@@ -1163,6 +1195,14 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
     if (params->reference_image_size != H3_REFERENCE_IMAGE_MATCH &&
         params->reference_image_size != H3_REFERENCE_IMAGE_MAX) {
         h3_set_error(ctx, "unknown reference image sizing policy");
+        return 0;
+    }
+    if (!(params->ref_strength >= 0.0f) || params->ref_strength > 2.0f) {
+        h3_set_error(ctx, "reference strength must be in [0, 2]");
+        return 0;
+    }
+    if (!(params->cond_aug >= 0.0f) || params->cond_aug > 1.0f) {
+        h3_set_error(ctx, "condition augmentation must be in [0, 1]");
         return 0;
     }
     if (params->reference_count && (params->first_frame || params->last_frame)) {
@@ -2605,11 +2645,13 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     /* Zeroing the audio grid makes every Euler delta zero, so a dumped audio
      * stream survives the second pass untouched and the dialogue recorded by
-     * the first pass cannot drift. */
-    const char *frozen_audio = getenv("H3_AUDIO_FROZEN");
-    if (frozen_audio && *frozen_audio && strcmp(frozen_audio, "0")) {
+     * the first pass cannot drift. Pass 2 freezes by default; H3_AUDIO_FROZEN=0
+     * explicitly opts out and lets the tail re-denoise the audio. */
+    if (h3_audio_is_frozen(params)) {
         for (int index = 0; index <= steps; index++) sigmas.audio[index] = 0.0f;
-        fprintf(stderr, "h3: audio stream frozen at the dumped latent\n");
+        fprintf(stderr, "h3: audio stream frozen at the dumped latent"
+                        "%s\n", getenv("H3_AUDIO_FROZEN") ?
+                " (explicit)" : " (two-pass default)");
     }
     /* Single-pass draft steps: the transformer loads on the half canvas with
      * the draft's slice of the schedule, and both are swapped mid-run. */
@@ -2698,7 +2740,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             (unsigned)params->dit_layers, (unsigned)params->core_reuse,
             params->token_reduction,
             params->ssd_streaming,
-            spatial_rope_scale,
+            spatial_rope_scale, params->cond_aug,
             params->use_slower_bf16_mlp,
             params->use_slower_bf16_qkv,
             params->use_slower_bf16_attention_output,
@@ -2723,7 +2765,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             (unsigned)params->dit_layers, (unsigned)params->core_reuse,
             params->token_reduction,
             params->ssd_streaming,
-            spatial_rope_scale,
+            spatial_rope_scale, params->cond_aug,
             params->use_slower_bf16_mlp,
             params->use_slower_bf16_qkv,
             params->use_slower_bf16_attention_output,
@@ -2741,6 +2783,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
+    h3_dit_set_reference_strength(dit, params->ref_strength);
     h3_stage_mark(&stage_clock, "DiT prepared");
     /* A fresh load materialized the whole sigma grid; the draft pass runs the
      * head of it and the canvas swap later takes the tail. */

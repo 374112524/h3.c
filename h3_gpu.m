@@ -451,7 +451,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_rms_norm_f32",
             @"h3_scale_add_f32", @"h3_layer_norm_f32",
             @"h3_video_qkv_rope_f32", @"h3_video_qkv_rope_bf16",
-            @"h3_scale_add_bf16",
+            @"h3_scale_add_bf16", @"h3_scale_value_rows_bf16",
             @"h3_adaln_f32", @"h3_gate_f32", @"h3_qkv_rope_f32",
             @"h3_swiglu_f32", @"h3_linear_bf16", @"h3_silu_bf16",
             @"h3_rms_norm_bf16", @"h3_adaln_bf16", @"h3_gate_bf16",
@@ -2026,6 +2026,36 @@ int h3_gpu_scale_add_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
             [encoder setBuffer:TENSOR(scale).buffer offset:0 atIndex:2];
             [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
             [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+struct h3_scale_value_rows_args {
+    uint32_t tokens;
+    uint32_t heads;
+    uint32_t head_dim;
+    uint32_t begin;
+    uint32_t end;
+    uint32_t head_major;
+    float strength;
+};
+
+int h3_gpu_scale_value_rows_bf16(h3_gpu *opaque, h3_gpu_tensor *value,
+                                 uint32_t tokens, uint32_t heads,
+                                 uint32_t head_dim, uint32_t begin,
+                                 uint32_t end, float strength) {
+    H3GPU *gpu = GPU(opaque);
+    if (!value || begin >= end || end > tokens) return 1;
+    uint32_t width = heads * head_dim;
+    size_t count = (size_t)tokens * width;
+    if (!h3_gpu_require_bf16(gpu, value, count, @"reference value")) return 0;
+    struct h3_scale_value_rows_args args = {
+        tokens, heads, head_dim, begin, end,
+        (uint32_t)(gpu.headMajorSDPAInputs ? 1 : 0), strength
+    };
+    return h3_gpu_dispatch_2d(gpu, @"h3_scale_value_rows_bf16", width, tokens,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:0];
+            [encoder setBytes:&args length:sizeof(args) atIndex:1];
         });
 }
 

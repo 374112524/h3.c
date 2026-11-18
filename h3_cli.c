@@ -173,6 +173,8 @@ static void print_help(void) {
     puts("  !ref-image PATH          Append an ordered Ref2VA image");
     puts("  !refs [clear]            List or clear ordered references");
     puts("  !ref-remove N            Remove ordered reference N");
+    puts("  !ref-strength [N]        Set or show reference strength (0-2)");
+    puts("  !cond-aug [N]            Set or show condition aug (0-1, default 0.999)");
     puts("  !show [on|off]           Toggle denoising previews");
     puts("  !zoom N                  Set terminal image zoom");
     puts("  !open [on|off]           Toggle opening completed videos");
@@ -220,8 +222,10 @@ static void print_status(const h3_cli_state *state) {
            state->lora ? state->lora : "none", state->params.lora_scale,
            state->params.lora_steps, state->params.lora_shift);
     printf("Last: %s\n", state->last_frame ? state->last_frame : "none");
-    printf("References: %zu%s\n", state->params.reference_count,
-           state->params.reference_count ? " (use !refs to list)" : "");
+    printf("References: %zu%s (strength %.4g, cond-aug %.4g)\n",
+           state->params.reference_count,
+           state->params.reference_count ? " (use !refs to list)" : "",
+           state->params.ref_strength, state->params.cond_aug);
     printf("Show: %s | open: %s | output: %s\n",
            state->show ? "on" : "off", state->open_output ? "on" : "off",
            state->output_dir);
@@ -723,7 +727,43 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         } else fprintf(stderr, "h3: use !refs or !refs clear\n");
     } else if (!strcasecmp(command, "ref-remove"))
         remove_reference(state, argument);
-    else if (!strcasecmp(command, "show")) {
+    else if (!strcasecmp(command, "ref-strength")) {
+        argument = skip_spaces(argument);
+        if (!*argument) {
+            printf("Reference strength: %.4g\n", state->params.ref_strength);
+        } else {
+            char *end = NULL;
+            errno = 0;
+            double value = strtod(argument, &end);
+            while (end && isspace((unsigned char)*end)) end++;
+            if (errno || !end || end == argument || *end ||
+                !isfinite(value) || value < 0.0 || value > 2.0) {
+                fprintf(stderr, "h3: reference strength must be in [0, 2]\n");
+            } else {
+                state->params.ref_strength = (float)value;
+                h3_cache_clear(state->ctx);
+                printf("Reference strength: %.4g\n", state->params.ref_strength);
+            }
+        }
+    } else if (!strcasecmp(command, "cond-aug")) {
+        argument = skip_spaces(argument);
+        if (!*argument) {
+            printf("Condition aug: %.4g\n", state->params.cond_aug);
+        } else {
+            char *end = NULL;
+            errno = 0;
+            double value = strtod(argument, &end);
+            while (end && isspace((unsigned char)*end)) end++;
+            if (errno || !end || end == argument || *end ||
+                !isfinite(value) || value < 0.0 || value > 1.0) {
+                fprintf(stderr, "h3: condition aug must be in [0, 1]\n");
+            } else {
+                state->params.cond_aug = (float)value;
+                h3_cache_clear(state->ctx);
+                printf("Condition aug: %.4g\n", state->params.cond_aug);
+            }
+        }
+    } else if (!strcasecmp(command, "show")) {
         int value;
         if (!parse_toggle(argument, state->show, &value))
             fprintf(stderr, "h3: use on or off\n");

@@ -258,6 +258,10 @@ static const char *serve_params(const char *body, h3_params *params,
         params->sparse_tau = (float)number;
     if (json_get_number(body, "lora-scale", &number))
         params->lora_scale = (float)number;
+    if (json_get_number(body, "ref-strength", &number))
+        params->ref_strength = (float)number;
+    if (json_get_number(body, "cond-aug", &number))
+        params->cond_aug = (float)number;
 
     char text[4096];
     if (json_get_string(body, "sampler", text, sizeof(text))) {
@@ -288,8 +292,10 @@ static const char *serve_params(const char *body, h3_params *params,
     if (json_get_string(body, "last-frame", text, sizeof(text)))
         params->last_frame = strdup(text);
     if (json_get_bool(body, "still", &flag) && flag) params->still = 1;
-    if (json_get_bool(body, "audio-frozen", &flag) && flag)
-        setenv("H3_AUDIO_FROZEN", "1", 1);
+    /* Pass 2 freezes by default with no env var. Let the field express both
+     * states so a client can opt out explicitly, as with vae-bf16. */
+    if (json_get_bool(body, "audio-frozen", &flag))
+        setenv("H3_AUDIO_FROZEN", flag ? "1" : "0", 1);
     if (json_get_bool(body, "token-reduction", &flag) && flag)
         params->token_reduction = 1;
     if (json_get_bool(body, "int8-row-fc2", &flag) && flag)

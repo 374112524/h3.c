@@ -34,7 +34,7 @@ h3_dit *h3_dit_load_t2va(const char *weight_directory,
                          unsigned core_reuse_interval,
                          int token_reduction,
                          int ssd_streaming,
-                         float spatial_rope_scale,
+                         float spatial_rope_scale, float cond_aug,
                          int use_slower_bf16_mlp,
                          int use_slower_bf16_qkv,
                          int use_slower_bf16_attention_output,
@@ -63,7 +63,7 @@ h3_dit *h3_dit_load_conditioned(
                          unsigned core_reuse_interval,
                          int token_reduction,
                          int ssd_streaming,
-                         float spatial_rope_scale,
+                         float spatial_rope_scale, float cond_aug,
                          int use_slower_bf16_mlp,
                          int use_slower_bf16_qkv,
                          int use_slower_bf16_attention_output,
@@ -141,6 +141,10 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
 const h3_sparse_plan *h3_dit_sparse_plan(const h3_dit *dit);
 /* Seed the stochastic sampler's per-run noise generators. */
 void h3_dit_set_seed(h3_dit *dit, uint64_t seed);
+/* Scale the ordered reference blocks' value rows in self-attention, matching
+ * ComfyUI's reference_strength. 1.0 (the default) is the exact reference path;
+ * 0 disables the reference's contribution. Call after load/reprepare. */
+void h3_dit_set_reference_strength(h3_dit *dit, float strength);
 /* The sigma a pass leaves its samples at: zero once the schedule has run to
  * completion, above zero for a partial pass handing off mid-trajectory. */
 void h3_dit_sigma_end(const h3_dit *dit, float *video, float *audio);

@@ -86,6 +86,16 @@ typedef struct {
     const h3_reference *references;
     size_t reference_count;
     h3_reference_image_size reference_image_size;
+    /* Strength of the ordered Ref2VA references: scales their value rows in
+     * DiT self-attention, like ComfyUI's reference_strength. 1.0 is the exact
+     * reference path, 0 ignores the references' appearance, 2 doubles it. */
+    float ref_strength;
+    /* Condition determinism for keyframe/Ref2VA visual condition rows, like
+     * ComfyUI's visual_cond_noise_aug: the row is mixed as
+     * `aug*latent + (1-aug)*gaussian` and its timestep is pinned at `aug`.
+     * 0.999 (ComfyUI and h3.c default) adds 0.1% noise; 1.0 is fully exact.
+     * Lower values make the conditioning progressively less deterministic. */
+    float cond_aug;
     /* Evaluate one of every N denoiser steps. 1 is the close-reference path,
      * 2 is the validated fast path, and 3 is the aggressive fast path. */
     int denoise_reuse;
@@ -203,7 +213,7 @@ typedef struct {
 #define H3_PARAMS_DEFAULT { \
     H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, H3_DEFAULT_FRAMES, H3_DEFAULT_STEPS, \
     UINT64_C(42), NULL, NULL, 1.0f, 0, 0.0f, NULL, NULL, NULL, 0, \
-    H3_REFERENCE_IMAGE_MATCH, \
+    H3_REFERENCE_IMAGE_MATCH, 1.0f, 0.999f, \
     1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, \
     H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0.0f \
 }

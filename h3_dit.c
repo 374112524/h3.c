@@ -158,6 +158,13 @@ struct h3_dit {
     unsigned token_reduction_step_end;
     float token_reduction_scale;
     float spatial_rope_scale;
+    /* Ref2VA reference strength: scales the value rows of the ordered
+     * reference blocks inside self-attention (ComfyUI reference_strength).
+     * 1.0 leaves the exact reference path untouched. */
+    float ref_strength;
+    /* Condition determinism (ComfyUI visual_cond_noise_aug). Stored so a
+     * canvas/prompt reprepare can rebuild the schedule with the same pin. */
+    float cond_aug;
     int bf16_final;
     unsigned core_reuse_interval;
     unsigned core_forward_count;
@@ -2111,7 +2118,7 @@ static h3_dit *load_dit(const char *weight_directory,
                         unsigned core_reuse_interval,
                         int token_reduction,
                         int ssd_streaming,
-                        float spatial_rope_scale,
+                        float spatial_rope_scale, float cond_aug,
                         int use_slower_bf16_mlp,
                         int use_slower_bf16_qkv,
                         int use_slower_bf16_attention_output,
@@ -2133,6 +2140,7 @@ static h3_dit *load_dit(const char *weight_directory,
     if (!weight_directory || !shader_source_path || !layout || !sigmas ||
         (ssd_streaming != 0 && ssd_streaming != 1) ||
         !isfinite(spatial_rope_scale) || spatial_rope_scale <= 0.0f ||
+        !isfinite(cond_aug) || cond_aug < 0.0f || cond_aug > 1.0f ||
         active_blocks < H3_DIT_BLOCKS / 2 ||
         active_blocks > H3_DIT_BLOCKS || core_reuse_interval < 1 ||
         core_reuse_interval > 6) {
@@ -2155,6 +2163,8 @@ static h3_dit *load_dit(const char *weight_directory,
     dit->core_reuse_interval = core_reuse_interval;
     dit->ssd_streaming = ssd_streaming;
     dit->spatial_rope_scale = spatial_rope_scale;
+    dit->cond_aug = cond_aug;
+    dit->ref_strength = 1.0f;
     configure_active_blocks(dit, active_blocks);
     if (!copy_layout(dit, layout, error, error_size) ||
         !validate_layout(dit, text, error, error_size) ||
@@ -2218,8 +2228,8 @@ static h3_dit *load_dit(const char *weight_directory,
     schedule_progress schedule_state = {progress, progress_opaque};
     dit->schedule = h3_dit_schedule_precompute(
         dit->weights, dit->gpu, sigmas, dit->video_condition_rows != 0,
-        dit->audio_condition_rows != 0, schedule_report, &schedule_state,
-        error, error_size);
+        dit->audio_condition_rows != 0, cond_aug,
+        schedule_report, &schedule_state, error, error_size);
     if (dit->schedule) {
         configure_gate_ranked_blocks(dit);
         h3_dit_schedule_prune(dit->schedule, dit->block_active,
@@ -2277,7 +2287,7 @@ h3_dit *h3_dit_load_t2va(const char *weight_directory,
                          unsigned core_reuse_interval,
                          int token_reduction,
                          int ssd_streaming,
-                         float spatial_rope_scale,
+                         float spatial_rope_scale, float cond_aug,
                          int use_slower_bf16_mlp,
                          int use_slower_bf16_qkv,
                          int use_slower_bf16_attention_output,
@@ -2295,7 +2305,7 @@ h3_dit *h3_dit_load_t2va(const char *weight_directory,
                     lora,
                     active_blocks, core_reuse_interval, token_reduction,
                     ssd_streaming,
-                    spatial_rope_scale,
+                    spatial_rope_scale, cond_aug,
                     use_slower_bf16_mlp, use_slower_bf16_qkv,
                     use_slower_bf16_attention_output,
                     use_slower_row_major_attention_output,
@@ -2321,7 +2331,7 @@ h3_dit *h3_dit_load_conditioned(
                          unsigned core_reuse_interval,
                          int token_reduction,
                          int ssd_streaming,
-                         float spatial_rope_scale,
+                         float spatial_rope_scale, float cond_aug,
                          int use_slower_bf16_mlp,
                          int use_slower_bf16_qkv,
                          int use_slower_bf16_attention_output,
@@ -2343,7 +2353,7 @@ h3_dit *h3_dit_load_conditioned(
                     lora,
                     active_blocks, core_reuse_interval, token_reduction,
                     ssd_streaming,
-                    spatial_rope_scale,
+                    spatial_rope_scale, cond_aug,
                     use_slower_bf16_mlp, use_slower_bf16_qkv,
                     use_slower_bf16_attention_output,
                     use_slower_row_major_attention_output,
@@ -2531,6 +2541,26 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             dit->mod_attention, weight->qkv, weight->q_norm, weight->k_norm,
             rope_cos, rope_sin, rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF,
             1e-5f), "DiT QKV projection/norm/RoPE");
+    }
+    /* Reference strength: ComfyUI scales the reference blocks' value rows in
+     * self-attention (v[:, :hw] *= reference_strength) and nothing else. The
+     * reference segments sit before the target streams (and token reduction
+     * never pools them), so their [start, stop) indices are valid in the
+     * projected value on both the full and reduced grids. Skip the exact path
+     * at 1.0; the kernel reads the head-major flag the QKV projection set. */
+    if (dit->ref_strength != 1.0f) {
+        for (size_t seg = 0; seg < dit->layout.segment_count; seg++) {
+            const h3_segment *segment = &dit->layout.segments[seg];
+            if (segment->kind != H3_SEG_REF_IMAGE &&
+                segment->kind != H3_SEG_REF_AUDIO) continue;
+            uint32_t begin = (uint32_t)segment->start;
+            uint32_t end = (uint32_t)segment->stop;
+            if (end > rows) end = rows;
+            if (begin >= end) continue;
+            OP(h3_gpu_scale_value_rows_bf16(
+                dit->gpu, dit->value, rows, HEADS, HEAD_DIM, begin, end,
+                dit->ref_strength), "DiT reference value strength");
+        }
     }
     /* Keys/values only: pool after RoPE so the query grid, the residual
      * stream and the MLP stay full. The pending layout flag is consumed by
@@ -3207,6 +3237,10 @@ void h3_dit_set_seed(h3_dit *dit, uint64_t seed) {
     if (dit) dit->run_seed = seed;
 }
 
+void h3_dit_set_reference_strength(h3_dit *dit, float strength) {
+    if (dit) dit->ref_strength = strength;
+}
+
 int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
                                 int start_step, int min_tokens,
                                 char *error, size_t error_size) {
@@ -3405,8 +3439,8 @@ int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
             dit->schedule = h3_dit_schedule_precompute(
                 dit->weights, dit->gpu, &dit->sigmas,
                 dit->video_condition_rows != 0,
-                dit->audio_condition_rows != 0, NULL, NULL, error,
-                error_size);
+                dit->audio_condition_rows != 0, dit->cond_aug,
+                NULL, NULL, error, error_size);
             if (!dit->schedule) return 0;
             configure_gate_ranked_blocks(dit);
             h3_dit_schedule_prune(dit->schedule, dit->block_active,
