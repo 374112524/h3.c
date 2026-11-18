@@ -153,9 +153,21 @@ typedef struct {
     /* NULL means "not requested"; the CLI derives <stem>_hq4x.mp4. */
     const char *superres_output;
     /* H.264 CRF for the extra super-resolved MP4 only (the main output stays
-     * at the engine default of 18). Lower values keep the fine high-frequency
-     * detail HQ 4x generates; 18 quantizes much of it away. */
+     * at the engine default of 18). The 4x file is the master: it defaults to
+     * 10 because HQ 4x's generated high frequencies are largely quantized
+     * away at 18 (~39% sharpness retention vs ~92% at 10). */
     int superres_crf;
+    /* Delivery derivative of the 4x master: lanczos down 2x, H.264 CRF 18
+     * yuv420p, audio copied. NULL means "not requested"; the CLI derives
+     * <stem>_hq2x.mp4. Downscaling before the CRF 18 encode lifts sharpness
+     * retention from ~39% to ~85%, and the pass through the CRF 10 master
+     * costs under 1% extra. */
+    const char *superres_final;
+    /* Output pixel format for the super-resolved MP4: "yuv420p" (default),
+     * "yuv444p" or "yuv444p10le". NULL means yuv420p. The 10-bit 4:4:4 route
+     * keeps the float scaler output's chroma and sub-8-bit gradients; x264's
+     * CRF scale shifts with bit depth, so pair it with superres_crf 4-6. */
+    const char *superres_pix_fmt;
     /* Deliver only the first decoded frame as a still image: skip the audio
      * decode and the MP4 encode. The engine still runs the smallest trained
      * 22-frame decoder chunk because the video VAE requires it. */
@@ -188,7 +200,7 @@ typedef struct {
     UINT64_C(42), NULL, NULL, 1.0f, 0, 0.0f, NULL, NULL, NULL, 0, \
     H3_REFERENCE_IMAGE_MATCH, \
     1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, \
-    H3_SUPERRES_OFF, NULL, 18, 0, 0, NULL, 0, 0.0f, 0.0f \
+    H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, NULL, 0, 0.0f, 0.0f \
 }
 
 typedef struct {

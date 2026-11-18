@@ -411,6 +411,42 @@ static void test_rgb_resize(void) {
     CHECK(!h3_resize_rgb24_high_quality(NULL, 1, 2, 2, 8, 8, &upscaled));
 }
 
+static void test_rgb_resize_f32(void) {
+    const float constant[] = {
+        0.25f, 0.5f, 0.75f, 0.25f, 0.5f, 0.75f,
+        0.25f, 0.5f, 0.75f, 0.25f, 0.5f, 0.75f
+    };
+    float *identity = NULL;
+    CHECK(h3_resize_rgb_f32_high_quality(constant, 1, 2, 2, 2, 2, &identity));
+    CHECK(identity != NULL);
+    CHECK(memcmp(identity, constant, sizeof(constant)) == 0);
+    free(identity);
+
+    float *upscaled = NULL;
+    CHECK(h3_resize_rgb_f32_high_quality(constant, 1, 2, 2, 8, 8, &upscaled));
+    CHECK(upscaled != NULL);
+    /* The float kernel has no 8-bit rounding to hide fp32 noise, so a
+     * constant image stays constant only to within float epsilon. */
+    for (size_t pixel = 0; pixel < 64; pixel++) {
+        CHECK(fabsf(upscaled[3 * pixel] - 0.25f) < 1e-5f);
+        CHECK(fabsf(upscaled[3 * pixel + 1] - 0.5f) < 1e-5f);
+        CHECK(fabsf(upscaled[3 * pixel + 2] - 0.75f) < 1e-5f);
+    }
+    free(upscaled);
+    CHECK(!h3_resize_rgb_f32_high_quality(NULL, 1, 2, 2, 8, 8, &upscaled));
+
+    /* A hard black/white edge: high-quality resampling overshoots, and the
+     * float route must clamp back to [0,1] for the super-resolution feed. */
+    const float edge[] = {0.f, 0.f, 0.f, 1.f, 1.f, 1.f};
+    float *resized = NULL;
+    CHECK(h3_resize_rgb_f32_high_quality(edge, 1, 2, 1, 16, 8, &resized));
+    CHECK(resized != NULL);
+    for (size_t index = 0; index < 16 * 8 * 3; index++) {
+        CHECK(resized[index] >= 0.f && resized[index] <= 1.f);
+    }
+    free(resized);
+}
+
 static void test_dit_row_conversions(void) {
     enum { C = 3, T = 2, H = 4, W = 6, VIDEO = C * T * H * W };
     float latent[VIDEO], rows[VIDEO], roundtrip[VIDEO];
@@ -528,6 +564,7 @@ int main(void) {
     test_safetensors();
     test_rng_and_solver();
     test_rgb_resize();
+    test_rgb_resize_f32();
     test_dit_row_conversions();
     test_latent_io();
     test_metal_probe();

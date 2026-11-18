@@ -152,6 +152,14 @@ int h3_resize_rgb24_high_quality(const uint8_t *input, int frames,
                                  int output_width, int output_height,
                                  uint8_t **output);
 
+/* Float counterpart for the super-resolution feed: interleaved RGB f32 in
+ * [0,1], same vImage high-quality resampling without an 8-bit round trip.
+ * Resampling overshoot is clamped back to [0,1]. The caller owns *output. */
+int h3_resize_rgb_f32_high_quality(const float *input, int frames,
+                                   int input_width, int input_height,
+                                   int output_width, int output_height,
+                                   float **output);
+
 int h3_res_step(float *output, const float *sample, const float *denoised,
                 const float *old_denoised, size_t count,
                 const float *sigmas, int step, int total_steps);

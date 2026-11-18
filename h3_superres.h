@@ -35,4 +35,11 @@ int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
                           int height, uint8_t **out, char *err,
                           size_t err_size);
 
+/* Float variant: packed RGB f32 in [0,1] in and out, no 8-bit round trip.
+ * The VAE decode carries sub-8-bit detail that quantizing to RGB24 before
+ * the scaler would discard (and the scaler would then amplify as banding).
+ * out receives frames * (width*4) * (height*4) * 3 floats; caller frees it. */
+int h3_superres_hq4_f32(const float *src, int frames, int width, int height,
+                        float **out, char *err, size_t err_size);
+
 #endif /* H3_SUPERRES_H */

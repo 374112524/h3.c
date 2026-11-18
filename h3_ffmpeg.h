@@ -54,4 +54,21 @@ int h3_ffmpeg_write_av_rgb24_f32_crf(const char *path, const uint8_t *frames,
                                      int channels, int sample_rate, int crf,
                                      char *error, size_t error_size);
 
+/* Float variant for the super-resolved output: packed RGB f32 in [0,1] is
+ * streamed as planar gbrpf32le, keeping the scaler's sub-8-bit detail out of
+ * an RGB24 round trip. pix_fmt is yuv420p, yuv444p or yuv444p10le (NULL means
+ * yuv420p). x264's CRF is bit-depth dependent: 10-bit wants roughly crf-6 for
+ * the same quantizer. */
+int h3_ffmpeg_write_av_rgb_f32(const char *path, const float *frames,
+                               int frame_count, int width, int height,
+                               int fps, const float *pcm, int samples,
+                               int channels, int sample_rate, int crf,
+                               const char *pix_fmt,
+                               char *error, size_t error_size);
+
+/* Delivery derivative: read the super-resolved master, lanczos down 2x and
+ * re-encode H.264 CRF `crf` yuv420p, copying the master's audio stream. */
+int h3_ffmpeg_derive_down2(const char *master, const char *path, int crf,
+                           char *error, size_t error_size);
+
 #endif

@@ -88,9 +88,14 @@ static void usage(const char *program) {
         "      --frames-dir PATH  Write generated frames as PPM files\n"
         "      --superres MODE    Optional super resolution after the main video:\n"
         "                         off (default) or hq4 (VideoToolbox 4x, macOS 26+)\n"
-        "      --superres-output PATH  HQ 4x MP4 path (default: <stem>_hq4x.mp4)\n"
-        "      --superres-crf N   CRF for the HQ 4x MP4 only (default: 18;\n"
-        "                         use 10-12 to keep the generated fine detail)\n"
+        "      --superres-output PATH  HQ 4x master MP4 path (default: <stem>_hq4x.mp4)\n"
+        "      --superres-final PATH  HQ 2x delivery MP4 path (default: <stem>_hq2x.mp4;\n"
+        "                         master down 2x at CRF 18)\n"
+        "      --superres-crf N   CRF for the HQ 4x master only (default: 10;\n"
+        "                         the main output stays 18)\n"
+        "      --superres-pix-fmt FMT  HQ 4x MP4 pixel format: yuv420p (default),\n"
+        "                         yuv444p or yuv444p10le (10-bit delivery master;\n"
+        "                         x264 CRF shifts with depth, pair with crf 4-6)\n"
         "      --show             Display a frame after every denoising step (M5)\n"
         "      --zoom N           Terminal image zoom (default: 2 for Retina)\n"
         "      --profile          Print per-phase Metal timing and allocation data\n"
@@ -113,14 +118,16 @@ static void usage(const char *program) {
         program);
 }
 
-/* Derive the default HQ 4x output name: "S02.mp4" -> "S02_hq4x.mp4".
+/* Derive the default super-resolved output names: "S02.mp4" ->
+ * "S02_hq4x.mp4" (master) and "S02_hq2x.mp4" (delivery derivative).
  * Only the extension after the last path separator is treated as an extension. */
-static int derive_superres_output(const char *path, char *out, size_t cap) {
+static int derive_superres_output(const char *path, const char *suffix,
+                                  char *out, size_t cap) {
     const char *slash = strrchr(path, '/');
     const char *dot = strrchr(path, '.');
     size_t cut = strlen(path);
     if (dot && (!slash || dot > slash)) cut = (size_t)(dot - path);
-    int n = snprintf(out, cap, "%.*s_hq4x%s", (int)cut, path, path + cut);
+    int n = snprintf(out, cap, "%.*s%s%s", (int)cut, path, suffix, path + cut);
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
@@ -614,6 +621,7 @@ int main(int argc, char **argv) {
            OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
            OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM, OPT_STILL,
            OPT_SUPERRES, OPT_SUPERRES_OUTPUT, OPT_SUPERRES_CRF,
+           OPT_SUPERRES_PIX_FMT, OPT_SUPERRES_FINAL,
            OPT_DRAFT_STEPS, OPT_LATENT_UPSCALER, OPT_ATTENTION,
            OPT_SPARSE_START, OPT_SPARSE_TAU, OPT_NATIVE_MP4,
            OPT_PORT, OPT_IDLE_UNLOAD,
@@ -684,6 +692,8 @@ int main(int argc, char **argv) {
         {"superres", required_argument, NULL, OPT_SUPERRES},
         {"superres-output", required_argument, NULL, OPT_SUPERRES_OUTPUT},
         {"superres-crf", required_argument, NULL, OPT_SUPERRES_CRF},
+        {"superres-pix-fmt", required_argument, NULL, OPT_SUPERRES_PIX_FMT},
+        {"superres-final", required_argument, NULL, OPT_SUPERRES_FINAL},
         {"show", no_argument, NULL, OPT_SHOW},
         {"zoom", required_argument, NULL, OPT_ZOOM},
         {"draft-steps", required_argument, NULL, OPT_DRAFT_STEPS},
@@ -951,6 +961,17 @@ int main(int argc, char **argv) {
                 params.superres_crf = crf;
                 break;
             }
+            case OPT_SUPERRES_PIX_FMT:
+                if (strcmp(optarg, "yuv420p") && strcmp(optarg, "yuv444p") &&
+                    strcmp(optarg, "yuv444p10le")) {
+                    fprintf(stderr,
+                            "h3: --superres-pix-fmt must be yuv420p, yuv444p "
+                            "or yuv444p10le\n");
+                    return 2;
+                }
+                params.superres_pix_fmt = optarg;
+                break;
+            case OPT_SUPERRES_FINAL: params.superres_final = optarg; break;
             case OPT_SHOW: show = 1; break;
             case OPT_STILL: still = 1; break;
             case OPT_ZOOM:
@@ -1063,6 +1084,7 @@ int main(int argc, char **argv) {
                 h3_align_frame_count(params.frames), still_output);
     }
     char superres_default_path[4096];
+    char superres_final_path[4096];
     if (params.superres_mode == H3_SUPERRES_HQ4) {
         /* Fail before the expensive generation when macOS / ML model are not
          * ready; otherwise the main video would be done before we notice. */
@@ -1073,7 +1095,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (!params.superres_output) {
-            if (derive_superres_output(output, superres_default_path,
+            if (derive_superres_output(output, "_hq4x", superres_default_path,
                                        sizeof(superres_default_path)) != 0) {
                 fprintf(stderr,
                         "h3: super-resolution output path too long\n");
@@ -1081,13 +1103,26 @@ int main(int argc, char **argv) {
             }
             params.superres_output = superres_default_path;
         }
-        fprintf(stderr, "h3: HQ 4x output: %s (%dx%d -> %dx%d, CRF %d)\n",
+        if (!params.superres_final) {
+            if (derive_superres_output(output, "_hq2x", superres_final_path,
+                                       sizeof(superres_final_path)) != 0) {
+                fprintf(stderr,
+                        "h3: super-resolution final path too long\n");
+                return 2;
+            }
+            params.superres_final = superres_final_path;
+        }
+        fprintf(stderr, "h3: HQ 4x master: %s (%dx%d -> %dx%d, CRF %d)\n",
                 params.superres_output, params.width, params.height,
                 params.width * H3_SUPERRES_HQ4_SCALE,
                 params.height * H3_SUPERRES_HQ4_SCALE, params.superres_crf);
-    } else if (params.superres_output || params.superres_crf != 18) {
+        fprintf(stderr, "h3: HQ 2x final: %s (down 2x, CRF 18)\n",
+                params.superres_final);
+    } else if (params.superres_output || params.superres_final ||
+               params.superres_crf != 10 || params.superres_pix_fmt) {
         fprintf(stderr,
-                "h3: warning: --superres-output/--superres-crf ignored "
+                "h3: warning: --superres-output/--superres-final/"
+                "--superres-crf/--superres-pix-fmt ignored "
                 "without --superres hq4\n");
     }
     if (prompt && params.steps >= 2 && params.steps <= 7 &&
@@ -1165,6 +1200,9 @@ int main(int argc, char **argv) {
         if (params.superres_mode == H3_SUPERRES_HQ4 &&
             params.superres_output)
             fprintf(stderr, "h3: wrote HQ 4x %s\n", params.superres_output);
+        if (params.superres_mode == H3_SUPERRES_HQ4 &&
+            params.superres_final)
+            fprintf(stderr, "h3: wrote HQ 2x %s\n", params.superres_final);
         if (cli.frames_dir)
             fprintf(stderr, "h3: wrote frames to %s\n", cli.frames_dir);
     } else if (!info) {

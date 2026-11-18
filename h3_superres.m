@@ -56,9 +56,9 @@ static CVPixelBufferRef h3_sr_make_pb(size_t w, size_t h) {
     return (r == kCVReturnSuccess && pb) ? pb : NULL;
 }
 
-/* Packed RGB24 -> RGBA16F [0,1]. */
-static int h3_sr_rgb24_to_rgah(const uint8_t *rgb, size_t w, size_t h,
-                               CVPixelBufferRef pb) {
+/* Packed RGB f32 [0,1] -> RGBA16F [0,1]. */
+static int h3_sr_f32_to_rgah(const float *rgb, size_t w, size_t h,
+                             CVPixelBufferRef pb) {
     if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return 0;
     __fp16 *dst = (__fp16 *)CVPixelBufferGetBaseAddress(pb);
     size_t stride = CVPixelBufferGetBytesPerRow(pb) / sizeof(__fp16);
@@ -67,12 +67,13 @@ static int h3_sr_rgb24_to_rgah(const uint8_t *rgb, size_t w, size_t h,
         return 0;
     }
     for (size_t y = 0; y < h; y++) {
-        const uint8_t *s = rgb + y * w * 3;
+        const float *s = rgb + y * w * 3;
         __fp16 *d = dst + y * stride;
         for (size_t x = 0; x < w; x++) {
-            d[x*4+0] = (__fp16)(s[x*3+0] / 255.f);
-            d[x*4+1] = (__fp16)(s[x*3+1] / 255.f);
-            d[x*4+2] = (__fp16)(s[x*3+2] / 255.f);
+            float r = s[x*3+0], g = s[x*3+1], b = s[x*3+2];
+            d[x*4+0] = (__fp16)(r < 0.f ? 0.f : (r > 1.f ? 1.f : r));
+            d[x*4+1] = (__fp16)(g < 0.f ? 0.f : (g > 1.f ? 1.f : g));
+            d[x*4+2] = (__fp16)(b < 0.f ? 0.f : (b > 1.f ? 1.f : b));
             d[x*4+3] = (__fp16)1.0f;
         }
     }
@@ -80,15 +81,10 @@ static int h3_sr_rgb24_to_rgah(const uint8_t *rgb, size_t w, size_t h,
     return 1;
 }
 
-static inline uint8_t h3_sr_clamp8(float v) {
-    if (v < 0.f) return 0;
-    if (v > 255.f) return 255;
-    return (uint8_t)lroundf(v);
-}
-
-/* RGBA16F -> packed RGB24. */
-static int h3_sr_rgah_to_rgb24(CVPixelBufferRef pb, uint8_t *rgb,
-                               size_t w, size_t h) {
+/* RGBA16F -> packed RGB f32, unclamped: the encoder's float input keeps the
+ * scaler's full range instead of rounding it to 8 bits here. */
+static int h3_sr_rgah_to_f32(CVPixelBufferRef pb, float *rgb,
+                             size_t w, size_t h) {
     if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) !=
         kCVReturnSuccess) return 0;
     const __fp16 *src = (const __fp16 *)CVPixelBufferGetBaseAddress(pb);
@@ -99,15 +95,21 @@ static int h3_sr_rgah_to_rgb24(CVPixelBufferRef pb, uint8_t *rgb,
     }
     for (size_t y = 0; y < h; y++) {
         const __fp16 *s = src + y * stride;
-        uint8_t *d = rgb + y * w * 3;
+        float *d = rgb + y * w * 3;
         for (size_t x = 0; x < w; x++) {
-            d[x*3+0] = h3_sr_clamp8((float)s[x*4+0] * 255.f);
-            d[x*3+1] = h3_sr_clamp8((float)s[x*4+1] * 255.f);
-            d[x*3+2] = h3_sr_clamp8((float)s[x*4+2] * 255.f);
+            d[x*3+0] = (float)s[x*4+0];
+            d[x*3+1] = (float)s[x*4+1];
+            d[x*3+2] = (float)s[x*4+2];
         }
     }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     return 1;
+}
+
+static inline uint8_t h3_sr_clamp8(float v) {
+    if (v < 0.f) return 0;
+    if (v > 255.f) return 255;
+    return (uint8_t)lroundf(v);
 }
 
 int h3_superres_hq4_preflight(int width, int height, char *err,
@@ -152,9 +154,8 @@ int h3_superres_hq4_preflight(int width, int height, char *err,
     return status;
 }
 
-int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
-                          int height, uint8_t **out, char *err,
-                          size_t err_size) {
+int h3_superres_hq4_f32(const float *src, int frames, int width, int height,
+                        float **out, char *err, size_t err_size) {
     h3_sr_set_err(err, err_size, "");
     if (out) *out = NULL;
     if (!src || !out || frames < 1) {
@@ -167,13 +168,13 @@ int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
     const size_t in_w = (size_t)width, in_h = (size_t)height;
     const size_t out_w = in_w * H3_SUPERRES_HQ4_SCALE;
     const size_t out_h = in_h * H3_SUPERRES_HQ4_SCALE;
-    const size_t in_bytes = in_w * in_h * 3;
-    const size_t out_bytes = out_w * out_h * 3;
-    if (out_bytes == 0 || (size_t)frames > SIZE_MAX / out_bytes) {
+    const size_t in_floats = in_w * in_h * 3;
+    const size_t out_floats = out_w * out_h * 3;
+    if (out_floats == 0 || (size_t)frames > SIZE_MAX / out_floats) {
         h3_sr_set_err(err, err_size, "super-resolution output too large");
         return 11;
     }
-    uint8_t *pixels = malloc(out_bytes * (size_t)frames);
+    float *pixels = malloc(out_floats * (size_t)frames * sizeof(float));
     if (!pixels) {
         h3_sr_set_err(err, err_size, "out of memory for super-resolution frames");
         return 12;
@@ -206,7 +207,7 @@ int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
                     h3_sr_set_err(err, err_size,
                                   "cannot allocate HQ 4x pixel buffers");
                     rc = 14;
-                } else if (!h3_sr_rgb24_to_rgah(src + (size_t)i * in_bytes,
+                } else if (!h3_sr_f32_to_rgah(src + (size_t)i * in_floats,
                                                 in_w, in_h, src_pb)) {
                     h3_sr_set_err(err, err_size, "HQ 4x input conversion failed");
                     rc = 15;
@@ -244,8 +245,8 @@ int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
                         snprintf(err, err_size, "HQ 4x frame %d: %s", i,
                                  h3_sr_error_text(frame_error, "processing failed"));
                         rc = 17;
-                    } else if (!h3_sr_rgah_to_rgb24(dst_pb,
-                                   pixels + (size_t)i * out_bytes, out_w, out_h)) {
+                    } else if (!h3_sr_rgah_to_f32(dst_pb,
+                                   pixels + (size_t)i * out_floats, out_w, out_h)) {
                         h3_sr_set_err(err, err_size,
                                       "HQ 4x output conversion failed");
                         rc = 18;
@@ -265,4 +266,44 @@ int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
     }
     *out = pixels;
     return 0;
+}
+
+/* RGB24 route: exact u8/255 values through the float core, rounded back the
+ * same way as before, so the pixel output stays bit-identical. */
+int h3_superres_hq4_rgb24(const uint8_t *src, int frames, int width,
+                          int height, uint8_t **out, char *err,
+                          size_t err_size) {
+    h3_sr_set_err(err, err_size, "");
+    if (out) *out = NULL;
+    if (!src || frames < 1 || width < 1 || height < 1) {
+        h3_sr_set_err(err, err_size, "invalid super-resolution arguments");
+        return 10;
+    }
+    const size_t in_count = (size_t)frames * (size_t)width * (size_t)height * 3;
+    const size_t out_w = (size_t)width * H3_SUPERRES_HQ4_SCALE;
+    const size_t out_h = (size_t)height * H3_SUPERRES_HQ4_SCALE;
+    const size_t out_count = (size_t)frames * out_w * out_h * 3;
+    float *in = malloc(in_count * sizeof(float));
+    float *extended = NULL;
+    uint8_t *pixels = NULL;
+    int rc = 12;
+    if (!in) goto done;
+    for (size_t i = 0; i < in_count; i++) in[i] = src[i] / 255.f;
+    rc = h3_superres_hq4_f32(in, frames, width, height, &extended,
+                             err, err_size);
+    if (rc) goto done;
+    pixels = malloc(out_count);
+    if (!pixels) {
+        rc = 12;
+        goto done;
+    }
+    for (size_t i = 0; i < out_count; i++)
+        pixels[i] = h3_sr_clamp8(extended[i] * 255.f);
+    *out = pixels;
+    pixels = NULL;
+done:
+    free(in);
+    free(extended);
+    free(pixels);
+    return rc;
 }

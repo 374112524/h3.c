@@ -604,16 +604,60 @@ static void *stream_thread(void *opaque) {
     return NULL;
 }
 
+/* Packed RGB f32 -> planar GBR f32 (ffmpeg's gbrpf32le), one frame of scratch
+ * at a time so a 4x sequence never needs a second full-size buffer. */
+typedef struct {
+    int descriptor;
+    const float *frames;
+    size_t frame_floats;
+    int frame_count;
+    int error;
+} f32_stream_writer;
+
+static void *f32_stream_thread(void *opaque) {
+    f32_stream_writer *writer = opaque;
+    size_t plane_floats = writer->frame_floats / 3;
+    float *planar = malloc(writer->frame_floats * sizeof(float));
+    if (!planar) {
+        writer->error = ENOMEM;
+        close(writer->descriptor);
+        writer->descriptor = -1;
+        return NULL;
+    }
+    char error[128];
+    for (int frame = 0; frame < writer->frame_count && !writer->error; frame++) {
+        const float *packed = writer->frames + (size_t)frame * writer->frame_floats;
+        for (size_t pixel = 0; pixel < plane_floats; pixel++) {
+            /* gbrpf32le plane order is G, B, R — not R, G, B. */
+            planar[pixel] = packed[3 * pixel + 1];
+            planar[plane_floats + pixel] = packed[3 * pixel + 2];
+            planar[2 * plane_floats + pixel] = packed[3 * pixel];
+        }
+        if (!write_all(writer->descriptor, (const uint8_t *)planar,
+                       writer->frame_floats * sizeof(float),
+                       error, sizeof(error))) {
+            writer->error = EIO;
+            break;
+        }
+    }
+    free(planar);
+    close(writer->descriptor);
+    writer->descriptor = -1;
+    return NULL;
+}
+
 static int close_action(posix_spawn_file_actions_t *actions, int descriptor,
                         int keep_a, int keep_b) {
     return descriptor == keep_a || descriptor == keep_b ? 0 :
            posix_spawn_file_actions_addclose(actions, descriptor);
 }
 
-static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
-                                   int frame_count, int width, int height,
+static int h3_ffmpeg_write_av_impl(const char *path, const void *frames,
+                                   int float_input, int frame_count,
+                                   int width, int height,
                                    int fps, const float *pcm, int samples,
                                    int channels, int sample_rate, int crf,
+                                   const char *pix_fmt,
                                    char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!path || !*path || !frames || frame_count < 1 || width < 2 ||
@@ -622,9 +666,16 @@ static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
         fail(error, error_size, "invalid FFmpeg A/V output arguments");
         return 0;
     }
+    if (strcmp(pix_fmt, "yuv420p") && strcmp(pix_fmt, "yuv444p") &&
+        strcmp(pix_fmt, "yuv444p10le")) {
+        fail(error, error_size, "unsupported output pixel format %s", pix_fmt);
+        return 0;
+    }
     size_t pixels = (size_t)width * (size_t)height;
+    size_t element_size = float_input ? sizeof(float) : 1;
     if (pixels > SIZE_MAX / 3 ||
         (size_t)frame_count > SIZE_MAX / (pixels * 3) ||
+        (size_t)frame_count * pixels * 3 > SIZE_MAX / element_size ||
         (size_t)samples > SIZE_MAX / (size_t)channels ||
         (size_t)samples * (size_t)channels > SIZE_MAX / sizeof(float)) {
         fail(error, error_size, "A/V stream size overflows");
@@ -668,14 +719,15 @@ static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
     snprintf(audio_input, sizeof(audio_input), "pipe:%d", audio_target);
     char *arguments[] = {
         "ffmpeg", "-y", "-loglevel", "error",
-        "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-f", "rawvideo", "-pixel_format",
+        (char *)(float_input ? "gbrpf32le" : "rgb24"),
         "-video_size", size, "-framerate", rate,
         "-i", "pipe:0",
         "-f", "f32le", "-ar", audio_rate, "-ac", audio_channels,
         "-i", audio_input,
         "-map", "0:v:0", "-map", "1:a:0",
         "-c:v", "libx264", "-preset", "fast", "-crf", crf_string,
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+        "-pix_fmt", (char *)pix_fmt, "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart", (char *)path, NULL
     };
     posix_spawn_file_actions_t actions;
@@ -712,16 +764,23 @@ static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
     stream_writer video = {
         video_pipe[1], frames, (size_t)frame_count * pixels * 3, 0
     };
+    f32_stream_writer video_f32 = {
+        video_pipe[1], frames, pixels * 3, frame_count, 0
+    };
     stream_writer audio = {
         audio_pipe[1], (const uint8_t *)interleaved,
         pcm_elements * sizeof(*interleaved), 0
     };
     pthread_t video_thread, audio_thread;
-    int video_code = pthread_create(&video_thread, NULL, stream_thread, &video);
+    int video_code = pthread_create(&video_thread, NULL,
+                                    float_input ? f32_stream_thread :
+                                                  stream_thread,
+                                    float_input ? (void *)&video_f32 :
+                                                  (void *)&video);
     int audio_code = pthread_create(&audio_thread, NULL, stream_thread, &audio);
     if (video_code) {
-        close(video.descriptor);
-        video.descriptor = -1;
+        close(video_pipe[1]);
+        video_pipe[1] = -1;
     }
     if (audio_code) {
         close(audio.descriptor);
@@ -731,6 +790,7 @@ static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
     if (!audio_code) pthread_join(audio_thread, NULL);
     sigaction(SIGPIPE, &previous, NULL);
     free(interleaved);
+    int video_error = float_input ? video_f32.error : video.error;
 
     int status = 0;
     while (waitpid(child, &status, 0) < 0) {
@@ -743,9 +803,9 @@ static int h3_ffmpeg_write_av_impl(const char *path, const uint8_t *frames,
              strerror(video_code ? video_code : audio_code));
         return 0;
     }
-    if (video.error || audio.error) {
+    if (video_error || audio.error) {
         fail(error, error_size, "cannot stream generated A/V to FFmpeg: %s",
-             strerror(video.error ? video.error : audio.error));
+             strerror(video_error ? video_error : audio.error));
         return 0;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
@@ -761,9 +821,9 @@ int h3_ffmpeg_write_av_rgb24_f32(const char *path, const uint8_t *frames,
                                  int fps, const float *pcm, int samples,
                                  int channels, int sample_rate,
                                  char *error, size_t error_size) {
-    return h3_ffmpeg_write_av_impl(path, frames, frame_count, width, height,
+    return h3_ffmpeg_write_av_impl(path, frames, 0, frame_count, width, height,
                                    fps, pcm, samples, channels, sample_rate,
-                                   18, error, error_size);
+                                   18, "yuv420p", error, error_size);
 }
 
 /* Optional quality override for the extra super-resolved MP4: HQ 4x produces
@@ -774,7 +834,73 @@ int h3_ffmpeg_write_av_rgb24_f32_crf(const char *path, const uint8_t *frames,
                                      int channels, int sample_rate, int crf,
                                      char *error, size_t error_size) {
     if (crf < 0 || crf > 51) crf = 18;
-    return h3_ffmpeg_write_av_impl(path, frames, frame_count, width, height,
+    return h3_ffmpeg_write_av_impl(path, frames, 0, frame_count, width, height,
                                    fps, pcm, samples, channels, sample_rate,
-                                   crf, error, error_size);
+                                   crf, "yuv420p", error, error_size);
+}
+
+/* Float super-resolved feed: packed RGB f32 streams as gbrpf32le, so the
+ * scaler's sub-8-bit output reaches the encoder without an RGB24 round trip.
+ * pix_fmt selects yuv420p, yuv444p or yuv444p10le; NULL means yuv420p. Note
+ * x264's CRF scale is bit-depth dependent: 10-bit needs roughly crf-6 for the
+ * same quantizer, so a 10-bit delivery master wants crf 4-6, not 10-12. */
+int h3_ffmpeg_write_av_rgb_f32(const char *path, const float *frames,
+                               int frame_count, int width, int height,
+                               int fps, const float *pcm, int samples,
+                               int channels, int sample_rate, int crf,
+                               const char *pix_fmt,
+                               char *error, size_t error_size) {
+    if (crf < 0 || crf > 51) crf = 18;
+    if (!pix_fmt || !*pix_fmt) pix_fmt = "yuv420p";
+    return h3_ffmpeg_write_av_impl(path, frames, 1, frame_count, width, height,
+                                   fps, pcm, samples, channels, sample_rate,
+                                   crf, pix_fmt, error, error_size);
+}
+
+/* Delivery derivative of the super-resolved master: lanczos down 2x, then
+ * H.264 CRF 18 yuv420p with the master's audio copied. Measured on the 4x
+ * frame: downscaling first lifts sharpness retention from ~39% to ~85%
+ * versus encoding 18 at full resolution, and passing through the CRF 10
+ * master costs under 1% extra versus downscaling the lossless source. */
+int h3_ffmpeg_derive_down2(const char *master, const char *path, int crf,
+                           char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!master || !*master || !path || !*path) {
+        fail(error, error_size, "invalid FFmpeg derivative arguments");
+        return 0;
+    }
+    if (crf < 0 || crf > 51) crf = 18;
+    if (!make_parents(path, error, error_size)) return 0;
+    char crf_string[16];
+    snprintf(crf_string, sizeof(crf_string), "%d", crf);
+    char *arguments[] = {
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", (char *)master,
+        "-vf", "scale=iw/2:ih/2:flags=lanczos",
+        "-c:v", "libx264", "-preset", "fast", "-crf", crf_string,
+        "-pix_fmt", "yuv420p", "-c:a", "copy",
+        "-movflags", "+faststart", (char *)path, NULL
+    };
+    posix_spawn_file_actions_t actions;
+    int code = posix_spawn_file_actions_init(&actions);
+    pid_t child = -1;
+    if (!code) code = posix_spawnp(&child, ffmpeg_program(), &actions, NULL,
+                                    arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (code) {
+        fail(error, error_size, "cannot start FFmpeg: %s", strerror(code));
+        return 0;
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        fail(error, error_size, "cannot wait for FFmpeg: %s", strerror(errno));
+        return 0;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fail(error, error_size, "FFmpeg exited with status %d",
+             WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
+    return 1;
 }

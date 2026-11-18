@@ -513,27 +513,63 @@ and clicking 开始生成, which reproduced `2047c792433a29fdc3b424c26e4d53fe` i
 
 ### 12. Optional HQ 4x super resolution (macOS 26+)
 
-`--superres hq4` writes one extra 4x MP4 **after** the main video is finished.
-It is off by default and does not change the normal output at all. The extra
-file is built from the in-memory decoded frames plus the generated audio, so
-there is no PPM/PNG staging, no re-decode and no audio remux.
+`--superres hq4` writes two extra MP4s **after** the main video is finished:
+a 4x master and a 2x delivery derivative. It is off by default and does not
+change the normal output at all. Both files are built from the in-memory
+decoded frames plus the generated audio, so there is no PPM/PNG staging, no
+re-decode and no audio remux.
 
 ```sh
 ./h3 -d ./MiniMax-H3 -p "A paper boat on calm water." \
   --width 864 --height 480 --frames 22 --steps 4 \
   --superres hq4 -o outputs/clip.mp4
-# writes outputs/clip.mp4 and outputs/clip_hq4x.mp4 (3456x1920)
+# writes outputs/clip.mp4, outputs/clip_hq4x.mp4 (3456x1920, CRF 10 master)
+# and outputs/clip_hq2x.mp4 (1728x960, CRF 18 delivery)
 ```
 
-`--superres-output PATH` overrides the derived `<stem>_hq4x.mp4` name.
+`--superres-output PATH` overrides the derived `<stem>_hq4x.mp4` master name;
+`--superres-final PATH` overrides the `<stem>_hq2x.mp4` derivative.
 
-`--superres-crf N` sets the H.264 CRF for **only** the 4x file (default 18; the
-main output is unchanged). This matters more than it looks: HQ 4x generates
-fine high-frequency detail and the default CRF quantizes most of it away.
-Measured on one 864x480 -> 3456x1920 frame, relative to the lossless 4x frame:
-CRF 18 keeps ~39% of the edge sharpness, CRF 12 ~73%, CRF 10 ~92%, at roughly
-1x / 4x / 6.6x file size. Use 10-12 when the 4x file is a delivery master and
-keep 18 when it is just an intermediate.
+The delivery pipeline is **lossless float -> CRF 10 master -> lanczos down 2x
+-> CRF 18 final**. The master keeps the generated high frequencies; the
+downscale averages the finest ones out before the delivery quantizer sees
+them, so the 2x file keeps most of the perceived sharpness at a fraction of
+the master's size. Derive once, at the end: never re-encode an already-CRF-18
+file, and never downscale after a lossy 18 pass if a cleaner source exists.
+
+`--superres-crf N` sets the H.264 CRF for **only** the 4x master (default 10;
+the main output and the CRF 18 derivative are unchanged). This matters more
+than it looks: HQ 4x generates fine high-frequency detail and a delivery CRF
+quantizes most of it away. Measured on one 864x480 -> 3456x1920 frame,
+relative to the lossless 4x frame: CRF 18 keeps ~39% of the edge sharpness,
+CRF 12 ~73%, CRF 10 ~92%, at roughly 1x / 4x / 6.6x file size. Re-verified
+from the same lossless frame (`outputs/vtsr/e2e/hq_lossless.ppm`, sharpness =
+normalized Laplacian variance): 38.7% / 72.4% / 91.5%, and at CRF 18 yuv444p
+measures the same as yuv420p (38.5%) — the loss there is CRF quantization,
+not chroma subsampling. Downscaling first changes the picture: lossless ->
+down 2x -> CRF 18 keeps ~85% at 2x resolution, and routing through the CRF 10
+master first costs nothing measurable (same-source e2e: 86.2% via the master
+vs 85.5% direct, within metric noise). On that run the 4x CRF 10 master was
+13.2 MB and the 2x CRF 18 delivery file 0.62 MB — 21x smaller — with the
+audio copied, not re-encoded.
+
+`--superres-pix-fmt FMT` selects the 4x file's pixel format: `yuv420p`
+(default), `yuv444p`, or `yuv444p10le`. The whole super-resolved chain is
+float: the VAE decode feeds the scaler as f32 (no RGB24 quantization before
+it, which the scaler would amplify as banding), and the scaler's RGBA16F
+output streams to ffmpeg as `gbrpf32le` (no RGB24 rounding after it). The
+10-bit 4:4:4 route keeps the sub-8-bit gradients and full chroma resolution
+that the 8-bit 4:2:0 default discards; a float ramp through it holds 876 luma
+levels at CRF 0 versus 220 for yuv420p. **x264's CRF scale is bit-depth
+dependent**: at 10-bit, CRF 10 keeps only ~65% sharpness while CRF 4 keeps
+~100% (the quantizer offset is about 6), so pair `yuv444p10le` with
+`--superres-crf 4`..`6`, not 10-12. The 10-bit file is a delivery master —
+many players only handle 8-bit 4:2:0 H.264.
+
+```sh
+./h3 ... --superres hq4 --superres-pix-fmt yuv444p10le --superres-crf 4 \
+  -o outputs/clip.mp4   # clip_hq4x.mp4 is a 10-bit 4:4:4 master
+```
 
 - Backed by Apple `VTFrameProcessor` / `VTSuperResolutionScalerConfiguration`,
   weak-linked so the binary still launches on older macOS. On an unsupported
@@ -546,9 +582,15 @@ keep 18 when it is just an intermediate.
 - The HQ input must be at most 1920 on each side; that cap applies to the input,
   not the 4x output. Output is always exactly 4x with no cover/fit resampling -
   use an external scaler when the delivery size differs.
-- Pixel output is bit-identical to the standalone `outputs/vtsr/vtsr.m --mode hq
-  --type image` tool (verified `maxdiff=0`); roughly 0.15-0.33 s/frame at
-  864x480 on this machine, plus the extra H.264 encode.
+- The `h3_superres_hq4_rgb24` API stays bit-identical to the standalone
+  `outputs/vtsr/vtsr.m --mode hq --type image` tool (it is a thin u8 wrapper
+  over the float core; verified 0 differing bytes on a same-source frame).
+  The engine itself feeds the float API. Same-source A/B on the VAE's f32
+  output: 16.5% of the 4x pixels differ from the u8-quantized route (max
+  12/255, PSNR 54.7 dB between routes) while edge sharpness is unchanged
+  (ratio 1.0004) — the float feed preserves sub-8-bit gradients the scaler
+  would otherwise amplify as banding, it does not add sharpness. Roughly
+  0.15-0.33 s/frame at 864x480 on this machine, plus the extra H.264 encode.
 
 ### 13. Generate a still image
 

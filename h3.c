@@ -3016,14 +3016,48 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         /* Optional HQ 4x pass: one extra MP4 written from the in-memory decoded
          * frames plus the generated audio. The main output is already on disk,
          * so a failure here is reported but never destroys it. No PPM/PNG
-         * staging, no re-decode, and no audio remux. */
+         * staging, no re-decode, and no audio remux. The feed stays float:
+         * quantizing the VAE decode to RGB24 first would discard sub-8-bit
+         * detail the scaler then amplifies as banding. */
         if (params->superres_mode == H3_SUPERRES_HQ4 &&
             params->superres_output && *params->superres_output) {
-            uint8_t *sr_pixels = NULL;
+            float *sr_pixels = NULL;
+            const float *sr_feed = frames.rgb;
+            float *sr_resized = NULL;
+            if (output_width != frames.width || output_height != frames.height) {
+                if (!h3_resize_rgb_f32_high_quality(
+                        frames.rgb, frames.frames, frames.width, frames.height,
+                        output_width, output_height, &sr_resized)) {
+                    h3_set_error(ctx,
+                                 "cannot resize frames for super-resolution");
+                    goto cleanup;
+                }
+                sr_feed = sr_resized;
+            }
             h3_progress_emit(&progress, "SuperRes", 0, frames.frames);
-            if (h3_superres_hq4_rgb24(rgb8, frames.frames, output_width,
-                                      output_height, &sr_pixels,
-                                      detail, sizeof(detail)) != 0) {
+            if (getenv("H3_SR_FEED_DUMP")) {
+                /* Diagnostic: the exact float feed, so an offline probe can
+                 * A/B the u8-quantized route against the float route on the
+                 * same source. */
+                char path[512];
+                snprintf(path, sizeof(path), "%s/sr_feed.f32",
+                         getenv("H3_SR_FEED_DUMP"));
+                FILE *file = fopen(path, "wb");
+                if (file) {
+                    fwrite(sr_feed, sizeof(float),
+                           (size_t)frames.frames * output_width *
+                               output_height * 3, file);
+                    fclose(file);
+                    fprintf(stderr, "h3: super-res feed dumped to %s "
+                            "(%dx%d, %d frames)\n", path, output_width,
+                            output_height, frames.frames);
+                }
+            }
+            int sr_rc = h3_superres_hq4_f32(sr_feed, frames.frames,
+                                            output_width, output_height,
+                                            &sr_pixels, detail, sizeof(detail));
+            free(sr_resized);
+            if (sr_rc != 0) {
                 free(sr_pixels);
                 h3_set_error(ctx,
                              "super-resolution failed (main output kept): %s",
@@ -3032,19 +3066,34 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             }
             h3_progress_emit(&progress, "SuperRes", frames.frames,
                              frames.frames);
-            if (!h3_ffmpeg_write_av_rgb24_f32_crf(
+            if (!h3_ffmpeg_write_av_rgb_f32(
                     params->superres_output, sr_pixels, frames.frames,
                     output_width * H3_SUPERRES_HQ4_SCALE,
                     output_height * H3_SUPERRES_HQ4_SCALE, H3_FPS,
                     waveform.pcm, waveform.samples, waveform.channels,
                     waveform.sample_rate, params->superres_crf,
-                    detail, sizeof(detail))) {
+                    params->superres_pix_fmt, detail, sizeof(detail))) {
                 free(sr_pixels);
                 h3_set_error(ctx, "cannot write super-resolved video: %s",
                              detail);
                 goto cleanup;
             }
             free(sr_pixels);
+            /* Delivery derivative: master -> lanczos down 2x -> CRF 18.
+             * The master keeps the detail; the downscale averages out the
+             * finest frequencies before the delivery quantizer sees them. */
+            if (params->superres_final && *params->superres_final) {
+                h3_progress_emit(&progress, "HQ2x", 0, 1);
+                if (!h3_ffmpeg_derive_down2(params->superres_output,
+                                            params->superres_final, 18,
+                                            detail, sizeof(detail))) {
+                    h3_set_error(ctx,
+                                 "cannot derive the 2x delivery video: %s",
+                                 detail);
+                    goto cleanup;
+                }
+                h3_progress_emit(&progress, "HQ2x", 1, 1);
+            }
         }
     }
     result = calloc(1, sizeof(*result));
