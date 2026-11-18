@@ -274,7 +274,7 @@ static char *h3_prepared_key(const char *conditioning,
             &key,
             "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d|shift=%.6g/%.6g"
-            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%.3f:%.3f"
+            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%d:%.3f"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, params->frames,
             steps, params->dit_layers, params->core_reuse,
@@ -283,7 +283,7 @@ static char *h3_prepared_key(const char *conditioning,
             params->ssd_streaming, sigma_shift, audio_shift,
             sampler ? sampler : "euler",
             params->draft_steps, render_width / 2, render_height / 2,
-            params->sparse_attention, (double)params->sparse_start,
+            params->sparse_attention, params->sparse_start,
             (double)params->sparse_tau,
             params->use_slower_bf16_mlp,
             params->use_slower_bf16_qkv,
@@ -1021,8 +1021,8 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "sparse attention must be zero or one");
         return 0;
     }
-    if (!(params->sparse_start >= 0.0f) || params->sparse_start >= 1.0f) {
-        h3_set_error(ctx, "sparse start must be in [0, 1)");
+    if (params->sparse_start < 0 || params->sparse_start > params->steps) {
+        h3_set_error(ctx, "sparse start must be a step index in [0, steps]");
         return 0;
     }
     if (!(params->sparse_tau >= 0.0f) || params->sparse_tau > 4.0f) {
@@ -1044,6 +1044,19 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
     }
     if (params->token_reduction != 0 && params->token_reduction != 1) {
         h3_set_error(ctx, "token reduction must be zero or one");
+        return 0;
+    }
+    /* Rule: token reduction and sparse attention must not run together. Both
+     * reduce the same DiT attention work, so stacking them barely adds speed,
+     * and their composition errors compound (measured 0.73-0.78 SSIM vs dense
+     * when combined, unwatchable drift) — worse than either mode alone. Pick
+     * one: --token-reduction (optionally windowed to tail steps via
+     * H3_TOKEN_REDUCTION_STEPS) or --attention sol. */
+    if (params->token_reduction && params->sparse_attention) {
+        h3_set_error(ctx,
+            "token reduction and sparse attention cannot be combined "
+            "(stacking wrecks composition); use one of --token-reduction or "
+            "--attention sol");
         return 0;
     }
     if (params->use_int8_row_fc2 != 0 &&
@@ -1687,13 +1700,26 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
      * frames. Rebind the local params so the conditioning cache key, layout
      * and temporal shape all see the same frame count. */
     h3_params effective = *params;
-    if (effective.frames < 22) {
+    if (effective.frames < 22 && !effective.image) {
         fprintf(stderr,
                 "h3: frames %d raised to the trained 22-frame decoder chunk\n",
                 params->frames);
         effective.frames = 22;
     }
     params = &effective;
+    if (params->image && params->draft_steps) {
+        h3_set_error(ctx, "image mode takes no draft steps");
+        return NULL;
+    }
+    /* Image references are encoded as single-frame latents, so they fit the
+     * one-token target; reference video and audio still assume the requested
+     * frame count and stay out of image mode. */
+    for (size_t index = 0; index < params->reference_count; index++) {
+        if (params->references[index].kind != H3_REFERENCE_IMAGE) {
+            h3_set_error(ctx, "image mode takes image references only");
+            return NULL;
+        }
+    }
     int render_width = params->render_width ? params->render_width :
                                                params->width;
     int render_height = params->render_height ? params->render_height :
@@ -1892,8 +1918,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     /* The decoder caches its weights in the requested compute mode. */
     const char *vae_env = getenv("H3_VAE_COMPUTE_MODE");
-    const char *decoder_mode = vae_env && !strcmp(vae_env, "bf16") ?
-        "bf16" : "f32";
+    const char *decoder_mode = vae_env && !strcmp(vae_env, "f32") ?
+        "f32" : "bf16";
     h3_key decoder_cache_key = {0};
     if (!h3_key_append(&decoder_cache_key, "%s|%dx%d|compute=%s", vae_path,
                        latent_h, latent_w, decoder_mode) ||
@@ -2757,11 +2783,11 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         goto cleanup;
     }
     if (params->sparse_attention && getenv("H3_SPARSE_STATS"))
-        fprintf(stderr, "h3: Sol-Attn from step %.0f%% of the schedule, tau "
-                "%.2f, dense below %d tokens\n", 100.0 * params->sparse_start,
+        fprintf(stderr, "h3: Sol-Attn from step %d, tau "
+                "%.2f, dense below %d tokens\n", params->sparse_start,
                 (double)sparse_tau, sparse_min_tokens);
     if (progress.cancelled) goto cleanup;
-    if (params->preview_denoise && !have_draft) {
+    if (params->preview_denoise && !have_draft && !params->image) {
         h3_progress_emit(&progress, "preview VAE load", 0, 36);
         preview_decoder = h3_acquire_video_decoder(
             ctx, decoder_key, vae_path, latent_h, latent_w,
@@ -2916,7 +2942,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     free(audio);
     audio = NULL;
     if (progress.cancelled) goto cleanup;
-    if (!preview_decoder && ctx->cache_enabled) {
+    if (!preview_decoder && ctx->cache_enabled && !params->image) {
         h3_progress_emit(&progress, "video VAE load", 0, 36);
         preview_decoder = h3_acquire_video_decoder(
             ctx, decoder_key, vae_path, latent_h, latent_w,

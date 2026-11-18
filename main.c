@@ -27,8 +27,9 @@ static void usage(const char *program) {
         "  -o, --output PATH      Output MP4, or PNG with --still (default:\n"
         "                         outputs/h3.mp4 / outputs/h3.png)\n"
         "      --still            Write one still image instead of a video.\n"
-        "                         Accepts --frames 1 and raises the 768p\n"
-        "                         ceiling to a 2K canvas automatically\n"
+        "                         --frames 1 switches to single-latent-frame\n"
+        "                         image mode; raises the 768p ceiling to a\n"
+        "                         2K canvas automatically\n"
         "      --width N          Output width (default: 864)\n"
         "      --height N         Output height (default: 480)\n"
         "      --render-width N   Lower internal model width (optional)\n"
@@ -56,7 +57,8 @@ static void usage(const char *program) {
         "      --token-reduction  Pair video tokens in middle DiT blocks\n"
         "      --ssd-streaming    Stream original BF16 DiT layers from SSD\n"
         "      --use-int8-row-fc2 Faster one-scale int8 FC2 (M5)\n"
-        "      --vae-bf16         Decode the video VAE in BF16 (approx. 3x faster)\n"
+        "      --vae-bf16         Decode the video VAE in BF16 (default; ~3x faster)\n"
+        "      --vae-f32          Decode the video VAE in F32 (bit-identical reference)\n"
         "      --use-reference-rope  Disable native 256 RoPE adaptation\n"
         "      --use-slower-bf16-mlp  Force close-reference BF16/MPS MLP\n"
         "      --use-slower-bf16-qkv  Force close-reference BF16 QKV\n"
@@ -105,8 +107,8 @@ static void usage(const char *program) {
         "                         finish at full size in the same run (one pass)\n"
         "      --latent-upscaler PATH  Latent upscaler safetensors (draft steps)\n"
         "      --attention NAME   DiT self-attention: dense (default) or sol\n"
-        "      --sparse-start N   Start sparse attention after this fraction of\n"
-        "                         the schedule (default: 0)\n"
+        "      --sparse-start N   Start sparse attention at denoise step N\n"
+        "                         (0-based); first N steps stay dense (default: 0)\n"
         "      --sparse-tau N     Sol-Attn routing threshold in standard\n"
         "                         deviations of the pooled scores, 0.5..4\n"
         "                         (default: 1.3; higher is sparser)\n"
@@ -179,20 +181,6 @@ static float parse_shift(const char *value, const char *label) {    char *end = 
     double parsed = strtod(value, &end);
     if (errno || !end || *end || !isfinite(parsed) || parsed < 0.0 ||
         parsed > 100.0) {
-        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
-        exit(2);
-    }
-    return (float)parsed;
-}
-
-/* Sparse-attention knobs: fractions in [0, 1]. The engine applies the stricter
- * per-field bounds (sparse start excludes 1, tau stays within [0, 4]). */
-static float parse_fraction(const char *value, const char *label) {
-    char *end = NULL;
-    errno = 0;
-    double parsed = strtod(value, &end);
-    if (errno || !end || *end || !isfinite(parsed) || parsed < 0.0 ||
-        parsed > 1.0) {
         fprintf(stderr, "h3: invalid %s: %s\n", label, value);
         exit(2);
     }
@@ -604,6 +592,7 @@ int main(int argc, char **argv) {
            OPT_SSD_STREAMING,
            OPT_USE_INT8_ROW_FC2,
            OPT_VAE_BF16,
+           OPT_VAE_F32,
            OPT_USE_REFERENCE_ROPE,
            OPT_USE_SLOWER_BF16_MLP,
            OPT_USE_SLOWER_BF16_QKV,
@@ -654,6 +643,7 @@ int main(int argc, char **argv) {
         {"ssd-streaming", no_argument, NULL, OPT_SSD_STREAMING},
         {"use-int8-row-fc2", no_argument, NULL, OPT_USE_INT8_ROW_FC2},
         {"vae-bf16", no_argument, NULL, OPT_VAE_BF16},
+        {"vae-f32", no_argument, NULL, OPT_VAE_F32},
         {"use-reference-rope", no_argument, NULL, OPT_USE_REFERENCE_ROPE},
         {"use-slower-bf16-mlp", no_argument, NULL,
          OPT_USE_SLOWER_BF16_MLP},
@@ -829,6 +819,9 @@ int main(int argc, char **argv) {
             case OPT_VAE_BF16:
                 setenv("H3_VAE_COMPUTE_MODE", "bf16", 1);
                 break;
+            case OPT_VAE_F32:
+                setenv("H3_VAE_COMPUTE_MODE", "f32", 1);
+                break;
             case OPT_USE_REFERENCE_ROPE:
                 params.use_reference_rope = 1;
                 break;
@@ -999,7 +992,7 @@ int main(int argc, char **argv) {
                 }
                 break;
             case OPT_SPARSE_START:
-                params.sparse_start = parse_fraction(optarg, "sparse start");
+                params.sparse_start = parse_int(optarg, "sparse start");
                 break;
             case OPT_SPARSE_TAU:
                 params.sparse_tau = parse_positive(optarg, "sparse tau");
@@ -1050,8 +1043,10 @@ int main(int argc, char **argv) {
             return 2;
         }
         /* A still runs the full 22-frame chunk and keeps the best frame, so
-         * the defaults are 22 frames on a square 1024 canvas. */
-        if (!frames_given) params.frames = 22;
+         * the defaults are 22 frames on a square 1024 canvas. --frames 1
+         * instead asks for the single-latent-frame image mode. */
+        if (frames_given && params.frames == 1) params.image = 1;
+        else if (!frames_given) params.frames = 22;
         if (!width_given && !height_given) {
             params.width = 1024;
             params.height = 1024;
@@ -1078,10 +1073,14 @@ int main(int argc, char **argv) {
                     "--frames-dir ignored\n");
             cli.frames_dir = NULL;
         }
-        fprintf(stderr,
-                "h3: still %dx%d, best of %d frames -> %s\n",
-                params.width, params.height,
-                h3_align_frame_count(params.frames), still_output);
+        if (params.image)
+            fprintf(stderr, "h3: image %dx%d, single latent frame -> %s\n",
+                    params.width, params.height, still_output);
+        else
+            fprintf(stderr,
+                    "h3: still %dx%d, best of %d frames -> %s\n",
+                    params.width, params.height,
+                    h3_align_frame_count(params.frames), still_output);
     }
     char superres_default_path[4096];
     char superres_final_path[4096];

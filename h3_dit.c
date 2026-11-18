@@ -140,7 +140,7 @@ struct h3_dit {
     h3_sparse_plan *sparse;
     int sparse_enabled;
     float sparse_tau;
-    float sparse_start;
+    int sparse_start;
     int sparse_min_tokens;
     int token_reduction;
     int token_reduction_active;
@@ -149,6 +149,13 @@ struct h3_dit {
     unsigned token_reduction_end;
     unsigned token_reduction_early_steps;
     unsigned token_reduction_early_end;
+    /* Denoiser-step window the reduction is active on. Default [0, UINT32_MAX)
+     * covers every step (bit-identical); H3_TOKEN_REDUCTION_STEPS narrows it to
+     * a subset of steps within a token-reduction run (e.g. only the tail). It
+     * does not enable stacking with sparse: the two modes are mutually
+     * exclusive at validation. */
+    unsigned token_reduction_step_begin;
+    unsigned token_reduction_step_end;
     float token_reduction_scale;
     float spatial_rope_scale;
     int bf16_final;
@@ -509,6 +516,33 @@ static int configure_token_reduction(h3_dit *dit, int requested,
             early_end = (unsigned)parsed_end;
         }
     }
+    /* Denoiser-step window. Default covers every step so the existing
+     * behaviour is bit-identical; an explicit BEGIN:END restricts the reduction
+     * to steps [BEGIN, END) within a token-reduction run. Sparse attention is a
+     * separate, mutually exclusive mode (rejected at validation), so this window
+     * never combines the two. */
+    unsigned step_begin = 0, step_end = UINT32_MAX;
+    const char *steps = getenv("H3_TOKEN_REDUCTION_STEPS");
+    if (steps && *steps) {
+        char *middle = NULL;
+        unsigned long parsed_begin = strtoul(steps, &middle, 10);
+        if (middle == steps || *middle != ':') {
+            fail(error, error_size,
+                 "H3_TOKEN_REDUCTION_STEPS must be BEGIN:END");
+            return 0;
+        }
+        char *tail = NULL;
+        unsigned long parsed_end = strtoul(middle + 1, &tail, 10);
+        if (tail == middle + 1 || *tail || parsed_begin >= parsed_end ||
+            parsed_end > 1000) {
+            fail(error, error_size,
+                 "token-reduction step window must satisfy "
+                 "0 <= BEGIN < END <= 1000");
+            return 0;
+        }
+        step_begin = (unsigned)parsed_begin;
+        step_end = (unsigned)parsed_end;
+    }
     float scale = 1.0f;
     const char *scale_text = getenv("H3_TOKEN_REDUCTION_SCALE");
     if (scale_text && *scale_text) {
@@ -549,6 +583,8 @@ static int configure_token_reduction(h3_dit *dit, int requested,
     dit->token_reduction_end = end;
     dit->token_reduction_early_steps = early_steps;
     dit->token_reduction_early_end = early_end;
+    dit->token_reduction_step_begin = step_begin;
+    dit->token_reduction_step_end = step_end;
     dit->token_reduction_scale = scale;
     dit->reduced_video_rows = (uint32_t)reduced_video;
     dit->token_baseline_rows = dit->video_rows - dit->reduced_video_rows;
@@ -2518,8 +2554,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
      * its own SDPA. */
     int sparse_attention = dit->sparse_enabled && !kv_pool &&
         (int)dit->layout.seq_len >= dit->sparse_min_tokens &&
-        (float)step >= dit->sparse_start *
-            (float)h3_dit_schedule_steps(dit->schedule);
+        step + h3_dit_schedule_first_step(dit->schedule) >= dit->sparse_start;
     if (sparse_attention &&
         (!dit->sparse || !h3_sparse_plan_fits(dit->sparse, &dit->layout, HEADS,
                                               dit->sparse_tau))) {
@@ -2607,6 +2642,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             if (h3_sparse_routed_fraction(dit->sparse, &fraction))
                 fprintf(stderr, "h3: Sol-Attn step %d routed %.1f%% of the "
                         "tiles\n", step, 100.0 * fraction);
+            h3_sparse_route_diag(dit->sparse, step);
         }
     } else if (kv_pool)
         OP(h3_gpu_sdpa_bf16_split(
@@ -2874,6 +2910,10 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         dit->core_forward_count % dit->core_reuse_interval == 0 ||
         step == h3_dit_schedule_steps(dit->schedule) - 1;
     int use_token_reduction = evaluate_core && dit->token_reduction &&
+        (unsigned)(step + h3_dit_schedule_first_step(dit->schedule)) >=
+            dit->token_reduction_step_begin &&
+        (unsigned)(step + h3_dit_schedule_first_step(dit->schedule)) <
+            dit->token_reduction_step_end &&
         !getenv("H3_DISABLE_TOKEN_REDUCTION");
     unsigned early_steps = dit->token_reduction_early_steps;
     /* The deeper early stack was tuned on 20-step runs; at <16 steps it
@@ -3168,7 +3208,7 @@ void h3_dit_set_seed(h3_dit *dit, uint64_t seed) {
 }
 
 int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
-                                float start_fraction, int min_tokens,
+                                int start_step, int min_tokens,
                                 char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!dit) return 0;
@@ -3182,8 +3222,10 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
         fail(error, error_size, "sparse tau must be in [0.5, 4]");
         return 0;
     }
-    if (!(start_fraction >= 0.0f) || start_fraction >= 1.0f) {
-        fail(error, error_size, "sparse start must be in [0, 1)");
+    int schedule_steps = h3_dit_schedule_steps(dit->schedule);
+    if (start_step < 0 || start_step > schedule_steps) {
+        fail(error, error_size,
+             "sparse start must be a step index in [0, %d]", schedule_steps);
         return 0;
     }
     if (min_tokens < 0) {
@@ -3192,7 +3234,7 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
     }
     dit->sparse_enabled = 1;
     dit->sparse_tau = tau;
-    dit->sparse_start = start_fraction;
+    dit->sparse_start = start_step;
     dit->sparse_min_tokens = min_tokens;
     /* The plan belongs to one canvas: drop whatever the last run left. */
     h3_sparse_plan_free(dit->sparse);

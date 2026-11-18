@@ -442,7 +442,11 @@ int h3_gpu_sol_route_f32(h3_gpu *gpu, h3_gpu_tensor *routes,
                          const h3_gpu_tensor *pooled_value,
                          const h3_gpu_tensor *key_variance,
                          const h3_sparse_args *args);
-int h3_gpu_sparse_attention_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+/* The sparse attention kernel: one-pass bf16 tensor-core (simdgroup_matrix)
+ * attention over the routed tiles, merged with the pooled tail. P is rounded
+ * to bf16, V is read directly, and the online-softmax output lives in plain
+ * registers. One threadgroup of 256 threads covers a 64-row query tile. */
+int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *query,
                                  const h3_gpu_tensor *key,
                                  const h3_gpu_tensor *value,

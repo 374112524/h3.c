@@ -17,6 +17,10 @@ enum {
 struct h3_dit_schedule {
     h3_gpu *gpu;
     int steps;
+    /* Global index of this schedule's first step. A full schedule starts at 0;
+     * a draft-run slice starts at the draft boundary, so step-window gates
+     * (sparse-start, token-reduction steps) can target global denoise steps. */
+    int first_step;
     uint32_t time_rows;
     uint32_t *video_rows;
     uint32_t *audio_rows;
@@ -522,6 +526,7 @@ h3_dit_schedule *h3_dit_schedule_slice(h3_dit_schedule *source, int first,
     if (!slice) return NULL;
     slice->gpu = owner->gpu;
     slice->steps = steps;
+    slice->first_step = owner->first_step + first;
     /* The tables span the owner's grid, and nothing sizes buffers from a
      * slice's time_rows. */
     slice->time_rows = owner->time_rows;
@@ -562,6 +567,10 @@ h3_dit_schedule *h3_dit_schedule_slice(h3_dit_schedule *source, int first,
 
 int h3_dit_schedule_steps(const h3_dit_schedule *schedule) {
     return schedule ? schedule->steps : 0;
+}
+
+int h3_dit_schedule_first_step(const h3_dit_schedule *schedule) {
+    return schedule ? schedule->first_step : 0;
 }
 
 uint32_t h3_dit_schedule_time_rows(const h3_dit_schedule *schedule) {

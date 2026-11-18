@@ -164,17 +164,17 @@ typedef enum {
     WEIGHT_MODE_INT8
 } weight_mode;
 
-/* Optional BF16 storage and compute for the resident VAE decoder
- * (H3_VAE_COMPUTE_MODE=bf16). The F32 path remains the default and is
+/* BF16 storage and compute for the resident VAE decoder, the default.
+ * H3_VAE_COMPUTE_MODE=f32 restores the F32 reference path, which is
  * bit-identical to earlier releases. */
 static int configured_compute_bf16(void) {
-    static int cached = 0;
+    static int cached = 1;
     static int initialized = 0;
     if (!initialized) {
         initialized = 1;
         const char *text = getenv("H3_VAE_COMPUTE_MODE");
-        if (text && strcmp(text, "bf16") == 0) cached = 1;
-        else if (text && *text && strcmp(text, "f32") != 0)
+        if (text && strcmp(text, "f32") == 0) cached = 0;
+        else if (text && *text && strcmp(text, "bf16") != 0)
             fprintf(stderr, "h3_video_vae: ignoring unknown "
                          "H3_VAE_COMPUTE_MODE '%s'\n", text);
     }
@@ -951,10 +951,14 @@ static float *extract_latent_tile(const float *latent, int full_t,
         return NULL;
     }
     for (int channel = 0; channel < LATENT_CHANNELS; channel++)
-        for (int time = 0; time < tile_t; time++)
+        for (int time = 0; time < tile_t; time++) {
+            /* Short latents (the 1/2-token diagnostic modes) repeat their last
+             * time token, matching prepare_input()'s frozen padding. */
+            int source_t = start_t + time;
+            if (source_t >= full_t) source_t = full_t - 1;
             for (int y = 0; y < tile_h; y++) {
                 size_t source = (((size_t)channel * (size_t)full_t +
-                    (size_t)(start_t + time)) * (size_t)full_h +
+                    (size_t)source_t) * (size_t)full_h +
                     (size_t)(start_y + y)) * (size_t)full_w +
                     (size_t)start_x;
                 size_t destination = (((size_t)channel * (size_t)tile_t +
@@ -963,6 +967,7 @@ static float *extract_latent_tile(const float *latent, int full_t,
                 memcpy(tile + destination, latent + source,
                        (size_t)tile_w * sizeof(*tile));
             }
+        }
     return tile;
 }
 
@@ -1668,7 +1673,7 @@ static int decode_chunked(const char *weight_directory,
     vae.latent_h = y_axis.length / SPATIAL_RATIO;
     vae.latent_w = x_axis.length / SPATIAL_RATIO;
     vae.latent_t = CHUNK_LATENT_TIME;
-    vae.output_frames = FIRST_CHUNK_FRAMES;
+    vae.output_frames = latent_time == 1 ? 1 : FIRST_CHUNK_FRAMES;
     vae.patches = (uint32_t)(CHUNK_LATENT_TIME * vae.latent_h * vae.latent_w);
     vae.sequence = vae.patches + SUFFIX;
     vae.weights = h3_weight_store_open(weight_directory, error, error_size);
@@ -1682,14 +1687,20 @@ static int decode_chunked(const char *weight_directory,
          prepare_rope(&vae, error, error_size) &&
          allocate_activations(&vae, error, error_size);
     int tile_count = y_axis.count * x_axis.count;
-    int chunks = (latent_time - 2) / 5;
-    int output_frames = chunks * 17 + 5;
+    /* A single latent frame decodes as one frozen-padded chunk of one frame;
+     * video chunks carry 17 new frames plus a 5-frame temporal overlap. */
+    int chunk_frames = latent_time == 1 ? 1 : FIRST_CHUNK_FRAMES;
+    int stride_frames = latent_time == 1 ? 1 : 17;
+    int tail_frames = latent_time == 1 ? 0 : 5;
+    int chunks = latent_time == 1 ? 1 : (latent_time - 2) / 5;
+    int output_frames = chunks * stride_frames + tail_frames;
     int pixel_h = latent_height * SPATIAL_RATIO;
     int pixel_w = latent_width * SPATIAL_RATIO;
     size_t frame_elements = (size_t)pixel_h * (size_t)pixel_w * 3;
     size_t output_elements = (size_t)output_frames * frame_elements;
     float *final_rgb = ok ? malloc(output_elements * sizeof(*final_rgb)) : NULL;
-    float *temporal_overlap = ok ? malloc(5 * frame_elements *
+    float *temporal_overlap = ok ? malloc((size_t)(tail_frames ? tail_frames : 1) *
+                                          frame_elements *
                                           sizeof(*temporal_overlap)) : NULL;
     if (ok && (!final_rgb || !temporal_overlap)) {
         fail(error, error_size, "out of memory retaining decoded video frames");
@@ -1709,7 +1720,7 @@ static int decode_chunked(const char *weight_directory,
         h3_video_frames decoded;
         memset(&decoded, 0, sizeof(decoded));
         if (ok) ok = stitch_tiles(tiles, &y_axis, &x_axis,
-                                  FIRST_CHUNK_FRAMES, &decoded,
+                                  chunk_frames, &decoded,
                                   error, error_size);
         for (int index = 0; index < tile_count; index++) free(tiles[index]);
         free(tiles);
@@ -1724,15 +1735,18 @@ static int decode_chunked(const char *weight_directory,
                 decoded.rgb[base + index] = temporal_overlap[base + index] *
                     (1.0f - alpha) + decoded.rgb[base + index] * alpha;
         }
-        memcpy(final_rgb + (size_t)chunk * 17 * frame_elements,
-               decoded.rgb, 17 * frame_elements * sizeof(*final_rgb));
-        memcpy(temporal_overlap, decoded.rgb + 17 * frame_elements,
-               5 * frame_elements * sizeof(*temporal_overlap));
+        memcpy(final_rgb + (size_t)chunk * stride_frames * frame_elements,
+               decoded.rgb, stride_frames * frame_elements * sizeof(*final_rgb));
+        if (tail_frames)
+            memcpy(temporal_overlap, decoded.rgb + stride_frames * frame_elements,
+                   tail_frames * frame_elements * sizeof(*temporal_overlap));
         h3_video_frames_free(&decoded);
     }
     if (ok) {
-        memcpy(final_rgb + (size_t)chunks * 17 * frame_elements,
-               temporal_overlap, 5 * frame_elements * sizeof(*final_rgb));
+        if (tail_frames)
+            memcpy(final_rgb + (size_t)chunks * stride_frames * frame_elements,
+                   temporal_overlap, tail_frames * frame_elements *
+                   sizeof(*final_rgb));
         output->frames = output_frames;
         output->height = pixel_h;
         output->width = pixel_w;
@@ -1763,8 +1777,8 @@ int h3_video_vae_decode(const char *weight_directory,
     if (output) memset(output, 0, sizeof(*output));
     if (error && error_size) error[0] = '\0';
     if (!weight_directory || !shader_source_path || !normalized_latent ||
-        !output || latent_time < 2 ||
-        (latent_time != 2 && (latent_time < CHUNK_LATENT_TIME ||
+        !output || latent_time < 1 ||
+        (latent_time > 2 && (latent_time < CHUNK_LATENT_TIME ||
                               (latent_time - 2) % 5)) ||
         latent_height < 1 || latent_width < 1 ||
         (uint64_t)(unsigned)latent_height * (uint64_t)(unsigned)latent_width >
@@ -1780,7 +1794,8 @@ int h3_video_vae_decode(const char *weight_directory,
     vae.latent_h = latent_height;
     vae.latent_w = latent_width;
     vae.latent_t = latent_time;
-    vae.output_frames = latent_time == 2 ? 5 : FIRST_CHUNK_FRAMES;
+    vae.output_frames = latent_time == 1 ? 1 :
+                        latent_time == 2 ? 5 : FIRST_CHUNK_FRAMES;
     vae.patches = (uint32_t)(CHUNK_LATENT_TIME * latent_height * latent_width);
     vae.sequence = vae.patches + SUFFIX;
     float latent_mean[LATENT_CHANNELS], latent_std[LATENT_CHANNELS];

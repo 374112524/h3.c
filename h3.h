@@ -169,9 +169,13 @@ typedef struct {
      * CRF scale shifts with bit depth, so pair it with superres_crf 4-6. */
     const char *superres_pix_fmt;
     /* Deliver only the first decoded frame as a still image: skip the audio
-     * decode and the MP4 encode. The engine still runs the smallest trained
-     * 22-frame decoder chunk because the video VAE requires it. */
+     * decode and the MP4 encode. Without --frames 1 the engine runs the
+     * smallest trained 22-frame decoder chunk and scores every frame. */
     int still;
+    /* Single-latent-frame image mode (--still --frames 1): video weights at
+     * video_t=1 with one dummy audio token, decoded through the non-resident
+     * VAE path. The 22-frame decoder floor does not apply. */
+    int image;
     /* Single-pass draft steps (ported from mmh3 --draft-steps). The first N
      * steps run on a canvas of half the width and height, then the clean
      * latent is enlarged by the released latent upscaler and the remaining
@@ -184,10 +188,11 @@ typedef struct {
     /* Block-sparse DiT self-attention: one for Sol-Attn (mmh3 --attention
      * sol). Zero keeps the exact dense path. */
     int sparse_attention;
-    /* Fraction of the schedule after which sparse attention starts, in
-     * [0, 1). The first steps stay dense so the layout has settled before
-     * tiles are routed. */
-    float sparse_start;
+    /* Denoise step index (0-based) at which sparse attention starts. The first
+     * `sparse_start` steps stay dense so the layout has settled before tiles
+     * are routed. 0 sparsifies every step; the step count keeps every step
+     * dense. */
+    int sparse_start;
     /* Sol-Attn's routing threshold in standard deviations of the pooled
      * scores, in [0.5, 4]. Higher is sparser; 1.3 is the ComfyUI default and
      * zero selects it. The method is training-free, so this is the only knob
@@ -200,7 +205,7 @@ typedef struct {
     UINT64_C(42), NULL, NULL, 1.0f, 0, 0.0f, NULL, NULL, NULL, 0, \
     H3_REFERENCE_IMAGE_MATCH, \
     1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, \
-    H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, NULL, 0, 0.0f, 0.0f \
+    H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0.0f \
 }
 
 typedef struct {

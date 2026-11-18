@@ -626,13 +626,49 @@ per-run artifact).
   --width 2048 --height 1152 --steps 6 -o outputs/fox-2k.png
 ```
 
-`--frames 1` is accepted and means "one image": the engine raises it to the
-22-frame chunk and still delivers only the best frame. Without `--still`, a
-request below 22 frames runs the same chunk and produces that short video.
-`--still` is mutually exclusive with `--seconds` and `--superres hq4`.
+`--still --frames 1` selects image mode instead: the DiT runs one video latent
+token and one dummy audio token for the joint layout, and the non-resident
+chunked VAE decodes that token with frozen padding. At 1024x1024 with flex LoRA
+at six steps, denoise falls from 132.9 s to 8.8 s and the whole run from 224.1 s
+to 59.9 s (another sample of the same recipe took 89.2 s right after a 22-frame
+run had heated the GPU). Decoding is bit-identical to a full 7-token chunk whose
+tokens repeat the single frame (frame 0 MAD 0), so image mode adds no special
+VAE path. Sharpness is latent-driven: dense textures such as fur decode sharper
+than a 22-frame still (fox prompt: Laplacian variance 523 versus 21) while
+portraits stay natural. The single-token noise layout differs from the 7-token
+chunk, so the same seed composes a different image. Image mode rejects draft
+steps but accepts image references; reference video and audio require the video
+path. Without `--still`, a request below 22 frames still runs the 22-frame chunk
+and produces that short video. `--still` is mutually exclusive with `--seconds`
+and `--superres hq4`.
 
-Stills accept the ordered Ref2VA references too: repeat `--ref-image` and the
-prompt addresses them as `<Picture 1>`, `<Picture 2>`, and so on.
+Production recipes at 1024x1024, seed 101:
+
+```sh
+# text-to-image, no LoRA
+./h3 -d ./MiniMax-H3 -p "..." --still --frames 1 --steps 12 --shift 12 \
+  --sampler ab2 -o out.png
+
+# text-to-image with finer hair and fur detail
+./h3 -d ./MiniMax-H3 -p "..." --still --frames 1 --steps 6 --shift 12 \
+  --sampler renoise --knots 1000,750,500,250,100,40,0 \
+  --lora pika_h3_flex_fl2va_comfy_bf16.safetensors -o out.png
+
+# reference image: Ref2VA checkpoint, so pair it with the ref2va LoRA
+./h3 -d ./MiniMax-H3 -p "the man in the reference image, sitting, blue jacket" \
+  --still --frames 1 --steps 6 --shift 12 --sampler renoise \
+  --knots 1000,750,500,250,100,40,0 --ref-image man.png \
+  --lora pika_h3_flex_ref2va_comfy_bf16.safetensors -o out.png
+```
+
+Image references keep the subject's identity at a stylistic level, not a
+pixel-identical face: pose, camera angle, clothing colour, and scene follow the
+prompt, while the reference also transfers its texture and sharpness. Reference
+video and audio are rejected in image mode.
+
+Stills also accept the ordered Ref2VA references on the 22-frame path: repeat
+`--ref-image` and the prompt addresses them as `<Picture 1>`, `<Picture 2>`,
+and so on.
 
 ```sh
 ./h3 -d ./MiniMax-H3 -p "Picture 1 is the subject, Picture 2 is the setting." \
@@ -737,7 +773,16 @@ one rider and board through the wave spray. It changes composition and is
 therefore opt-in rather than the close-reference default.
 `H3_TOKEN_REDUCTION_BLOCKS` can override the later `4:30` interval;
 `H3_TOKEN_REDUCTION_EARLY=STEPS:END` overrides the early schedule and `0`
-disables it. `H3_DISABLE_TOKEN_REDUCTION=1` provides an in-context exact oracle.
+disables it. `H3_TOKEN_REDUCTION_STEPS=BEGIN:END` restricts the reduction to the
+denoiser-step window `[BEGIN, END)` (default covers every step, so it is
+bit-identical when unset); it narrows the reduction to a chosen subset of steps
+within a token-reduction run, e.g. only the tail steps `2:4`. It does not combine
+the reduction with sparse attention — the two modes are mutually exclusive (see
+below). `H3_DISABLE_TOKEN_REDUCTION=1` provides an in-context exact oracle.
+**Token reduction and sparse attention are mutually exclusive**: passing both
+`--token-reduction` and `--attention sol` is rejected at validation, because they
+reduce the same attention work (little extra speed) while their composition
+errors compound to an unwatchable result. Pick one mode.
 `H3_DISABLE_FUSED_TOKEN_POOL_ADALN=1` and
 `H3_DISABLE_FUSED_TOKEN_ADALN=1` independently restore the two-kernel entry and
 exit boundaries for diagnosis.
@@ -865,7 +910,7 @@ normalization extent. That also closes the temporal-halo question: the
 2-latent-frame halo is the declared structure, so the 17.9% redundant frames at
 56 and 26.7% at 243 are not recoverable without deviating from the reference
 geometry.
-The resident decoder runs in F32 by default. `H3_VAE_COMPUTE_MODE=bf16` stores
+The resident decoder runs in BF16 by default. It stores
 its weights and activations as BF16 and runs the whole block stack (RMSNorm,
 QKV, QK-norm/RoPE, attention, MLP, residuals) in BF16, casting only the final
 patches back to F32. Against an F32 reference the decoded frames measure
@@ -874,10 +919,10 @@ patches back to F32. Against an F32 reference the decoded frames measure
 one-chunk decode wall time drops 2.6x at 256, 3.4x at 512 and 3.9x at
 1280x704. BF16 mode reads the F32 checkpoint payload and converts on the host
 before uploading, so the weights never exist in F32 on the GPU and the load
-does not pay one cast round-trip per tensor. The default F32 path is
-bit-identical to earlier releases.
-Pass `--vae-bf16` (equivalent to `H3_VAE_COMPUTE_MODE=bf16`) to select it for a
-run; the mode is fixed for the life of the process, so it cannot be toggled
+does not pay one cast round-trip per tensor.
+Pass `--vae-f32` (equivalent to `H3_VAE_COMPUTE_MODE=f32`) to restore the F32
+reference path, which is bit-identical to earlier releases; the mode is fixed
+for the life of the process, so it cannot be toggled
 from the interactive `!` commands after the video decoder exists.
 
 ### Weight residency and streamed prompt encoding
@@ -1225,15 +1270,15 @@ against a 9.5 ms average. **So trimming graph-encoding work — pre-transposed
 weights, batching tiles — cannot recover more than the 8 s that is genuinely
 CPU, and the decode's cost is real compute.**
 
-Those figures are the `--vae-bf16` path, which is what the profiled rows above
-use. Benchmarked on the same grid (17x48x84 latent, 56 frames, three chunks,
+Those figures are the BF16 path (now the default), which is what the profiled
+rows above use. Benchmarked on the same grid (17x48x84 latent, 56 frames, three chunks,
 interleaved twice, machine otherwise idle), the decode is **240 s in F32 and
 70 s in BF16 — 3.4x** with 9.55 GiB vs 4.81 GiB Metal live, matching the
 44–49 dB near-losslessness measured elsewhere. GPU-bound holds in both
 precisions; F32 just multiplies the compute side by ~3.4x. **That precision
 switch, not any encode-side restructuring, is the large lever on this stage**,
-which is why F32 stays the default (bit-identical output) and speed runs opt in
-with `--vae-bf16`.
+which is why BF16 is now the default (~44 dB PSNR vs F32) and the bit-identical
+F32 reference stays selectable with `--vae-f32`.
 
 Two consequences. First, a 768p tail costs about **3.3 minutes of
 canvas-independent overhead** plus 1.7 minutes per step, so one step cannot fall
@@ -1281,7 +1326,7 @@ are in the `h3-longtake-chaining` skill's default recipe.
 h3 ... --lora pika_h3_flex_ref2va_comfy_bf16.safetensors --steps 4 --shift 12 \
        --audio-shift 3 --knots 1000,875,750,625,500 --width 672 --height 384 \
        --dump-latent /tmp/seed.latent
-python3 <h3-longtake-chaining>/scripts/latent_lift.py /tmp/seed.latent \
+python3 tools/latent_lift_2d.py /tmp/seed.latent \
        -o /tmp/seed.lifted.latent    # node mode, exact 2x, header rewritten
 h3 ... --lora pika_flex_plus_regenerate_r16.safetensors --steps 2 --shift 12 \
        --audio-shift 3 --knots 500,125,0 --init-latent /tmp/seed.lifted.latent \
@@ -1290,6 +1335,19 @@ h3 ... --lora pika_flex_plus_regenerate_r16.safetensors --steps 2 --shift 12 \
 
 The tail needs no `--ref-image` or `--first-frame` repeated on its command line:
 it inherits the draft's conditioning, including its reference tokens.
+
+The default lift is the author's `2d_conv_v1` release (2026-11-10, 182M params,
+full 1.1-4.0x coverage, 6 sharpness tiers), wired as `tools/latent_lift_2d.py`
+with the same CLI as the skill's 3D `latent_lift.py`; the console runs it
+between pass 1 and the tail. At exact 2x the two networks deliver equivalently
+(2026-11-18 A/B on one draft: SSIM 0.957 between arms, head-crop LapVar 101.5 vs
+97.5, lift 2.7s vs 8.7s), and the 2D net is the community-validated direction
+for fractional lifts (its author's 36-scale bench: ~80% MSE reduction vs
+trilinear below 1.5x where the 3D net manages 28%). The 3D checkpoint remains
+reachable via `H3_LIFT_SCRIPT` and is still what the engine's single-pass
+`--draft-steps` handoff runs internally; fractional output of either network
+needs its own quality gate before production use, because non-2x ratios on the
+3D net fail quality probabilistically.
 
 Two tail steps are enough at sigma 0.923 even though one step from sigma 0.333
 smears: the model's velocity is well conditioned for a large jump in the
@@ -1371,18 +1429,43 @@ mean |sparse − dense| ≈ 0.00027 with 0/159,774,720 samples off by more than
 0.1 whichever layout the synthetic Q/K/V use. `H3_SPARSE_LAYOUT_DEBUG=1` prints
 the layout recorded in the plan and the GPU's pending QKV flag.
 Calibration matters more than the
-kernel: at the reference default `--sparse-tau 1.3` on a real 512x288 canvas
-every query collapses into the tail (0% exact) — the real attention
-distribution is flatter than the synthetic case — and the run is a few
-percent slower than plain dense because pooling buys nothing. At
+kernel: at the reference default `--sparse-tau 1.3` on a small real canvas the
+real attention distribution is flatter than the synthetic case, so most queries
+fold into the tail and pooling buys little there. (Historical "0% exact" readings here were the unflushed
+stats artifact described below.) At
 `--sparse-tau 0.5` about half the rows hold ~48% exact tiles. `--sparse-start
-N` delays sparsity until fraction N of the schedule, and `H3_SPARSE_STATS=1`
-prints the per-step routed fraction. On a real 1344x768 / 73-frame canvas the
+N` keeps the first N denoise steps dense and sparsifies from step N (0-based),
+and `H3_SPARSE_STATS=1`
+prints the per-step routed fraction. The stats read now flushes the open
+command buffer first (`h3_gpu_submit`): `h3_gpu_tensor_read_f32` is a plain
+memcpy, so earlier unflushed reads lagged one step and showed 0% on the first
+sparse step — historical "0% exact / first-step collapse" figures are that
+artifact, not model behavior; flushed reads show nonzero routing on every
+sparse step. On a real 1344x768 / 73-frame canvas the
 head-major fix turned the default path from corrupt block-noise into an
 identifiable image (PSNR vs dense 11.7 dB -> 16.3 dB at tau 1.3), but heavy
 tail collapsing still costs quality and time; see `outputs/sparse73/REPORT.md`.
 Treat the route as an experiment lever for very large canvases, not a default
-speedup on this engine.
+speedup on this engine. The sparse attention kernel is a one-pass bf16
+`simdgroup_matrix` MMA that mirrors mmh3's `mpp_sparse_attention_128`
+(online-softmax output in plain registers, bf16 P@V, direct V loads). It is the
+only sparse path: the original scalar kernel (a +41% regression vs dense) and
+the f32×f32 two-pass kernel were removed, so `--attention sol` needs no env
+flag. It passes the f64 oracle and both large-canvas layout gates (structured
+mean |sparse−dense| ≈ 0.000009 with head 55 clean, random ≈ 0.000271, 0
+outliers); an earlier garbled-frame bug was a missing head-major head offset,
+now fixed and verified on real frames. It is the speed lever: isolated
+full-chain 762 ms vs dense SDPA 1950 ms (2.5×) at 22,290 tokens / 56 heads, and
+a real 1344×768 / 73-frame / 4-step denoise of 433–451 s vs dense 490–574 s
+(1.13–1.27× across matched thermal pairs; bit-identical across runs). The fixed
+pool/center/route overhead is only ~13 ms (<2%), so route reuse/fusion is not
+the lever. The dense default is untouched; if the GPU cannot field a 256-thread
+threadgroup the sparse dispatch fails with an error rather than silently
+falling back to a slower kernel. Quality at tau 1.3 is still ~12.5 dB PSNR vs
+dense (the pooled-tail cost, a separate quality line); the quality/speed sweet
+spot is `--sparse-start 2 --sparse-tau 2.5` (dense first half of a 4-step
+schedule). See
+`outputs/sparse73/OPTIMIZATION.md`.
 
 **Resident server** (`h3 serve -d MODEL_DIR`): loads the model once and answers
 HTTP jobs serially on `127.0.0.1` (default port 8718, `--port N`). Endpoints:

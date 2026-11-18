@@ -127,13 +127,14 @@ size_t h3_dit_video_elements(const h3_dit *dit);
  * more on than the dense attention it avoids. mmh3 starts at the same place. */
 #define H3_SPARSE_MIN_TOKENS 12288
 
-/* Sol-Attn for the DiT's self-attention. `start_fraction` keeps the first
- * steps of the schedule dense, and sequences shorter than `min_tokens` always
- * run dense: routing a short sequence costs more than it saves. `tau` is the
- * routing threshold in standard deviations of the pooled scores. Passing zero
- * for `enabled` restores the exact dense path. */
+/* Sol-Attn for the DiT's self-attention. `start_step` is the 0-based denoise
+ * step index at which sparsity begins, so the first `start_step` steps stay
+ * dense; sequences shorter than `min_tokens` always run dense: routing a short
+ * sequence costs more than it saves. `tau` is the routing threshold in standard
+ * deviations of the pooled scores. Passing zero for `enabled` restores the
+ * exact dense path. */
 int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
-                                float start_fraction, int min_tokens,
+                                int start_step, int min_tokens,
                                 char *error, size_t error_size);
 /* Whether the current canvas and step run sparse, and the plan behind it, for
  * a caller that wants to report the routing. NULL when dense. */

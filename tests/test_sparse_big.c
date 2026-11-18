@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mach/mach_time.h>
 
 #define DIM 128
 
@@ -45,7 +46,7 @@ static float from_bf16(uint16_t bits) {
 }
 
 int main(int argc, char **argv) {
-    size_t tokens = argc > 1 ? strtoul(argv[1], NULL, 10) : 22176;
+    size_t tokens = argc > 1 ? strtoul(argv[1], NULL, 10) : 22290;
     int heads = argc > 2 ? atoi(argv[2]) : 56;
     float tau = argc > 3 ? (float)atof(argv[3]) : 1.3f;
     int head_major = argc > 4 ? atoi(argv[4]) : 0;
@@ -68,13 +69,32 @@ int main(int argc, char **argv) {
     if (!host_q || !host_k || !host_v || !host_dq || !host_dk || !host_dv ||
         !sparse_out || !dense_out)
         die("out of memory");
+    /* H3_BIG_STRUCTURED=1: head h's queries attend key tile h almost
+     * exclusively (one-hot dim h, 16x magnitude on that tile), and V encodes
+     * the tile index. Random data hides cross-head Q/K mix-ups because the
+     * pooled tail carries ~95% of the softmax mass; this pattern makes the
+     * exact part dominate, so any head-offset bug shows up as a huge per-head
+     * diff. Output head h should be ~(h+1)/tiles. */
+    const int structured = getenv("H3_BIG_STRUCTURED") != NULL;
+    const size_t tiles_n = (tokens + 63) / 64;
     for (size_t h = 0; h < (size_t)heads; h++) {
         for (size_t t = 0; t < tokens; t++) {
             for (size_t d = 0; d < DIM; d++) {
                 /* One logical value per (head, token, dim). */
-                uint16_t q = to_bf16(random_value());
-                uint16_t k = to_bf16(random_value());
-                uint16_t v = to_bf16(random_value());
+                uint16_t q, k, v;
+                if (structured) {
+                    const size_t tile = t / 64;
+                    const int hot = (int)(h % DIM);
+                    q = to_bf16(d == (size_t)hot ? 8.0f : 0.0f);
+                    k = to_bf16(d == (size_t)hot
+                                    ? (tile == h % tiles_n ? 16.0f : 0.1f)
+                                    : 0.0f);
+                    v = to_bf16((float)(tile + 1) / (float)tiles_n);
+                } else {
+                    q = to_bf16(random_value());
+                    k = to_bf16(random_value());
+                    v = to_bf16(random_value());
+                }
                 size_t hm = (h * tokens + t) * DIM + d;  /* [head,token,dim] */
                 size_t rm = (t * (size_t)heads + h) * DIM + d; /* [token,head,dim] */
                 if (head_major) {
@@ -132,6 +152,105 @@ int main(int argc, char **argv) {
                                               sizeof(error));
     if (!plan) die(error[0] ? error : "no sparse plan");
     h3_sparse_plan_set_head_major(plan, head_major);
+    const char *stage_env = getenv("H3_ATTN_STAGE_BENCH");
+    if (stage_env) {
+        /* Time each stage kernel in isolation (own command buffer + submit)
+         * so the pool/center/route fixed overhead is separated from attention.
+         * Buffers mirror h3_sparse_plan_new's allocation. */
+        int reps = atoi(stage_env);
+        if (reps < 1) reps = 20;
+        const h3_sparse_args *a = h3_sparse_plan_args(plan);
+        const size_t rows = (size_t)a->tiles * a->heads;
+        h3_gpu_tensor *pq = h3_gpu_tensor_new_f32(gpu, rows * DIM);
+        h3_gpu_tensor *pk = h3_gpu_tensor_new_f32(gpu, rows * DIM);
+        h3_gpu_tensor *pv = h3_gpu_tensor_new_f32(gpu, rows * DIM);
+        h3_gpu_tensor *km = h3_gpu_tensor_new_f32(gpu, (size_t)heads * DIM);
+        h3_gpu_tensor *kv = h3_gpu_tensor_new_f32(gpu, (size_t)heads * DIM);
+        h3_gpu_tensor *rt = h3_gpu_tensor_new_bf16(gpu, rows * a->tiles);
+        h3_gpu_tensor *ct = h3_gpu_tensor_new_f32(gpu, rows);
+        h3_gpu_tensor *tl = h3_gpu_tensor_new_f32(gpu, rows * (DIM + 2));
+        if (!pq || !pk || !pv || !km || !kv || !rt || !ct || !tl)
+            die("cannot allocate stage buffers");
+        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+#define TIME_STAGE(label, call) do { \
+            for (int w = 0; w < 3; w++) { \
+                if (!h3_gpu_begin(gpu)) die("stage begin"); \
+                if (!(call)) die("stage " label); \
+                if (!h3_gpu_submit(gpu)) die("stage submit"); \
+            } \
+            uint64_t t0 = mach_absolute_time(); \
+            for (int i = 0; i < reps; i++) { \
+                if (!h3_gpu_begin(gpu)) die("stage begin"); \
+                if (!(call)) die("stage " label); \
+                if (!h3_gpu_submit(gpu)) die("stage submit"); \
+            } \
+            uint64_t t1 = mach_absolute_time(); \
+            printf("STAGE %-9s %8.3f ms (%d reps)\n", label, \
+                   (double)(t1 - t0) * tb.numer / tb.denom / 1e6 / reps, reps); \
+        } while (0)
+        TIME_STAGE("pool", h3_gpu_sparse_pool_bf16(gpu, pq, pk, pv, q, k, v, a));
+        TIME_STAGE("center", h3_gpu_sparse_center_keys_f32(gpu, pk, km, kv, a));
+        TIME_STAGE("route", h3_gpu_sol_route_f32(gpu, rt, ct, tl, pq, pk, pv, kv, a));
+        TIME_STAGE("attn-bf16", h3_gpu_sparse_attention_simdmat_bf16(
+            gpu, so, q, k, v, rt, ct, tl, km, a));
+#undef TIME_STAGE
+        return 0;
+    }
+    const char *bench_env = getenv("H3_ATTN_BENCH");
+    if (bench_env) {
+        int repeats = atoi(bench_env);
+        if (repeats < 1) repeats = 20;
+        for (int w = 0; w < 3; w++) {
+            if (!h3_gpu_begin(gpu)) die("bench begin");
+            if (!h3_sparse_attention(plan, so, q, k, v, error, sizeof(error)))
+                die("bench attention");
+            if (!h3_gpu_submit(gpu)) die("bench submit");
+        }
+        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+        uint64_t t0 = mach_absolute_time();
+        for (int i = 0; i < repeats; i++) {
+            if (!h3_gpu_begin(gpu)) die("bench begin");
+            if (!h3_sparse_attention(plan, so, q, k, v, error, sizeof(error)))
+                die("bench attention");
+            if (!h3_gpu_submit(gpu)) die("bench submit");
+        }
+        uint64_t t1 = mach_absolute_time();
+        double ms = (double)(t1 - t0) * tb.numer / tb.denom / 1e6 / repeats;
+        printf("ATTN_BENCH bf16 tokens %zu heads %d tau %.2f hm %d: "
+               "%.3f ms/attention (%d reps)\n",
+               tokens, heads, tau, head_major, ms, repeats);
+        return 0;
+    }
+    const char *dense_env = getenv("H3_DENSE_BENCH");
+    if (dense_env) {
+        int repeats = atoi(dense_env);
+        if (repeats < 1) repeats = 20;
+        const h3_gpu_tensor *dq_ = head_major ? dq : q;
+        const h3_gpu_tensor *dk_ = head_major ? dk : k;
+        const h3_gpu_tensor *dv_ = head_major ? dv : v;
+        const float scale = 1.0f / sqrtf((float)DIM);
+        for (int w = 0; w < 3; w++) {
+            if (!h3_gpu_begin(gpu)) die("dense begin");
+            if (!h3_gpu_sdpa_bf16(gpu, do_, dq_, dk_, dv_, (uint32_t)tokens,
+                                  (uint32_t)heads, DIM, scale))
+                die("dense SDPA failed");
+            if (!h3_gpu_submit(gpu)) die("dense submit");
+        }
+        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
+        uint64_t t0 = mach_absolute_time();
+        for (int i = 0; i < repeats; i++) {
+            if (!h3_gpu_begin(gpu)) die("dense begin");
+            if (!h3_gpu_sdpa_bf16(gpu, do_, dq_, dk_, dv_, (uint32_t)tokens,
+                                  (uint32_t)heads, DIM, scale))
+                die("dense SDPA failed");
+            if (!h3_gpu_submit(gpu)) die("dense submit");
+        }
+        uint64_t t1 = mach_absolute_time();
+        double ms = (double)(t1 - t0) * tb.numer / tb.denom / 1e6 / repeats;
+        printf("DENSE_BENCH tokens %zu heads %d hm %d: %.3f ms/sdpa (%d reps)\n",
+               tokens, heads, head_major, ms, repeats);
+        return 0;
+    }
     if (!h3_gpu_begin(gpu)) die("cannot begin command buffer");
     if (!h3_sparse_attention(plan, so, q, k, v, error, sizeof(error)))
         die(error[0] ? error : "sparse attention failed");
@@ -145,6 +264,13 @@ int main(int argc, char **argv) {
     if (!h3_gpu_tensor_read_bf16(so, sparse_out, count) ||
         !h3_gpu_tensor_read_bf16(do_, dense_out, count))
         die("cannot read outputs");
+    const char *dump = getenv("BIG_DUMP");
+    if (dump) {
+        FILE *f = fopen(dump, "wb");
+        if (!f) die("cannot open dump");
+        fwrite(sparse_out, sizeof(*sparse_out), count, f);
+        fclose(f);
+    }
 
     double difference = 0.0, magnitude = 0.0, worst = 0.0;
     size_t bad = 0;
@@ -161,6 +287,25 @@ int main(int argc, char **argv) {
     fprintf(stderr, "dense rms %.5f | mean |sparse - dense| %.6f | "
                     "worst %.6f | >0.1: %zu/%zu\n",
             rms, difference / (double)count, worst, bad, count);
+    if (structured) {
+        /* Per-head breakdown: a head-offset bug reads head 0's Q/K for every
+         * head, so heads 1+ diverge while head 0 stays clean. */
+        for (size_t h = 0; h < (size_t)heads; h++) {
+            double head_diff = 0.0, head_worst = 0.0;
+            for (size_t t = 0; t < tokens; t++) {
+                for (size_t d = 0; d < DIM; d++) {
+                    size_t i = (t * (size_t)heads + h) * DIM + d;
+                    double delta = fabs(from_bf16(sparse_out[i]) -
+                                        from_bf16(dense_out[i]));
+                    head_diff += delta;
+                    if (delta > head_worst) head_worst = delta;
+                }
+            }
+            fprintf(stderr, "head %2zu: mean %.6f worst %.6f (expect ~%.4f)\n",
+                    h, head_diff / (double)(tokens * DIM), head_worst,
+                    (double)(h % tiles_n + 1) / (double)tiles_n);
+        }
+    }
     double routed = 0.0;
     if (!h3_sparse_routed_fraction(plan, &routed))
         die("cannot read the routed fraction");

@@ -21,6 +21,7 @@ int h3_align_frame_count(int requested) {
 }
 
 int h3_video_latent_t(int frame_count) {
+    if (frame_count == 1) return 1;
     if (frame_count <= 5) return 2;
     return ((frame_count - 5) / 17) * 5 + 2;
 }
@@ -31,6 +32,14 @@ int h3_video_encoder_latent_t(int frame_count) {
 
 h3_temporal_shape h3_temporal(int requested_frames) {
     h3_temporal_shape result;
+    /* Image mode: one latent frame. The joint DiT rejects zero audio rows, so
+     * carry one dummy audio token; its decode is skipped by still delivery. */
+    if (requested_frames == 1) {
+        result.frame_count = 1;
+        result.video_t = 1;
+        result.audio_t = 1;
+        return result;
+    }
     result.frame_count = h3_align_frame_count(requested_frames);
     result.video_t = h3_video_latent_t(result.frame_count);
     result.audio_t = (int)llround((double)result.frame_count *
@@ -386,7 +395,7 @@ int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
     if (error && error_size) error[0] = '\0';
     h3_layout_builder builder = {layout, 0, 0, error, error_size};
     if (spec->text_len < 1 || spec->latent_t < 1 || spec->audio_t < 0 ||
-        spec->frame_count < 5) {
+        spec->frame_count < 1) {
         return h3_builder_fail(&builder, "invalid target layout dimensions");
     }
     if (spec->keyframe_count && spec->reference_count) {

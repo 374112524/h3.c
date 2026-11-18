@@ -186,14 +186,17 @@ static void print_help(void) {
 }
 
 /* Short requests still run the smallest trained decoder chunk (22 frames), so
- * report what the engine will actually execute rather than the 5-frame floor. */
-static int cli_effective_frames(int requested) {
+ * report what the engine will actually execute rather than the 5-frame floor.
+ * Image mode is the exception: one latent frame, one delivered frame. */
+static int cli_effective_frames(int requested, int image) {
+    if (image) return 1;
     int aligned = h3_align_frame_count(requested);
     return aligned < 22 ? 22 : aligned;
 }
 
 static void print_status(const h3_cli_state *state) {
-    int aligned = cli_effective_frames(state->params.frames);
+    int aligned = cli_effective_frames(state->params.frames,
+                                       state->params.image);
     printf("Size: %dx%d", state->params.width, state->params.height);
     if (state->params.render_width)
         printf(" (render %dx%d)", state->params.render_width,
@@ -638,8 +641,10 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
     } else if (!strcasecmp(command, "seconds")) {
         if (!*argument) {
             printf("Seconds: %.3g (%d frames)\n",
-                   (double)cli_effective_frames(state->params.frames) / H3_FPS,
-                   cli_effective_frames(state->params.frames));
+                   (double)cli_effective_frames(state->params.frames,
+                                                state->params.image) / H3_FPS,
+                   cli_effective_frames(state->params.frames,
+                                        state->params.image));
         } else {
             char *end = NULL;
             errno = 0;
@@ -653,7 +658,8 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
             } else {
                 state->params.frames = (int)llround(frames);
                 printf("Seconds: %.3g (%d frames)\n", seconds,
-                       cli_effective_frames(state->params.frames));
+                       cli_effective_frames(state->params.frames,
+                                            state->params.image));
             }
         }
     } else if (!strcasecmp(command, "steps")) {

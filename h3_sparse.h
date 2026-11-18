@@ -37,6 +37,9 @@ int h3_sparse_plan_fits(const h3_sparse_plan *plan, const h3_layout *layout,
                         uint32_t heads, float tau);
 uint32_t h3_sparse_plan_tokens(const h3_sparse_plan *plan);
 uint32_t h3_sparse_plan_tiles(const h3_sparse_plan *plan);
+/* The recorded dispatch arguments, so a probe can drive the individual stage
+ * kernels (pool/center/route/attention) with the plan's own layout. */
+const h3_sparse_args *h3_sparse_plan_args(const h3_sparse_plan *plan);
 /* Override the recorded Q/K/V layout. Production sets this from the GPU's
  * pending QKV layout in plan_new(); the large-canvas gate uses it to feed
  * synthetic head-major tensors and check the kernel's index remap. */
@@ -52,5 +55,9 @@ int h3_sparse_attention(h3_sparse_plan *plan, h3_gpu_tensor *output,
 /* Mean fraction of (head, query tile, key tile) triples the last routing pass
  * attended exactly, so a caller can report how sparse a run really was. */
 int h3_sparse_routed_fraction(const h3_sparse_plan *plan, double *fraction);
+/* Diagnostic: isolate the score-driven exact tiles (counts minus the
+ * always-exact adjacency/sink baseline) to tell a flat-attention collapse from
+ * a routing bug. Reads the counts table only. */
+void h3_sparse_route_diag(const h3_sparse_plan *plan, int step);
 
 #endif /* H3_SPARSE_H */

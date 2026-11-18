@@ -3,7 +3,8 @@
  * Tile plan is selected by H3_VAE_TILE_PIXELS (see h3_video_vae.c).
  * H3_VAE_PIPELINE=0 disables the pipelined tile path.
  * H3_VAE_WEIGHT_MODE=bf16|int8 rounds weights at load (F32 compute).
- * H3_VAE_COMPUTE_MODE=bf16 runs weights, activations and compute in BF16.
+ * BF16 weights/activations/compute is the default; H3_VAE_COMPUTE_MODE=f32
+ * restores the F32 reference path.
  * H3_BENCH_ONE_SHOT=1 uses the non-cached h3_video_vae_decode() entry point.
  * H3_BENCH_DUMP=<path> writes the decoded frames as raw f32.
  * H3_BENCH_REF=<path> compares against a previously dumped reference. */

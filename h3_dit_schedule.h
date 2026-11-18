@@ -36,6 +36,7 @@ h3_dit_schedule *h3_dit_schedule_slice(h3_dit_schedule *source, int first,
                                        int steps);
 
 int h3_dit_schedule_steps(const h3_dit_schedule *schedule);
+int h3_dit_schedule_first_step(const h3_dit_schedule *schedule);
 uint32_t h3_dit_schedule_time_rows(const h3_dit_schedule *schedule);
 uint32_t h3_dit_schedule_video_row(const h3_dit_schedule *schedule, int step);
 uint32_t h3_dit_schedule_audio_row(const h3_dit_schedule *schedule, int step);

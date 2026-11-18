@@ -255,6 +255,8 @@ def build(prompt, frames, seed, role, out, recipe=None,
         cmd += ["--use-int8-row-fc2"]
     if r["vae_bf16"]:
         cmd += ["--vae-bf16"]
+    else:
+        cmd += ["--vae-f32"]
     if r["tok"]:
         cmd += ["--token-reduction"]
     for p in refs:

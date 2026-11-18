@@ -532,7 +532,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_sparse_pool_bf16"];
             [names addObject:@"h3_sparse_center_keys_f32"];
             [names addObject:@"h3_sol_route_f32"];
-            [names addObject:@"h3_sparse_attention_bf16"];
+            [names addObject:@"h3_sparse_attention_simdmat_bf16"];
             /* Latent upscaler (mmh3 draft steps). */
             [names addObject:@"h3_latent_group_norm_silu_f32"];
             [names addObject:@"h3_depthwise_conv3d_temporal_f32"];
@@ -2699,7 +2699,7 @@ int h3_gpu_sol_route_f32(h3_gpu *opaque, h3_gpu_tensor *routes,
         });
 }
 
-int h3_gpu_sparse_attention_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *query,
                                  const h3_gpu_tensor *key,
                                  const h3_gpu_tensor *value,
@@ -2710,12 +2710,12 @@ int h3_gpu_sparse_attention_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                                  const h3_sparse_args *args) {
     H3GPU *gpu = GPU(opaque);
     if (!args || !args->tokens || !args->heads || !args->tiles) return 0;
-    size_t rows = (size_t)args->tokens * args->heads * H3_SPARSE_HEAD;
+    size_t elements = (size_t)args->tokens * args->heads * H3_SPARSE_HEAD;
     size_t table = (size_t)args->heads * args->tiles;
-    if (!h3_gpu_require_elements(gpu, query, rows, @"sparse query") ||
-        !h3_gpu_require_elements(gpu, key, rows, @"sparse key") ||
-        !h3_gpu_require_elements(gpu, value, rows, @"sparse value") ||
-        !h3_gpu_require_elements(gpu, output, rows, @"sparse output") ||
+    if (!h3_gpu_require_elements(gpu, query, elements, @"sparse query") ||
+        !h3_gpu_require_elements(gpu, key, elements, @"sparse key") ||
+        !h3_gpu_require_elements(gpu, value, elements, @"sparse value") ||
+        !h3_gpu_require_elements(gpu, output, elements, @"sparse output") ||
         TENSOR(query).dtype != H3_GPU_BF16 ||
         TENSOR(key).dtype != H3_GPU_BF16 ||
         TENSOR(value).dtype != H3_GPU_BF16 ||
@@ -2723,29 +2723,40 @@ int h3_gpu_sparse_attention_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_elements(gpu, routes, table * args->tiles,
                                  @"sparse routes") ||
         !h3_gpu_require_elements(gpu, counts, table, @"sparse counts") ||
-        !h3_gpu_require_elements(gpu, tails, table * (H3_SPARSE_HEAD + 2),
-                                 @"sparse tails") ||
+        !h3_gpu_require_elements(gpu, tails,
+                                 table * (H3_SPARSE_HEAD + 2), @"sparse tails") ||
         !h3_gpu_require_elements(gpu, key_mean,
                                  (size_t)args->heads * H3_SPARSE_HEAD,
                                  @"sparse key mean") ||
         !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline =
+        h3_gpu_pipeline(gpu, @"h3_sparse_attention_simdmat_bf16");
+    if (!pipeline) return 0;
+    /* One threadgroup must field exactly eight SIMD groups. */
+    if (pipeline.maxTotalThreadsPerThreadgroup < 256) return 0;
     h3_sparse_args parameters = *args;
-    uint64_t groups = (uint64_t)args->heads * args->tiles * 8;
+    uint64_t groups = (uint64_t)args->heads * args->tiles;
     if (groups > UINT32_MAX) return 0;
-    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_attention_bf16",
-                                (uint32_t)groups,
-        ^(id<MTLComputeCommandEncoder> encoder) {
-            [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
-            [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
-            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:2];
-            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
-            [encoder setBuffer:TENSOR(routes).buffer offset:0 atIndex:4];
-            [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
-            [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
-            [encoder setBuffer:TENSOR(key_mean).buffer offset:0 atIndex:7];
-            [encoder setBytes:&parameters length:sizeof(parameters)
-                      atIndex:8];
-        });
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+        [encoder setBuffer:TENSOR(routes).buffer offset:0 atIndex:4];
+        [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
+        [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
+        [encoder setBuffer:TENSOR(key_mean).buffer offset:0 atIndex:7];
+        [encoder setBytes:&parameters length:sizeof(parameters) atIndex:8];
+        [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
 }
 
 int h3_gpu_conv1d_stride_f32(h3_gpu *opaque, h3_gpu_tensor *output,

@@ -4991,8 +4991,8 @@ kernel void h3_upscaler_resize_f32(
  * 3. h3_sol_route_f32: per head and query tile, the pooled scores, the routed
  *    tiles in ascending order, and the merged softmax state of every skipped
  *    tile: its maximum, its weight sum and its weighted value sum.
- * 4. h3_sparse_attention_bf16: attention over the routed tiles, merged with
- *    the pooled tail.
+ * 4. h3_sparse_attention_simdmat_bf16: attention over the routed tiles, merged
+ *    with the pooled tail.
  *
  * A (head, query tile) row lives at head * tiles + tile. The tail of a row
  * holds 128 values, then its maximum and its weight sum. `starts` and
@@ -5222,9 +5222,19 @@ kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
     }
 }
 
-/* Attention over the routed tiles, merged with the tail. Eight queries of one
- * tile share each key tile, a SIMD group a query. */
-kernel void h3_sparse_attention_bf16(
+/* One-pass tensor-core sparse attention — the only sparse attention kernel.
+ * Mirrors mmh3's mpp_sparse_attention_128 design within simdgroup_matrix: the
+ * online-softmax output lives in PLAIN float2 registers (acc_reg), not in a
+ * simdgroup_matrix, so the per-block rescale `acc_reg *= corr` persists
+ * (thread_elements() writes to a matrix do not persist on this toolchain).
+ * P is rounded to bf16 and V is read straight from device memory as bf16, so
+ * P@V is a bf16xbf16 MMA with no f32 V staging and no second QK pass. The
+ * ~0.4% bf16 rounding of P is far below the pooled-tail approximation error.
+ * One threadgroup of 256 threads (8 SIMD groups) covers a 64-row query tile of
+ * one head; each SIMD group handles eight query rows. Q/K/V are read through a
+ * head-major-aware base pointer + row stride (the int8/NAX QKV paths write
+ * head-major tensors); the output stays row-major [token,head,dim]. */
+kernel void h3_sparse_attention_simdmat_bf16(
                         device const ushort *query [[buffer(0)]],
                         device const ushort *key [[buffer(1)]],
                         device const ushort *value [[buffer(2)]],
@@ -5235,80 +5245,123 @@ kernel void h3_sparse_attention_bf16(
                         device const float *key_mean [[buffer(7)]],
                         constant h3_sparse_args &args [[buffer(8)]],
                         uint group [[threadgroup_position_in_grid]],
-                        uint tid [[thread_position_in_threadgroup]],
-                        uint simd [[simdgroup_index_in_threadgroup]],
-                        uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint TILE = 16, D = h3_sparse_head, PARTS = D / 32;
-    threadgroup float keys[TILE * D], values[TILE * D];
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup bfloat pbuf[8][64];
+    constexpr uint D = h3_sparse_head;
     const uint tiles = args.tiles, heads = args.heads;
-    const float scale_log2 = args.log2_scale;
-    const uint head = group / (tiles * 8), tile = group / 8 % tiles;
+    const uint head = group / tiles, tile = group % tiles;
+    const uint qrow0 = tile * h3_sparse_block + simd * 8;
+    const uint qbase = min(qrow0, args.tokens >= 8 ? args.tokens - 8 : 0u);
+    const bool live = qrow0 < args.tokens;
+
     const uint row = head * tiles + tile;
-    const uint r = group % 8 * 8 + simd;
-    const uint token = tile * h3_sparse_block + r;
-    const bool live = token < args.tokens && r < h3_sparse_block;
+    const uint lane_row = (lane % 8) / 2 + (lane / 16) * 4;
+    const uint col_base = ((lane % 16) / 8) * 4 + (lane % 2) * 2;
+    const float scale = args.log2_scale;
+    const bool hm = args.head_major != 0;
 
-    float queries[PARTS], acc[PARTS], offset = 0.0f;
-    for (uint c = 0; c < PARTS; c++) {
-        queries[c] = live ? h3_sparse_load(
-            query, h3_sparse_qkv_index(token, head, lane + c * 32, heads,
-                                       args.tokens, args.head_major)) : 0.0f;
-        acc[c] = 0.0f;
-        offset = fma(queries[c], key_mean[head * D + lane + c * 32], offset);
+    const ulong head_off = hm ? (ulong)head * args.tokens * D : 0;
+    const device bfloat *q = (const device bfloat *)query + head_off;
+    const device bfloat *k = (const device bfloat *)key + head_off;
+    const device bfloat *v = (const device bfloat *)value + head_off;
+    const ulong row_stride = hm ? (ulong)D : (ulong)heads * D;
+    const ulong kvcol = hm ? 0 : (ulong)head * D;
+
+    simdgroup_bfloat8x8 qmat[16];
+    for (uint j = 0; j < 16; j++)
+        simdgroup_load(qmat[j], q, row_stride,
+                       ulong2(kvcol + j * 8, qbase), false);
+
+    float offset = 0.0f;
+    for (uint j = 0; j < 16; j++) {
+        auto qe = qmat[j].thread_elements();
+        const uint d0 = j * 8 + col_base;
+        offset += float(qe.x) * key_mean[head * D + d0] +
+                  float(qe.y) * key_mean[head * D + d0 + 1];
     }
-    /* The pooled keys are centered, so every exact score carries the same
-     * correction: the query against the mean key. */
-    offset = simd_sum(offset) * scale_log2;
+    offset += simd_shuffle_xor(offset, (ushort)1);
+    offset += simd_shuffle_xor(offset, (ushort)8);
+    offset *= scale;
 
-    float maximum = -INFINITY, total = 0.0f;
+    /* Output fragments in plain registers so the online-softmax rescale
+     * persists; each lane holds its row's two columns of every 8-dim block. */
+    float2 acc_reg[16];
+    for (uint j = 0; j < 16; j++) acc_reg[j] = float2(0.0f);
+    float m = -INFINITY, s = 0.0f;
+
     device const ushort *route = routes + (uint64_t)row * tiles;
     for (uint entry = 0; entry < uint(counts[row]); entry++) {
-        const uint first = route[entry] * h3_sparse_block;
-        const uint rows = uint(h3_sparse_tile_length(args.tokens, route[entry]));
-        for (uint base = 0; base < rows; base += TILE) {
-            const uint length = min(TILE, rows - base);
-            for (uint i = tid; i < length * D; i += 256) {
-                const uint64_t at = h3_sparse_qkv_index(
-                    first + base + i / D, head, i % D, heads, args.tokens,
-                    args.head_major);
-                keys[i] = h3_sparse_load(key, at);
-                values[i] = h3_sparse_load(value, at);
+        const uint ktile = uint(route[entry]);
+        const uint kstart = ktile * h3_sparse_block;
+        const uint nkey = uint(h3_sparse_tile_length(args.tokens, ktile));
+        for (uint kb = 0; kb < nkey; kb += 8) {
+            const uint kbase = min(kstart + kb,
+                                   args.tokens >= 8 ? args.tokens - 8 : 0u);
+            simdgroup_matrix<float, 8, 8> score =
+                make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_bfloat8x8 km;
+            for (uint j = 0; j < 16; j++) {
+                simdgroup_load(km, k, row_stride,
+                               ulong2(kvcol + j * 8, kbase), true);
+                simdgroup_multiply_accumulate(score, qmat[j], km, score);
             }
+            auto se = score.thread_elements();
+            const uint kc0 = kbase + col_base, kc1 = kc0 + 1;
+            const float raw0 = kc0 < args.tokens ? float(se.x) * scale : -INFINITY;
+            const float raw1 = kc1 < args.tokens ? float(se.y) * scale : -INFINITY;
+            const float v0 = raw0 - offset, v1 = raw1 - offset;
+            float lm = max(v0, v1);
+            lm = max(lm, simd_shuffle_xor(lm, (ushort)1));
+            lm = max(lm, simd_shuffle_xor(lm, (ushort)8));
+            const float nm = max(m, lm);
+            const float shift = nm == -INFINITY ? 0.0f : nm;
+            const float corr = m == -INFINITY ? 0.0f : exp2(m - shift);
+            const float p0 = exp2(v0 - shift), p1 = exp2(v1 - shift);
+            float ls = p0 + p1;
+            ls += simd_shuffle_xor(ls, (ushort)1);
+            ls += simd_shuffle_xor(ls, (ushort)8);
+            s = s * corr + ls;
+            m = nm;
+            for (uint j = 0; j < 16; j++) acc_reg[j] *= corr;
+
+            pbuf[simd][lane_row * 8 + col_base] = bfloat(p0);
+            pbuf[simd][lane_row * 8 + col_base + 1] = bfloat(p1);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (live) {
-                for (uint t = 0; t < length; t++) {
-                    float dot = 0.0f;
-                    for (uint c = 0; c < PARTS; c++)
-                        dot = fma(queries[c], keys[t * D + lane + c * 32], dot);
-                    const float score = simd_sum(dot) * scale_log2 - offset;
-                    const float next = max(maximum, score);
-                    const float correction = exp2(maximum - next);
-                    const float probability = exp2(score - next);
-                    for (uint c = 0; c < PARTS; c++)
-                        acc[c] = fma(acc[c], correction,
-                                     probability * values[t * D + lane + c * 32]);
-                    total = fma(total, correction, probability);
-                    maximum = next;
-                }
+            simdgroup_bfloat8x8 pm;
+            simdgroup_load(pm, pbuf[simd], 8, ulong2(0, 0), false);
+            simdgroup_bfloat8x8 vm;
+            for (uint j = 0; j < 16; j++) {
+                simdgroup_matrix<float, 8, 8> tmp =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_load(vm, v, row_stride,
+                               ulong2(kvcol + j * 8, kbase), false);
+                simdgroup_multiply_accumulate(tmp, pm, vm, tmp);
+                auto te = tmp.thread_elements();
+                acc_reg[j].x += te.x;
+                acc_reg[j].y += te.y;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    if (!live) return;
 
     device const float *tail = tails + (uint64_t)row * h3_sparse_tail;
-    /* Output stays row-major [token, head, dim]: the sparse branch forces
-     * head_major_attention_output = 0, and the int8 projection that follows
-     * gathers from that layout. Only Q/K/V need the head-major remap. */
-    for (uint c = 0; c < PARTS; c++) {
-        const uint d = lane + c * 32;
-        const uint64_t at = ((uint64_t)token * heads + head) * D + d;
-        const float merged = max(maximum, tail[D]);
-        const float routed = exp2(maximum - merged);
-        const float pooled = exp2(tail[D] - merged);
-        const float denominator = total * routed + tail[D + 1] * pooled;
-        const float result = denominator > 0.0f
-            ? (acc[c] * routed + tail[d] * pooled) / denominator : 0.0f;
-        output[at] = h3_f32_to_bf16(result);
+    const uint token = qrow0 + lane_row;
+    const float merged = max(m, tail[D]);
+    const float routed = exp2(m - merged);
+    const float pooled = exp2(tail[D] - merged);
+    const float denom = s * routed + tail[D + 1] * pooled;
+    if (live && token < args.tokens) {
+        for (uint j = 0; j < 16; j++) {
+            const uint d0 = j * 8 + col_base;
+            const uint64_t at = ((uint64_t)token * heads + head) * D + d0;
+            float r0 = 0.0f, r1 = 0.0f;
+            if (denom > 0.0f) {
+                r0 = (acc_reg[j].x * routed + tail[d0] * pooled) / denom;
+                r1 = (acc_reg[j].y * routed + tail[d0 + 1] * pooled) / denom;
+            }
+            output[at] = h3_f32_to_bf16(r0);
+            output[at + 1] = h3_f32_to_bf16(r1);
+        }
     }
 }

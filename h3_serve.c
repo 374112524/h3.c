@@ -253,7 +253,7 @@ static const char *serve_params(const char *body, h3_params *params,
     if (json_get_number(body, "draft-steps", &number))
         params->draft_steps = number < 0 ? 0 : (int)number;
     if (json_get_number(body, "sparse-start", &number))
-        params->sparse_start = (float)number;
+        params->sparse_start = (int)number;
     if (json_get_number(body, "sparse-tau", &number))
         params->sparse_tau = (float)number;
     if (json_get_number(body, "lora-scale", &number))
@@ -294,8 +294,8 @@ static const char *serve_params(const char *body, h3_params *params,
         params->token_reduction = 1;
     if (json_get_bool(body, "int8-row-fc2", &flag) && flag)
         params->use_int8_row_fc2 = 1;
-    if (json_get_bool(body, "vae-bf16", &flag) && flag)
-        setenv("H3_VAE_COMPUTE_MODE", "bf16", 1);
+    if (json_get_bool(body, "vae-bf16", &flag))
+        setenv("H3_VAE_COMPUTE_MODE", flag ? "bf16" : "f32", 1);
 
     static const struct {
         const char *key;

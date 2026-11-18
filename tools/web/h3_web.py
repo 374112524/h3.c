@@ -47,13 +47,14 @@ REGEN = LORA_ROOT / "open_regenerate_2k"
 REFINER_MERGE = REGEN / "pika_flex_plus_regenerate_r16.safetensors"
 # The only surviving two-pass handoff: the released latent upscaler in its
 # node-normalized mode. The engine no longer interpolates a mismatched dump,
-# so the console runs this between pass 1 and the tail. Override the interpreter
-# when torch lives in another python, or the script path for another install.
-LIFT_SCRIPT = Path(os.environ.get(
-    "H3_LIFT_SCRIPT", str(HOME / ".qoder-cn" / "skills" /
-                          "h3-longtake-chaining" / "scripts" / "latent_lift.py")))
+# so the console runs this between pass 1 and the tail. Default is the 2D-conv
+# release (full 1.1-4x coverage, sharpness tiers); the skill's 3D latent_lift.py
+# remains reachable through H3_LIFT_SCRIPT. Override the interpreter when torch
+# lives in another python, or the script path for another install.
 PROGRESS_RE = re.compile(r"([A-Za-z][A-Za-z /]{2,28}?)\s+(\d+)/(\d+)")
 REPO = Path(__file__).resolve().parent.parent.parent
+LIFT_SCRIPT = Path(os.environ.get(
+    "H3_LIFT_SCRIPT", str(REPO / "tools" / "latent_lift_2d.py")))
 
 # --------------------------------------------------------------------------
 # schema: every control the page shows, and how it maps onto the engine
@@ -97,9 +98,10 @@ def core_fields():
               flag="--shift", hint="默认 12；少步数可试 16"),
         field("audio_shift", "音频 flow shift", "float", "core", None, min=0.0,
               max=100.0, flag="--audio-shift", hint="默认 3"),
-        field("vae_bf16", "BF16 解码 VAE", "bool", "core", False, flag="--vae-bf16",
-              hint="实测 1344x768/56f：240s → 70s（3.40x），live 9.55 → 4.81 GiB。"
-                   "抽卡建议开；正式交付可留 F32"),
+        field("vae_bf16", "BF16 解码 VAE", "bool", "core", True, flag="--vae-bf16",
+              off_flag="--vae-f32",
+              hint="默认开。实测 1344x768/56f：240s → 70s（3.40x），live 9.55 → 4.81 GiB。"
+                   "关掉走 F32（bit-identical 参考路径，PSNR≈44dB 差异）"),
         field("oversize", "允许超出 768p 上限", "bool", "core", False,
               flag="--oversize", hint="实测 1920x1088 6 步 17.2 分钟不 OOM，"
                                       "但变大不等于变清晰"),
@@ -407,7 +409,7 @@ PRESETS = [
              "＋ 2 尾步 ＋ --token-reduction，四件缺一不可。"
              "init-latent 必须指向放大器产物；引擎不再插值 latent，尺寸不符直接报错。"
              "吃 864×480 草稿时要显式给目标 latent 尺寸："
-             "`python3 ~/.qoder-cn/skills/h3-longtake-chaining/scripts/latent_lift.py "
+             "`python3 tools/latent_lift_2d.py "
              "latent/pass1.bin -o latent/pass1.lifted.bin --height 48 --width 84`；"
              "草稿用 672×384 时不给尺寸即精确 2×；网页的「一采 → node lift → 二采尾」"
              "会自动按目标画布算这两个数。"
@@ -512,6 +514,8 @@ def build(values):
         if kind == "bool":
             if value:
                 argv.append(flag)
+            elif item.get("off_flag"):
+                argv.append(item["off_flag"])
         elif kind in ("int", "float"):
             if value not in (None, ""):
                 number = _check(_num(value, item), item)
@@ -816,7 +820,7 @@ _LIFT_PYTHON = None
 
 
 def lift_python():
-    """Find an interpreter that actually has the upscaler's torch/safetensors."""
+    """Find an interpreter that has the upscaler's torch/safetensors/einops."""
     global _LIFT_PYTHON
     if _LIFT_PYTHON:
         return _LIFT_PYTHON
@@ -833,7 +837,8 @@ def lift_python():
         if not resolved:
             continue
         try:
-            done = subprocess.run([resolved, "-c", "import torch, safetensors"],
+            done = subprocess.run([resolved, "-c",
+                                   "import torch, safetensors, einops"],
                                   capture_output=True, text=True, env=environment,
                                   timeout=30)
         except (OSError, subprocess.TimeoutExpired):
@@ -841,7 +846,7 @@ def lift_python():
         if done.returncode == 0:
             _LIFT_PYTHON = resolved
             return resolved
-    raise BuildError("找不到带 torch/safetensors 的解释器；用 H3_LIFT_PYTHON 指定"
+    raise BuildError("找不到带 torch/safetensors/einops 的解释器；用 H3_LIFT_PYTHON 指定"
                      "（本机为 ~/mlxgen-venv/bin/python）")
 
 
