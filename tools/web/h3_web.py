@@ -3,6 +3,7 @@
 """h3.c web console: one page for every knob the engine exposes.
 
     python3 tools/web/h3_web.py [--port 8631] [--repo .]
+    python3 tools/web/h3_web.py --backend serve --serve-port 8718
 
 The page itself lives in h3_console.html next to this file and is read on every
 request, so the layout can be edited without restarting the server.
@@ -29,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -781,6 +783,197 @@ class Runner(object):
             sink.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+
+class ServeRunner(object):
+    """Backend that reuses a resident `h3 serve` process.
+
+    The C server already holds the weights in memory and answers a flat JSON
+    mirroring the CLI flags. This runner reuses build() for validation and the
+    same Job/history plumbing, but posts /v1/generate instead of spawning a
+    fresh ./h3 per job. The server is serial, so active() still refuses a
+    second job; the win is skipping weight residency between jobs.
+
+    Env-only H3_* knobs that /v1/generate does not understand are rejected
+    up front with a clear message rather than silently dropped.
+    """
+    # Flat JSON keys accepted by h3_serve.c::serve_params. Keep in sync with
+    # README "Resident server". Anything else must be an H3_* env the server
+    # reads itself (sampler/shift/attn are covered by their flat keys).
+    FLAT = {
+        "width", "height", "frames", "seconds", "steps", "seed", "reuse",
+        "layers", "core-reuse", "draft-steps", "sparse-start", "sparse-tau",
+        "lora-scale", "ref-strength", "cond-aug", "sampler", "shift",
+        "video-shift", "audio-shift", "knots", "attention", "lora",
+        "latent-upscaler", "first-frame", "last-frame", "still",
+        "audio-frozen", "token-reduction", "int8-row-fc2", "vae-bf16",
+        "ref-image", "ref-video", "ref-silent-video", "ref-audio",
+        "ref-weight-1", "ref-weight-2", "ref-weight-3", "ref-weight-4",
+        "ref-weight-5", "ref-weight-6",
+    }
+    # Console ids that map to a differently-named flat key.
+    ALIAS = {"int8_row_fc2": "int8-row-fc2", "token_reduction": "token-reduction",
+             "audio_frozen": "audio-frozen", "vae_bf16": "vae-bf16",
+             "ref_images": "ref-image", "ref_videos": "ref-video",
+             "ref_silent_videos": "ref-silent-video", "ref_audio": "ref-audio",
+             "dump_latent": "dump_latent", "init_latent": "init_latent",
+             "first_frame": "first-frame", "last_frame": "last-frame",
+             "latent_upscaler": "latent-upscaler", "core_reuse": "core-reuse",
+             "draft_steps": "draft-steps", "sparse_start": "sparse-start",
+             "sparse_tau": "sparse-tau", "lora_scale": "lora-scale",
+             "ref_strength": "ref-strength", "cond_aug": "cond-aug",
+             "audio_shift": "audio-shift", "vae_compute_mode": "vae-compute-mode",
+             "vae_weight_mode": "vae-weight-mode", "vae_tile_pixels": "vae-tile-pixels",
+             "cond_cache": "cond-cache"}
+
+    def __init__(self, repo, base, name="resident"):
+        self.repo = Path(repo)
+        self.binary = self.repo / "h3"
+        self.base = base.rstrip("/")
+        self.name = name
+        self.lock = threading.Lock()
+        self.current = None
+        self.jobs = []
+        (CONSOLE_HOME / "logs").mkdir(parents=True, exist_ok=True)
+        (CONSOLE_HOME / "out").mkdir(parents=True, exist_ok=True)
+
+    @property
+    def kind(self):
+        return "serve"
+
+    def _get(self, path, timeout=5):
+        with urllib.request.urlopen(self.base + path, timeout=timeout) as reply:
+            return json.loads(reply.read().decode("utf-8"))
+
+    def _post(self, path, payload, timeout=30):
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            self.base + path, data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            return json.loads(reply.read().decode("utf-8"))
+
+    def backend_status(self):
+        try:
+            status = self._get("/v1/status")
+            return {"mode": "serve", "base": self.base, "online": True,
+                    "loaded": bool(status.get("loaded")),
+                    "jobs_ok": status.get("jobs_ok", 0),
+                    "jobs_failed": status.get("jobs_failed", 0)}
+        except Exception as error:
+            return {"mode": "serve", "base": self.base, "online": False,
+                    "error": str(error)}
+
+    def active(self):
+        return self.current if self.current and self.current.rc is None else None
+
+    def _payload(self, values, output):
+        # Validate through build(); discard argv/env but keep its checks.
+        build(values)
+        payload = {"prompt": (values.get("prompt") or "").strip(),
+                   "output": str(output)}
+        dropped = []
+        for item in SCHEMA:
+            fid = item["id"]
+            if fid in ("prompt", "output", "model_dir", "profile") or \
+                    item.get("ignored"):
+                continue
+            if item.get("env_only") or item.get("env_multi") or \
+                    item.get("env_lines") or item.get("raw"):
+                if values.get(fid) not in (None, "", False):
+                    dropped.append(fid)
+                continue
+            value = values.get(fid, item.get("default"))
+            if value in (None, ""):
+                continue
+            key = self.ALIAS.get(fid, fid)
+            flag = item.get("flag", "--" + fid.replace("_", "-"))
+            # Only keys h3_serve.c::serve_params understands. CLI-only knobs
+            # (render canvas, oversize, ref-image-size, ...) have no JSON key.
+            if flag == "-" or key not in self.FLAT:
+                if value not in (None, "", False):
+                    dropped.append(fid)
+                continue
+            if item["kind"] == "bool":
+                if value:
+                    payload[key] = True
+            elif item["kind"] in ("int", "float"):
+                payload[key] = int(_check(_num(value, item), item)) \
+                    if item["kind"] == "int" else \
+                    float("%g" % _check(_num(value, item), item))
+            elif item["kind"] == "enum":
+                payload[key] = str(value)
+            elif item["kind"] == "text":
+                payload[key] = str(value).strip()
+            elif item["kind"] == "path":
+                payload[key] = str(Path(value).expanduser())
+            elif item["kind"] == "paths":
+                payload[key] = [str(Path(p).expanduser()) for p in value]
+        for name in values.get("disable", []) or []:
+            if str(name) in DISABLE_FLAGS:
+                dropped.append(name)
+        for line in (values.get("extra_env") or "").splitlines():
+            if line.strip():
+                dropped.append("extra_env")
+                break
+        if (values.get("extra_args") or "").strip():
+            dropped.append("extra_args")
+        return payload, dropped
+
+    def start(self, values, preset):
+        with self.lock:
+            if self.active():
+                raise BuildError("常驻后端也有任务在跑，等它结束再提交")
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            wanted = str(values.get("output") or "").strip()
+            output = (safe_path(wanted) or (CONSOLE_HOME / "out" / wanted)) \
+                if wanted else (CONSOLE_HOME / "out" / ("h3-%s.mp4" % stamp))
+            if not str(output).endswith(".mp4"):
+                output = Path(str(output) + ".mp4")
+            payload, dropped = self._payload(values, output)
+            if dropped:
+                raise BuildError("常驻后端不支持这些字段，请改用子进程模式：%s" %
+                                 ", ".join(sorted(set(dropped))))
+            model_dir = safe_path(values.get("model_dir") or "") or MODEL_ROOT
+            job = Job(stamp, [], {}, output, preset, model_dir)
+            job.notes = ["resident backend (no weight reload)"]
+            self.current = job
+            self.jobs.insert(0, job)
+            self.jobs = self.jobs[:60]
+            threading.Thread(target=self._call, args=(job, payload),
+                             daemon=True).start()
+            return job
+
+    def _call(self, job, payload):
+        handle = open(str(job.log_path), "wb", buffering=0)
+        handle.write(("POST /v1/generate %s\n" %
+                      json.dumps(payload, ensure_ascii=False)).encode())
+        try:
+            reply = self._post("/v1/generate", payload, timeout=86400)
+            handle.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
+            job.rc = 0 if reply.get("ok") else 1
+            if not reply.get("ok"):
+                job.notes.append("server error: %s" % reply.get("error"))
+        except Exception as error:
+            handle.write(("ERROR %s\n" % error).encode())
+            job.notes.append("backend error: %s" % error)
+            job.rc = 1
+        finally:
+            job.ended = time.time()
+            handle.close()
+            if job.output.exists() and job.output.stat().st_size > 0:
+                digest = hashlib.md5()
+                with open(str(job.output), "rb") as source:
+                    for block in iter(lambda: source.read(1 << 20), b""):
+                        digest.update(block)
+                Path(str(job.output) + ".md5").write_text(digest.hexdigest())
+            self._append_history(job)
+
+    # Shared plumbing with Runner
+    stop = Runner.stop
+    get = Runner.get
+    _append_history = Runner._append_history
+
+
 def history_rows(limit=40):
     path = CONSOLE_HOME / "history.jsonl"
     if not path.exists():
@@ -978,6 +1171,9 @@ def device_info(runner):
             "binary_mtime": int(runner.binary.stat().st_mtime),
             "console_home": str(CONSOLE_HOME), "model_dir": str(MODEL_ROOT),
             "low_power": _low_power_mode(), "ffmpeg": _ffmpeg_path(),
+            "backend": runner.backend_status()
+                       if hasattr(runner, "backend_status") else
+                       {"mode": "subprocess", "online": True},
             "lift_script": str(LIFT_SCRIPT) if LIFT_SCRIPT.is_file() else None,
             "raw": out[:4000]}
 
@@ -1043,6 +1239,11 @@ class Handler(BaseHTTPRequestHandler):
                                  "labels": dict((item["id"], item["label"])
                                                 for item in SCHEMA),
                                  "frames_hint": "22 / 39 / 56 / 107 / 124 / 243 / 362"})
+            elif path == "/api/backend":
+                self._send(200, self.runner.backend_status()
+                           if hasattr(self.runner, "backend_status") else
+                           {"mode": "subprocess", "online": True,
+                            "base": str(self.runner.binary)})
             elif path == "/api/build":
                 values = json.loads(query.get("values", ["{}"])[0])
                 try:
@@ -1171,14 +1372,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8631)
     parser.add_argument("--repo", default=str(REPO))
+    parser.add_argument("--backend", choices=("subprocess", "serve"),
+                        default="subprocess",
+                        help="subprocess = spawn h3 per job (default); "
+                             "serve = reuse a resident h3 serve process")
+    parser.add_argument("--serve-port", type=int, default=8718,
+                        help="port of h3 serve when --backend serve")
     args = parser.parse_args()
     repo = Path(args.repo).resolve()
     if not (repo / "h3").exists():
         sys.exit("找不到 %s/h3，先 make" % repo)
-    Handler.runner = Runner(repo)
+    if args.backend == "serve":
+        base = "http://127.0.0.1:%d" % args.serve_port
+        Handler.runner = ServeRunner(repo, base)
+        backend_note = "resident server %s (start it first: h3 serve -d MODEL)" % base
+    else:
+        Handler.runner = Runner(repo)
+        backend_note = "subprocess (loads weights per job)"
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print("h3 console  http://127.0.0.1:%d\n  repo %s\n  data %s"
-          % (args.port, repo, CONSOLE_HOME), flush=True)
+    print("h3 console  http://127.0.0.1:%d\n  repo %s\n  data %s\n  backend %s"
+          % (args.port, repo, CONSOLE_HOME, backend_note), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
