@@ -1755,11 +1755,15 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     /* Image references are encoded as single-frame latents, so they fit the
      * one-token target; reference video and audio still assume the requested
-     * frame count and stay out of image mode. */
-    for (size_t index = 0; index < params->reference_count; index++) {
-        if (params->references[index].kind != H3_REFERENCE_IMAGE) {
-            h3_set_error(ctx, "image mode takes image references only");
-            return NULL;
+     * frame count and stay out of image mode. Only enforce this in image
+     * mode -- an unconditional check here rejects every video/audio ref in
+     * normal video generation (introduced in 5567d6b). */
+    if (params->image) {
+        for (size_t index = 0; index < params->reference_count; index++) {
+            if (params->references[index].kind != H3_REFERENCE_IMAGE) {
+                h3_set_error(ctx, "image mode takes image references only");
+                return NULL;
+            }
         }
     }
     int render_width = params->render_width ? params->render_width :
