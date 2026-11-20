@@ -209,24 +209,21 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
                                  int render_width, int render_height,
                                  int ref2va) {
     h3_key key = {0};
+    int two_pass = (params->init_latent && *params->init_latent) ||
+                   (params->dump_latent && *params->dump_latent);
     if (!h3_key_append(&key, "mode=%d|prompt=%zu:%s", ref2va,
                        strlen(prompt), prompt)) goto failed;
-    /* A two-pass run shares one conditioning between its draft and its tail,
-     * and the tail is routinely launched at another canvas and without
-     * re-passing the reference media or the keyframes. So for both passes the
-     * key carries only the prompt plus the shapes the encoder output depends
-     * on: resolution, reference media and first/last frames are excluded, and
-     * whatever the draft encoded is what the tail inherits. The cached entry
-     * keeps its own reference count and keyframe flags, and the restore names
-     * the difference out loud rather than letting it read as a sampler change. */
-    if ((params->init_latent && *params->init_latent) ||
-        (params->dump_latent && *params->dump_latent)) {
-        if (!h3_key_append(&key, "|two-pass|frames=%d|image-size=%d",
-                           params->frames,
-                           params->reference_image_size)) goto failed;
+    /* A two-pass draft and its tail share one conditioning, so both must build
+     * the same key through the full construction below. The reference media is
+     * identified by file identity (not by the render canvas, which differs
+     * between the two passes and is deliberately kept out of the media-canvas
+     * field for images smaller than the target). Excluding the references from
+     * this key used to let two unrelated drafts with different refs land on
+     * the same cached conditioning, so the tail silently inherited another
+     * run's text/vision/ref tokens. Both passes must name the same refs. */
+    if (two_pass && !h3_key_append(&key, "|two-pass")) goto failed;
+    if (!two_pass && !ref2va && !params->first_frame && !params->last_frame)
         return key.text;
-    }
-    if (!ref2va && !params->first_frame && !params->last_frame) return key.text;
     /* Size belongs in the key only through what the encoders actually consumed,
      * never through the canvas the run happens to target. A reference image is
      * resampled by h3_reference_image_canvas, which clamps the scale to 1.0
@@ -241,7 +238,12 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
                        params->reference_image_size)) goto failed;
     /* A first/last frame is resampled to the render canvas itself, so for those
      * runs the canvas genuinely is part of what the encoder consumed. */
-    if ((params->first_frame || params->last_frame) &&
+    /* A two-pass tail inherits the draft's conditioning, so canvas-derived
+     * fields must not enter its key: the tail runs at another resolution and
+     * would otherwise miss the draft's entry. File identities below still
+     * distinguish different refs, which is what the old blanket exclusion
+     * threw away. */
+    if (!two_pass && (params->first_frame || params->last_frame) &&
         !h3_key_append(&key, "|keyframe-canvas=%dx%d", render_width,
                        render_height)) goto failed;
     if (!h3_key_file(&key, "first", params->first_frame) ||
@@ -268,6 +270,8 @@ static char *h3_conditioning_key(const char *prompt, const h3_params *params,
                          &media_width, &media_height)
                    : h3_reference_video_canvas(source_width, source_height,
                                                &media_width, &media_height));
+        if (two_pass) continue; /* ref file identity above is enough; the
+                                 * media canvas is canvas-dependent */
         if (!resolved) {
             /* Media we cannot inspect is keyed on the canvas, the conservative
              * side: it costs a recompute, never a wrong reuse. */
@@ -2015,10 +2019,10 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             h3_set_error(ctx,
                 "a refinement pass must inherit the draft's conditioning, but no "
                 "cache entry matched. A two-pass key is the prompt plus "
-                "--frames and --reference-image-size only - resolution, "
-                "reference media and first/last frames are deliberately "
-                "excluded - so run the draft with those three the same, or set "
-                "H3_COND_REQUIRE_HIT=0 to accept a fresh encoding. "
+                "--frames, --reference-image-size and the reference media files "
+                "(resolution is excluded, but the refs are not) - so repeat the "
+                "draft's refs at the tail with the same paths and content, or "
+                "set H3_COND_REQUIRE_HIT=0 to accept a fresh encoding. "
                 "Cache root: %s", base);
             goto cleanup;
         }
