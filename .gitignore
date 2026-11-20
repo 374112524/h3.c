@@ -34,3 +34,8 @@ libh3.a
 .DS_Store
 .workbuddy-ai/
 __pycache__/
+
+# Built benchmark binaries (keep the sources).
+tools/pool_bench
+tools/attn_bench
+tools/dense_bench

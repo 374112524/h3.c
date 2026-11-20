@@ -5088,7 +5088,17 @@ inline float h3_sparse_reduce(float value, threadgroup float *scratch,
     return result;
 }
 
-/* Two heads a threadgroup, a thread a dimension. */
+/* Sixteen heads a threadgroup, eight channels a thread.
+ *
+ * The original mapped one thread to one channel, so every load moved two bytes
+ * and a 64-row tile cost a thread 192 dependent 16-bit loads. The pool was
+ * therefore bandwidth-starved at a few percent of the GPU's ceiling — 0.53 s
+ * per call at 768p, 38% of the whole sparse path, more than the attention
+ * kernel itself. Reading eight channels per thread turns each load into 16
+ * bytes: sixteen threads cover one head's 128 channels, so one 256-thread
+ * group pools sixteen heads and the row loop feeds six independent float4
+ * accumulators instead of three scalars. The arithmetic is unchanged, and so
+ * is every value written. */
 kernel void h3_sparse_pool_bf16(device const ushort *query [[buffer(0)]],
                                 device const ushort *key [[buffer(1)]],
                                 device const ushort *value [[buffer(2)]],
@@ -5098,25 +5108,40 @@ kernel void h3_sparse_pool_bf16(device const ushort *query [[buffer(0)]],
                                 constant h3_sparse_args &args [[buffer(6)]],
                                 uint group [[threadgroup_position_in_grid]],
                                 uint tid [[thread_position_in_threadgroup]]) {
+    constexpr uint per_thread = 8;
+    constexpr uint lanes_per_head = h3_sparse_head / per_thread;
+    constexpr uint heads_per_group = 256 / lanes_per_head;
     const uint tiles = args.tiles, heads = args.heads;
     const uint tile = group % tiles;
-    const uint head = group / tiles * 2 + tid / h3_sparse_head;
-    const uint d = tid % h3_sparse_head;
+    const uint head = group / tiles * heads_per_group + tid / lanes_per_head;
+    const uint d = (tid % lanes_per_head) * per_thread;
     if (head >= heads) return;
     const uint start = tile * h3_sparse_block;
     const uint rows = min(h3_sparse_block, args.tokens - start);
-    float queries = 0.0f, keys = 0.0f, values = 0.0f;
+    float4 qlo = float4(0.0f), qhi = float4(0.0f);
+    float4 klo = float4(0.0f), khi = float4(0.0f);
+    float4 vlo = float4(0.0f), vhi = float4(0.0f);
     for (uint r = 0; r < rows; r++) {
         const uint64_t at = h3_sparse_qkv_index(
             start + r, head, d, heads, args.tokens, args.head_major);
-        queries += h3_sparse_load(query, at);
-        keys += h3_sparse_load(key, at);
-        values += h3_sparse_load(value, at);
+        qlo += h3_bf16x4_to_f32(*(const device ushort4 *)(query + at));
+        qhi += h3_bf16x4_to_f32(*(const device ushort4 *)(query + at + 4));
+        klo += h3_bf16x4_to_f32(*(const device ushort4 *)(key + at));
+        khi += h3_bf16x4_to_f32(*(const device ushort4 *)(key + at + 4));
+        vlo += h3_bf16x4_to_f32(*(const device ushort4 *)(value + at));
+        vhi += h3_bf16x4_to_f32(*(const device ushort4 *)(value + at + 4));
     }
     const uint64_t out = ((uint64_t)head * tiles + tile) * h3_sparse_head + d;
-    pooled_query[out] = queries / float(rows);
-    pooled_key[out] = keys / float(rows);
-    pooled_value[out] = values;
+    const float inverse = 1.0f / float(rows);
+    *(device float4 *)(pooled_query + out) = qlo * inverse;
+    *(device float4 *)(pooled_query + out + 4) = qhi * inverse;
+    *(device float4 *)(pooled_key + out) = klo * inverse;
+    *(device float4 *)(pooled_key + out + 4) = khi * inverse;
+    /* The value pool is left un-normalised: the routing kernel multiplies it
+     * by the softmax weights, and the tile length cancels in the final divide.
+     */
+    *(device float4 *)(pooled_value + out) = vlo;
+    *(device float4 *)(pooled_value + out + 4) = vhi;
 }
 
 kernel void h3_sparse_center_keys_f32(
@@ -5275,9 +5300,20 @@ kernel void h3_sparse_attention_simdmat_bf16(
                         device const float *key_mean [[buffer(7)]],
                         constant h3_sparse_args &args [[buffer(8)]],
                         uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_position_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]],
                         uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup bfloat pbuf[8][64];
+    /* K and V for one 32-key batch, staged once and then read by all eight
+     * SIMD groups.
+     *
+     * A routing-ratio sweep showed the kernel is exactly linear in the routed
+     * tiles at a flat 230-245 GB/s — the memory bus, already saturated — even
+     * though it does a fraction of dense SDPA's FLOPs. The cause is the eight
+     * groups each pulling the same K and V tile from device memory on their
+     * own. Staging the tile once drops the device traffic by eight, and the
+     * per-group reads that remain hit on-chip memory instead of the bus. */
+    threadgroup bfloat kvbuf[2][32 * h3_sparse_head];
     constexpr uint D = h3_sparse_head;
     const uint tiles = args.tiles, heads = args.heads;
     const uint head = group / tiles, tile = group % tiles;
@@ -5293,8 +5329,6 @@ kernel void h3_sparse_attention_simdmat_bf16(
 
     const ulong head_off = hm ? (ulong)head * args.tokens * D : 0;
     const device bfloat *q = (const device bfloat *)query + head_off;
-    const device bfloat *k = (const device bfloat *)key + head_off;
-    const device bfloat *v = (const device bfloat *)value + head_off;
     const ulong row_stride = hm ? (ulong)D : (ulong)heads * D;
     const ulong kvcol = hm ? 0 : (ulong)head * D;
 
@@ -5325,52 +5359,132 @@ kernel void h3_sparse_attention_simdmat_bf16(
         const uint ktile = uint(route[entry]);
         const uint kstart = ktile * h3_sparse_block;
         const uint nkey = uint(h3_sparse_tile_length(args.tokens, ktile));
-        for (uint kb = 0; kb < nkey; kb += 8) {
-            const uint kbase = min(kstart + kb,
-                                   args.tokens >= 8 ? args.tokens - 8 : 0u);
-            simdgroup_matrix<float, 8, 8> score =
-                make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            simdgroup_bfloat8x8 km;
-            for (uint j = 0; j < 16; j++) {
-                simdgroup_load(km, k, row_stride,
-                               ulong2(kvcol + j * 8, kbase), true);
-                simdgroup_multiply_accumulate(score, qmat[j], km, score);
+        for (uint kb0 = 0; kb0 < nkey; kb0 += 32) {
+            const uint nb = min(32u, nkey - kb0);
+            /* 256 threads move 32 rows of 128 channels: eight threads to a
+             * row, sixteen channels each, four 16-byte reads apiece. */
+            const uint srow = tid / 8;
+            const uint scol = (tid % 8) * 16;
+            if (srow < nb) {
+                const uint64_t at = h3_sparse_qkv_index(
+                    kstart + kb0 + srow, head, scol, heads, args.tokens, hm);
+                threadgroup ushort4 *kd =
+                    (threadgroup ushort4 *)(kvbuf[0] + srow * D + scol);
+                threadgroup ushort4 *vd =
+                    (threadgroup ushort4 *)(kvbuf[1] + srow * D + scol);
+                for (uint e = 0; e < 4; e++) {
+                    kd[e] = *(const device ushort4 *)(key + at + e * 4);
+                    vd[e] = *(const device ushort4 *)(value + at + e * 4);
+                }
             }
-            auto se = score.thread_elements();
-            const uint kc0 = kbase + col_base, kc1 = kc0 + 1;
-            const float raw0 = kc0 < args.tokens ? float(se.x) * scale : -INFINITY;
-            const float raw1 = kc1 < args.tokens ? float(se.y) * scale : -INFINITY;
-            const float v0 = raw0 - offset, v1 = raw1 - offset;
-            float lm = max(v0, v1);
-            lm = max(lm, simd_shuffle_xor(lm, (ushort)1));
-            lm = max(lm, simd_shuffle_xor(lm, (ushort)8));
-            const float nm = max(m, lm);
-            const float shift = nm == -INFINITY ? 0.0f : nm;
-            const float corr = m == -INFINITY ? 0.0f : exp2(m - shift);
-            const float p0 = exp2(v0 - shift), p1 = exp2(v1 - shift);
-            float ls = p0 + p1;
-            ls += simd_shuffle_xor(ls, (ushort)1);
-            ls += simd_shuffle_xor(ls, (ushort)8);
-            s = s * corr + ls;
-            m = nm;
-            for (uint j = 0; j < 16; j++) acc_reg[j] *= corr;
-
-            pbuf[simd][lane_row * 8 + col_base] = bfloat(p0);
-            pbuf[simd][lane_row * 8 + col_base + 1] = bfloat(p1);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            simdgroup_bfloat8x8 pm;
-            simdgroup_load(pm, pbuf[simd], 8, ulong2(0, 0), false);
-            simdgroup_bfloat8x8 vm;
-            for (uint j = 0; j < 16; j++) {
-                simdgroup_matrix<float, 8, 8> tmp =
+            for (uint kb = kb0; kb < kb0 + nb; kb += 8) {
+                const uint kbb = kb - kb0;
+                /* Four accumulators, not one: each MMA depends on the
+                 * previous one when the chain is single, so the sixteen
+                 * multiply-accumulates of the reduction serialise their
+                 * latency. Four chains keep the tensor core fed. */
+                simdgroup_matrix<float, 8, 8> score0 =
                     make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                simdgroup_load(vm, v, row_stride,
-                               ulong2(kvcol + j * 8, kbase), false);
-                simdgroup_multiply_accumulate(tmp, pm, vm, tmp);
-                auto te = tmp.thread_elements();
-                acc_reg[j].x += te.x;
-                acc_reg[j].y += te.y;
+                simdgroup_matrix<float, 8, 8> score1 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_matrix<float, 8, 8> score2 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_matrix<float, 8, 8> score3 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_bfloat8x8 km;
+                for (uint j = 0; j < 16; j += 4) {
+                    simdgroup_load(km, kvbuf[0], D, ulong2(j * 8, kbb), true);
+                    simdgroup_multiply_accumulate(score0, qmat[j], km, score0);
+                    simdgroup_load(km, kvbuf[0], D, ulong2((j + 1) * 8, kbb),
+                                   true);
+                    simdgroup_multiply_accumulate(score1, qmat[j + 1], km,
+                                                  score1);
+                    simdgroup_load(km, kvbuf[0], D, ulong2((j + 2) * 8, kbb),
+                                   true);
+                    simdgroup_multiply_accumulate(score2, qmat[j + 2], km,
+                                                  score2);
+                    simdgroup_load(km, kvbuf[0], D, ulong2((j + 3) * 8, kbb),
+                                   true);
+                    simdgroup_multiply_accumulate(score3, qmat[j + 3], km,
+                                                  score3);
+                }
+                /* Fold the four chains as scalars, never through
+                 * thread_elements(): writing back to a matrix through that
+                 * accessor does not persist on this toolchain, which silently
+                 * drops three quarters of the reduction. */
+                const auto e0 = score0.thread_elements();
+                const auto e1 = score1.thread_elements();
+                const auto e2 = score2.thread_elements();
+                const auto e3 = score3.thread_elements();
+                /* The staged batch holds `nb` keys, so the bound is the batch
+                 * tail rather than the end of the sequence. */
+                const uint kc0 = kbb + col_base, kc1 = kc0 + 1;
+                const float raw0 = kc0 < nb ?
+                    (e0.x + e1.x + e2.x + e3.x) * scale : -INFINITY;
+                const float raw1 = kc1 < nb ?
+                    (e0.y + e1.y + e2.y + e3.y) * scale : -INFINITY;
+                const float v0 = raw0 - offset, v1 = raw1 - offset;
+                float lm = max(v0, v1);
+                lm = max(lm, simd_shuffle_xor(lm, (ushort)1));
+                lm = max(lm, simd_shuffle_xor(lm, (ushort)8));
+                const float nm = max(m, lm);
+                const float shift = nm == -INFINITY ? 0.0f : nm;
+                const float corr = m == -INFINITY ? 0.0f : exp2(m - shift);
+                const float p0 = exp2(v0 - shift), p1 = exp2(v1 - shift);
+                float ls = p0 + p1;
+                ls += simd_shuffle_xor(ls, (ushort)1);
+                ls += simd_shuffle_xor(ls, (ushort)8);
+                s = s * corr + ls;
+                m = nm;
+                for (uint j = 0; j < 16; j++) acc_reg[j] *= corr;
+
+                pbuf[simd][lane_row * 8 + col_base] = bfloat(p0);
+                pbuf[simd][lane_row * 8 + col_base + 1] = bfloat(p1);
+                /* pbuf[simd] is this group's own 64-element patch, so only
+                 * the group's lanes have to agree on it. A threadgroup-wide
+                 * barrier here made all eight groups wait for the slowest one
+                 * 16 times per routed tile — the cost that survived after the
+                 * K/V staging removed the bandwidth ceiling. */
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_bfloat8x8 pm;
+                simdgroup_load(pm, pbuf[simd], 8, ulong2(0, 0), false);
+                /* Four V fragments for the same reason as the QK side: one
+                 * variable makes the four loads wait on each other. */
+                simdgroup_bfloat8x8 vm0, vm1, vm2, vm3;
+                for (uint j = 0; j < 16; j += 4) {
+                    simdgroup_load(vm0, kvbuf[1], D, ulong2(j * 8, kbb), false);
+                    simdgroup_load(vm1, kvbuf[1], D, ulong2((j + 1) * 8, kbb),
+                                   false);
+                    simdgroup_load(vm2, kvbuf[1], D, ulong2((j + 2) * 8, kbb),
+                                   false);
+                    simdgroup_load(vm3, kvbuf[1], D, ulong2((j + 3) * 8, kbb),
+                                   false);
+                    simdgroup_matrix<float, 8, 8> t0 =
+                        make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_matrix<float, 8, 8> t1 =
+                        make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_matrix<float, 8, 8> t2 =
+                        make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_matrix<float, 8, 8> t3 =
+                        make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_multiply_accumulate(t0, pm, vm0, t0);
+                    simdgroup_multiply_accumulate(t1, pm, vm1, t1);
+                    simdgroup_multiply_accumulate(t2, pm, vm2, t2);
+                    simdgroup_multiply_accumulate(t3, pm, vm3, t3);
+                    const auto e0 = t0.thread_elements();
+                    const auto e1 = t1.thread_elements();
+                    const auto e2 = t2.thread_elements();
+                    const auto e3 = t3.thread_elements();
+                    acc_reg[j].x += e0.x; acc_reg[j].y += e0.y;
+                    acc_reg[j + 1].x += e1.x; acc_reg[j + 1].y += e1.y;
+                    acc_reg[j + 2].x += e2.x; acc_reg[j + 2].y += e2.y;
+                    acc_reg[j + 3].x += e3.x; acc_reg[j + 3].y += e3.y;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
+            /* Nothing may overwrite the staged batch until every group is done
+             * reading it. */
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }

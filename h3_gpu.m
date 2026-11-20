@@ -2635,8 +2635,13 @@ int h3_gpu_sparse_pool_bf16(h3_gpu *opaque, h3_gpu_tensor *pooled_query,
         TENSOR(pooled_value).dtype != H3_GPU_F32 ||
         !h3_gpu_require_command(gpu)) return 0;
     h3_sparse_args parameters = *args;
-    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_pool_bf16",
-                                args->tiles * ((args->heads + 1) / 2),
+    /* The kernel pools eight channels a thread, so 256 threads cover sixteen
+     * heads: one group per (tile, sixteen-head band). */
+    const uint32_t heads_per_group = 16;
+    const uint64_t groups = (uint64_t)args->tiles *
+        ((args->heads + heads_per_group - 1) / heads_per_group);
+    if (groups > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_pool_bf16", (uint32_t)groups,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
