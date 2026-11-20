@@ -39,3 +39,5 @@ __pycache__/
 tools/pool_bench
 tools/attn_bench
 tools/dense_bench
+tools/vtfrc
+tools/vtlfi
