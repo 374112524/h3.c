@@ -30,14 +30,16 @@
         refs=["fox", "tiger"], out="shots/S09.mp4", frames_dir="shots/S09_frames")
 
     # 单帧出图（22 帧里选最佳，只落一张 PNG）
-    run(prompt="...", frames=22, seed=1, role="fl2va", out="stills/fox.png",
-        recipe="film480-flex", still=True, width=1024, height=1024)
+    run(prompt="...", frames=1, seed=1, role="fl2va", out="stills/fox.png",
+        recipe="film480-flex-sr", still=True, width=1024, height=1024)
 """
 import os, subprocess, sys
 
 H3_DIR = os.path.expanduser("~/h3.c")
 H3_BIN = os.path.join(H3_DIR, "h3")
-MODEL = os.path.expanduser("~/models/MiniMax-H3")
+# 2026-11-20 默认底模型：Singularity-sharded（4 步成立的权重；flex6 实测脸更清楚，
+# 见 SKILL.md「已知局限」7）。老项目要复现旧片，显式传 model=~/models/MiniMax-H3。
+MODEL = os.path.expanduser("~/models/MiniMax-H3-Singularity-sharded")
 LORA_DIR = os.path.expanduser("~/models/h3-loras/pika")
 # 二采尾专用：pika turbo 4-step 与 refiner 的融合件，不在 pika 目录。
 # 绝对路径会被 os.path.join 原样保留。turbo 权重只在二采尾出现，跑 2 步。
@@ -48,6 +50,17 @@ TAIL_LORAS = {
     "ref2va": os.path.expanduser(
         "~/models/h3-loras/open_regenerate_2k/"
         "pika_turbo_ref2va_plus_regenerate_r16.safetensors"),
+}
+# pika flex 融合件：**只在二采尾 2 步用**（用户 2026-11-20 定稿）。
+# 一采 flex6 与 turbo4 直出都走官方非融合件（LORAS 映射）。
+# 单文件、不分路由（plus_regenerate 系列）；绝对路径会被 os.path.join 原样保留。
+FLEX_FUSED_LORAS = {
+    "fl2va": os.path.expanduser(
+        "~/models/h3-loras/open_regenerate_2k/"
+        "pika_flex_plus_regenerate_r16.safetensors"),
+    "ref2va": os.path.expanduser(
+        "~/models/h3-loras/open_regenerate_2k/"
+        "pika_flex_plus_regenerate_r16.safetensors"),
 }
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 FFPROBE = "/opt/homebrew/bin/ffprobe"
@@ -111,6 +124,21 @@ RECIPES = {
     # tok="full" 会加 --token-reduction 并 pop 掉 kv 变量（全量压缩）；
     # layers 45 ＋ int8 单尺度 FC2 也只在这一档开，生产档保持全关。
     "twopass-tail":    dict(steps=2, layers=45, int8_row_fc2=True, vae_bf16=True, tok="full"),
+    # ── 2026-11-20 默认配方（Singularity-sharded 底模型）────────────────
+    # "混合"= token reduction（4:30 合并窗口）＋ Sol-Attn 稀疏（tau 用引擎
+    # 默认 1.3）：--token-reduction 是总开关，H3_TOKEN_REDUCTION_STEPS 是
+    # 步窗口，--sparse-start 是稀疏起始步（0-based）。TR active 的 block
+    # 稀疏自动跳过，二者在 block 维度天然互补（h3_dit.c 判定）。
+    "film480-mix":     dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True,
+                           tok="full", tr_steps="3:6", sparse_start=3),
+    # 二采尾：flex 融合件 2 步（融合件只属这一档），全步 TR＋稀疏。
+    # layers 50（2026-11-20 用户定：二采不再用 45；45 档只留在旧片复现 twopass-tail）。
+    "twopass-tail-flex": dict(steps=2, layers=50, int8_row_fc2=True, vae_bf16=True,
+                           tok="full", sparse_start=0, lora="flex_fused"),
+    # 超分路线一采 768p turbo4 直出（官方 lite_r32 非融合件），后 2 步
+    # TR＋稀疏混合；不 lift、不尾档。
+    "turbo4-mix":      dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=True,
+                           tok="full", tr_steps="2:4", sparse_start=2),
     # 超分路线与 --still 出图的默认档；配置与 film480 相同（六步、不压 token）。
     # 该路线不 lift、不尾档、不 --dump-latent；成片后另走 VTFrameProcessor HQ 4x。
     "film480-flex-sr": dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
@@ -180,7 +208,8 @@ def resolve(role, recipe):
 
 
 def build(prompt, frames, seed, role, out, recipe=None,
-          refs=(), first_frame=None, last_frame=None, frames_dir=None,
+          refs=(), silent_video_refs=(), first_frame=None, last_frame=None,
+          frames_dir=None,
           lora_scale=1.0, ref_strength=1.0, cond_aug=0.999,
           model=MODEL, width=864, height=480,
           extra=(), audio=None, video_ref=None, shift=None, sampler=None, knots=None,
@@ -188,10 +217,15 @@ def build(prompt, frames, seed, role, out, recipe=None,
           dump_latent=None, init_latent=None, audio_frozen=False):
     """返回 (argv, env)。校验不过直接 SystemExit，不留到引擎里报一样的错。
 
-    recipe：缺省按用途分流——视频用 film480（四步），still 用 film480-flex-sr
-           （六步、不压 token，画质优先）。显式传入则覆盖。
-    still：单帧出图。引擎内部固定跑 22 帧最小训练 chunk 再按客观分选一帧，
-           所以 frames 传 22 最省；输出必须是图片路径，且与二采/逐帧 PPM 互斥。
+    recipe：缺省按用途分流——视频用 film480-mix（六步、后 3 步 TR＋稀疏），
+           still 用 film480-flex-sr（六步、不压 token，画质优先）。显式传入则覆盖。
+    silent_video_refs：无声参考视频列表（--ref-silent-video），段间续接用
+           上一段末尾 5 帧；输出顺序在 refs 之前（视频坐第一位主导构图）。
+    still：单帧出图。**资产默认走直生图 image mode：frames=1**（`--still --frames 1`，
+           DiT 跑单个 latent token，1024² flex6 实测整跑 ≈1 分钟，22 帧路径的 1/4~1/3.7）；
+           只吃图参考，视频/音频参考被拒。frames=22 走旧 22 帧视频口径仍档
+           （联合去噪后按客观分选一帧，仅视频口径对照用）。输出必须是图片路径，
+           且与二采/逐帧 PPM 互斥。
     oversize：放开 768p 画布上限到 4 倍（覆盖 1080p / 2K）；still 会自动放开。
     dump_latent / init_latent / audio_frozen：二采三件套，init 必须指向已存在的 dump。
     引擎已把 audio_frozen 作为二采默认：给了 init_latent 就自动冻结音频，
@@ -199,7 +233,7 @@ def build(prompt, frames, seed, role, out, recipe=None,
     extra=("--audio-unfrozen",)。
     """
     if recipe is None:
-        recipe = "film480-flex-sr" if still else "film480"
+        recipe = "film480-flex-sr" if still else "film480-mix"
     if still:
         if os.path.splitext(out)[1].lower() not in (".png", ".jpg", ".jpeg"):
             _fail(f"--still 输出应为图片路径（.png），收到 {out!r}")
@@ -207,6 +241,12 @@ def build(prompt, frames, seed, role, out, recipe=None,
             _fail("--still 会忽略 --frames-dir；要逐帧 PPM 就别用 still")
         if dump_latent or init_latent or audio_frozen:
             _fail("--still 不做二采：--dump-latent/--init-latent/--audio-frozen 不可同用")
+        if frames not in (1, 22):
+            _fail(f"still 帧数 {frames} 不合法：1 = 直生图（image mode，资产默认档），"
+                  f"22 = 22 帧视频口径仍档（旧路径）；>22 只多烧 DiT 不改交付，不开放")
+        if frames == 1 and (silent_video_refs or video_ref or audio):
+            _fail("直生图（--still --frames 1）只吃图参考："
+                  "视频/音频参考请走视频路径（不用 still）")
     if audio_frozen and not init_latent:
         _fail("--audio-frozen 只在二采（init_latent）时有意义；"
               "二采现在默认冻结，无需显式传")
@@ -215,7 +255,7 @@ def build(prompt, frames, seed, role, out, recipe=None,
     if recipe == "twopass-tail" and not init_latent:
         _fail("twopass-tail 是二采尾：必须给 init_latent（lift 后的 dump）；"
               "音频冻结已是引擎默认，无需再传 audio_frozen")
-    if frames not in FRAME_CHOICES:
+    if not still and frames not in FRAME_CHOICES:
         _fail(f"帧数 {frames} 不合法，只能 {FRAME_CHOICES}（5+17k 且 ≥22）")
     canvas_frames, canvas_why = next(
         (limit, why) for pixels, limit, why in CANVAS_FRAME_LIMITS
@@ -233,17 +273,28 @@ def build(prompt, frames, seed, role, out, recipe=None,
               + ("；要更大用 oversize=True（或 still=True）" if limit == MAX_PIXELS
                  else "（4x768p 已是硬上限）"))
     r, fname, r_shift, r_audio, prof = resolve(role, recipe)
+    # recipe 显式指定 LoRA 来源：只有二采尾的 flex 融合件（绝对路径，
+    # os.path.join 原样保留）；其余档一律走 LORAS[role][steps] 官方映射。
+    if r.get("lora") == "flex_fused":
+        fname = FLEX_FUSED_LORAS[role]
     # 调用方可以覆盖，但默认来自 (路由, 步数) 的官方 profile
     use_shift = shift if shift is not None else r_shift
     use_sampler = sampler if sampler is not None else prof.get("sampler")
     use_knots = knots if knots is not None else prof.get("knots")
 
     # 引擎硬约束：参考与帧锚互斥（full references cannot be combined with frame anchors）
-    if refs and (first_frame or last_frame):
-        _fail(f"{len(refs)} 张参考图与 --first-frame/--last-frame 互斥；"
-              f"要续接就别挂参考图（锚帧本身已带身份与场景）")
+    if (refs or silent_video_refs) and (first_frame or last_frame):
+        _fail(f"{len(refs) + len(silent_video_refs)} 个参考与 --first-frame/--last-frame "
+              f"互斥；要续接就别挂参考（锚帧本身已带身份与场景）")
     if len(refs) > MAX_REF_IMAGES:
         _fail(f"参考图 {len(refs)} 张 > 上限 {MAX_REF_IMAGES}")
+    if len(silent_video_refs) > MAX_REF_VIDEOS:
+        _fail(f"无声参考视频 {len(silent_video_refs)} 条 > 上限 {MAX_REF_VIDEOS}")
+    if len(refs) + len(silent_video_refs) + (1 if audio else 0) > MAX_REFS:
+        _fail(f"ordered 参考总数 {len(refs) + len(silent_video_refs)} > 上限 {MAX_REFS}")
+    for p in silent_video_refs:
+        if not os.path.exists(p):
+            _fail(f"无声参考视频不在盘上：{p}")
 
     cmd = [H3_BIN, "-d", model, "-p", prompt,
            "--width", str(width), "--height", str(height), "--frames", str(frames),
@@ -262,8 +313,14 @@ def build(prompt, frames, seed, role, out, recipe=None,
         cmd += ["--vae-bf16"]
     else:
         cmd += ["--vae-f32"]
-    if r["tok"]:
+    if r.get("tok"):
         cmd += ["--token-reduction"]
+    if r.get("sparse_start") is not None:
+        # Sol-Attn 稀疏路由；tau 不传 = 引擎默认 1.3（模型属性，别乱动）。
+        cmd += ["--attention", "sol", "--sparse-start", str(r["sparse_start"])]
+    # 无声参考视频坐第一位（接缝主导），锚点图随后。
+    for p in silent_video_refs:
+        cmd += ["--ref-silent-video", p]
     for p in refs:
         cmd += ["--ref-image", p]
     if ref_strength != 1.0:
@@ -299,6 +356,11 @@ def build(prompt, frames, seed, role, out, recipe=None,
         env["H3_TOKEN_REDUCTION_ATTENTION_ONLY"] = "kv"
     else:
         env.pop("H3_TOKEN_REDUCTION_ATTENTION_ONLY", None)
+    if r.get("tr_steps"):
+        # TR 步窗口（0-based，半开区间）：如 "3:6" = 6 步里只压后 3 步。
+        env["H3_TOKEN_REDUCTION_STEPS"] = r["tr_steps"]
+    else:
+        env.pop("H3_TOKEN_REDUCTION_STEPS", None)
     if not env.get("H3_ALLOW_INT8_CACHE"):
         env.pop("H3_INT8_CACHE", None)
         env.pop("H3_INT8_CACHE_WRITE", None)
@@ -308,10 +370,12 @@ def build(prompt, frames, seed, role, out, recipe=None,
 def show(cmd, env, out=None):
     """把解析结果打出来 —— 隐形 env 必须显形，否则复现时没人知道跑的是哪档。"""
     toks = env.get("H3_TOKEN_REDUCTION_ATTENTION_ONLY")
+    steps = env.get("H3_TOKEN_REDUCTION_STEPS")
     i = cmd.index("-p")
     printable = [c if k != i + 1 else "<prompt>" for k, c in enumerate(cmd)]
     print("  argv: " + " ".join(printable))
     print(f"  env : TOKEN_REDUCTION_ATTENTION_ONLY={toks or '(未设=全量压缩)'}  "
+          f"TR_STEPS={steps or '(未设=全步)'}  "
           f"int8缓存={'开' if env.get('H3_INT8_CACHE') else '关'}"
           + (f"  -> {out}" if out else ""))
 
@@ -333,12 +397,23 @@ SR_MIN_PER_SEG = 1.6
 
 
 def draft_canvas(width, height):
-    """交付画布 → 草稿画布（铁律 9：目标/2，高度下限 224，32 对齐）。"""
+    """交付画布 → 一采草稿画布。
+
+    2026-11-20 用户定：>480p 交付档的**一采短边固定 480**（画布越大构图越好），
+    即竖版 768×1344 → 480×864、横版 1344×768 → 864×480。lift 比例约 1.58×，
+    必须用 latent_lift.py 的 --width/--height 给显式目标 latent 尺寸。
+    320p/480p 交付档沿用实测的 224 高度下限（416×224 / 448×256）。
+    """
     if height <= 320:
         return 416, 224
     if height <= 480:
         return 448, 256
-    return max(32, width // 2 // 32 * 32), max(224, height // 2 // 32 * 32)
+    short = 480
+    if width >= height:                # 横版：短边是高
+        long = -(-(width * short // height) // 32) * 32
+        return long, short
+    long = -(-(height * short // width) // 32) * 32   # 竖版：短边是宽
+    return short, long
 
 
 def estimate(frames, segments, recipe="film480", width=None, height=None,
@@ -403,6 +478,8 @@ def run(prompt, frames, seed, role, out, frames_dir=None, quiet=False, **kw):
         f.write(" ".join(cmd) + "\n")
         f.write(f"H3_TOKEN_REDUCTION_ATTENTION_ONLY="
                 f"{env.get('H3_TOKEN_REDUCTION_ATTENTION_ONLY', '')}\n")
+        f.write(f"H3_TOKEN_REDUCTION_STEPS="
+                f"{env.get('H3_TOKEN_REDUCTION_STEPS', '')}\n")
     with open(log, "a") as f:
         return subprocess.run(cmd, cwd=H3_DIR, env=env, stdout=f, stderr=subprocess.STDOUT)
 
@@ -446,12 +523,13 @@ if __name__ == "__main__":
                   + (f" force_shift={v['force_shift']}" if "force_shift" in v else ""))
         print(f"\n帧数档位: {FRAME_CHOICES}")
         print(f"画布上限: {MAX_PIXELS} px（oversize=True / still=True 抬到 {STILL_MAX_PIXELS}）")
-        print("单帧出图: build(..., still=True, out='x.png', frames=22)"
-              " —— 引擎固定跑 22 帧后选最佳帧")
-        print("still 默认 recipe: film480-flex-sr（六步、不压 token；要省时间显式传 film480-flex）")
-        print("一采草稿: film480（六步、不压 token）"
-              "  二采尾: twopass-tail（2 步、压 token，需 init_latent；"
-              "音频默认冻结）")
+        print("单帧出图（直生图）: build(..., still=True, out='x.png', frames=1)"
+              " —— --still --frames 1，单 latent token，资产默认档")
+        print("单帧出图（旧 22 帧仍档）: 同上 frames=22 —— 联合去噪后选最佳帧，仅对照用")
+        print("still 默认 recipe: film480-flex-sr（六步、不压 token）")
+        print("一采/交付: film480-mix（flex6 + 后 3 步 TR＋稀疏）"
+              "  二采尾: twopass-tail-flex（flex 融合件 2 步，需 init_latent；"
+              "音频默认冻结）  超分一采: turbo4-mix（4 步 + 后 2 步混合）")
         print("\nshift 由 (路由, 步数) 的官方 profile 决定：")
         for (role, steps), p in sorted(PROFILES.items()):
             print(f"  {role:7} {steps}步 -> shift {p['shift']}, audio {p['audio_shift']}, "
