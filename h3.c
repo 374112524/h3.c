@@ -1079,19 +1079,12 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "token reduction must be zero or one");
         return 0;
     }
-    /* Rule: token reduction and sparse attention must not run together. Both
-     * reduce the same DiT attention work, so stacking them barely adds speed,
-     * and their composition errors compound (measured 0.73-0.78 SSIM vs dense
-     * when combined, unwatchable drift) — worse than either mode alone. Pick
-     * one: --token-reduction (optionally windowed to tail steps via
-     * H3_TOKEN_REDUCTION_STEPS) or --attention sol. */
-    if (params->token_reduction && params->sparse_attention) {
-        h3_set_error(ctx,
-            "token reduction and sparse attention cannot be combined "
-            "(stacking wrecks composition); use one of --token-reduction or "
-            "--attention sol");
-        return 0;
-    }
+    /* Token reduction and Sol-Attn may be enabled together. They used to be
+     * rejected because both routed the same video rows (0.73-0.78 SSIM vs
+     * dense). run_block now keeps the merged window dense, so the two never
+     * stack: token reduction merges video rows in [begin,end), Sol-Attn routes
+     * the full grid before/after that window. The sparse plan is built for the
+     * full sequence and must only be used on the full grid. */
     if (params->use_int8_row_fc2 != 0 &&
         params->use_int8_row_fc2 != 1) {
         h3_set_error(ctx, "int8 row FC2 must be zero or one");

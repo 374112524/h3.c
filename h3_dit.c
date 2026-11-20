@@ -142,6 +142,12 @@ struct h3_dit {
     float sparse_tau;
     int sparse_start;
     int sparse_min_tokens;
+    /* Experimental block-level sparse floor: blocks below this index stay
+     * dense even when Sol-Attn is on. 0 (default) keeps the original behaviour
+     * where every eligible block may route. Set H3_SPARSE_BLOCK_START to skip
+     * the leading blocks — e.g. 30 leaves only block 30..49 routed so the
+     * sparse window sits entirely after the token-reduction merge window. */
+    unsigned sparse_block_start;
     int token_reduction;
     int token_reduction_active;
     int token_reduction_attention_only;
@@ -151,11 +157,16 @@ struct h3_dit {
     unsigned token_reduction_early_end;
     /* Denoiser-step window the reduction is active on. Default [0, UINT32_MAX)
      * covers every step (bit-identical); H3_TOKEN_REDUCTION_STEPS narrows it to
-     * a subset of steps within a token-reduction run (e.g. only the tail). It
-     * does not enable stacking with sparse: the two modes are mutually
-     * exclusive at validation. */
+     * a subset of steps within a token-reduction run (e.g. only the tail).
+     * Sol-Attn can be enabled at the same time: it is skipped inside the
+     * merged blocks and still runs on the full grid outside them. */
     unsigned token_reduction_step_begin;
     unsigned token_reduction_step_end;
+    /* Generalized N:1 grouping. group=2 keeps the original uint2 pair path.
+     * group>2 (or a similarity map override) routes through the group kernels
+     * with an explicit [row, stride] source table and per-row counts. */
+    unsigned token_reduction_group;
+    int token_reduction_grouped;
     float token_reduction_scale;
     float spatial_rope_scale;
     /* Ref2VA reference strength: scales the value rows of the ordered
@@ -537,9 +548,9 @@ static int configure_token_reduction(h3_dit *dit, int requested,
     }
     /* Denoiser-step window. Default covers every step so the existing
      * behaviour is bit-identical; an explicit BEGIN:END restricts the reduction
-     * to steps [BEGIN, END) within a token-reduction run. Sparse attention is a
-     * separate, mutually exclusive mode (rejected at validation), so this window
-     * never combines the two. */
+     * to steps [BEGIN, END) within a token-reduction run. Sparse attention can
+     * be enabled at the same time; it is skipped only inside this window's
+     * merged blocks and still runs on the full grid outside them. */
     unsigned step_begin = 0, step_end = UINT32_MAX;
     const char *steps = getenv("H3_TOKEN_REDUCTION_STEPS");
     if (steps && *steps) {
@@ -2883,17 +2894,12 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                                          dit->sparse_tau, error, error_size);
         if (!dit->sparse) return 0;
     }
+    h3_sparse_plan *sparse = sparse_attention ? dit->sparse : NULL;
     int head_major_attention_output = int8_attention_output &&
         !dit->use_slower_row_major_attention_output &&
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
     if (sparse_attention) {
-        /* Sol-Attn reads Q/K/V through h3_sparse_qkv_index(), which honors
-         * the layout recorded in the plan — either row-major or the
-         * head-major written by the int8 / M5 NAX QKV paths. The pooled
-         * indices do not depend on the layout. The kernel always emits a
-         * row-major attention output, so head_major_attention_output is
-         * forced off below for the following int8 projection. */
         int sparse_diag = getenv("H3_SPARSE_DIAG") != NULL;
         size_t diag_count = sparse_diag ? (size_t)rows * INNER : 0;
         h3_gpu_tensor *dense_reference = sparse_diag ?
@@ -2904,7 +2910,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                                 dit->key, dit->value, rows, HEADS, HEAD_DIM,
                                 1.0f / sqrtf((float)HEAD_DIM)),
                "sparse diagnosis dense reference");
-        if (!h3_sparse_attention(dit->sparse, dit->attention_heads,
+        if (!h3_sparse_attention(sparse, dit->attention_heads,
                                  dit->query, dit->key, dit->value, error,
                                  error_size))
             return 0;
@@ -2959,10 +2965,10 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         head_major_attention_output = 0;
         if (getenv("H3_SPARSE_STATS")) {
             double fraction = 0.0;
-            if (h3_sparse_routed_fraction(dit->sparse, &fraction))
+            if (h3_sparse_routed_fraction(sparse, &fraction))
                 fprintf(stderr, "h3: Sol-Attn step %d routed %.1f%% of the "
                         "tiles\n", step, 100.0 * fraction);
-            h3_sparse_route_diag(dit->sparse, step);
+            h3_sparse_route_diag(sparse, step);
         }
     } else if (kv_pool)
         OP(h3_gpu_sdpa_bf16_split(
@@ -3536,6 +3542,21 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
                                 char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!dit) return 0;
+    unsigned block_start = 0;
+    const char *block_start_env = getenv("H3_SPARSE_BLOCK_START");
+    if (block_start_env) {
+        char *end = NULL;
+        long v = strtol(block_start_env, &end, 10);
+        if (end == block_start_env || *end != '\0' || v < 0 ||
+            v > H3_DIT_BLOCKS) {
+            fail(error, error_size,
+                 "H3_SPARSE_BLOCK_START must be an integer in [0, %d]",
+                 H3_DIT_BLOCKS);
+            return 0;
+        }
+        block_start = (unsigned)v;
+    }
+    dit->sparse_block_start = block_start;
     if (!enabled) {
         dit->sparse_enabled = 0;
         h3_sparse_plan_free(dit->sparse);
@@ -3560,7 +3581,7 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
     dit->sparse_tau = tau;
     dit->sparse_start = start_step;
     dit->sparse_min_tokens = min_tokens;
-    /* The plan belongs to one canvas: drop whatever the last run left. */
+    /* The plans belong to one canvas: drop whatever the last run left. */
     h3_sparse_plan_free(dit->sparse);
     dit->sparse = NULL;
     return 1;
