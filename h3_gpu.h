@@ -761,6 +761,43 @@ int h3_gpu_token_pool_avg_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                                uint32_t input_rows, uint32_t rows,
                                uint32_t width, uint32_t head_dim,
                                int head_major);
+/* Generalized N:1 token pooling. `sources` has `stride` u32 source indices
+ * per reduced row; `counts` has one u32 valid-source count per reduced row.
+ * The fixed 2:1 kernels above remain the default and are byte-identical. */
+int h3_gpu_token_pool_group_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *input, size_t input_offset,
+                           h3_gpu_tensor *original, size_t original_offset,
+                           h3_gpu_tensor *baseline, size_t baseline_offset,
+                           const h3_gpu_tensor *baseline_indices,
+                           const h3_gpu_tensor *sources,
+                           const h3_gpu_tensor *counts,
+                           uint32_t input_rows, uint32_t rows,
+                           uint32_t baseline_rows, uint32_t width,
+                           uint32_t stride);
+int h3_gpu_token_pool_group_avg_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *input,
+                           const h3_gpu_tensor *sources,
+                           const h3_gpu_tensor *counts,
+                           uint32_t input_rows, uint32_t rows,
+                           uint32_t width, uint32_t head_dim,
+                           int head_major, uint32_t stride);
+int h3_gpu_token_pool_group_adaln_bf16(
+                           h3_gpu *gpu, h3_gpu_tensor *residual,
+                           h3_gpu_tensor *output,
+                           const h3_gpu_tensor *input, size_t input_offset,
+                           h3_gpu_tensor *original, size_t original_offset,
+                           h3_gpu_tensor *baseline, size_t baseline_offset,
+                           const h3_gpu_tensor *baseline_indices,
+                           const h3_gpu_tensor *sources,
+                           const h3_gpu_tensor *counts,
+                           const h3_gpu_tensor *norm_weight,
+                           const h3_gpu_tensor *modulation,
+                           const h3_gpu_tensor *row_map,
+                           uint32_t input_rows, uint32_t rows,
+                           uint32_t baseline_rows, uint32_t width,
+                           uint32_t slots, uint32_t shift_slot,
+                           uint32_t scale_slot, uint32_t stride,
+                           float epsilon);
 /* Layout of the pending BF16 Q/K/V written by the last QKV projection. */
 int h3_gpu_head_major_attention_inputs(h3_gpu *gpu);
 int h3_gpu_token_pool_adaln_bf16(

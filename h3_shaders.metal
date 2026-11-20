@@ -4676,6 +4676,187 @@ kernel void h3_token_expand_adaln_bf16(
     }
 }
 
+/* Generalized N:1 token pooling. Unlike the fixed 2:1 pair kernels above,
+ * these read a per-reduced-row source list (`sources[row * stride + k]`) and
+ * a per-reduced-row source count. The 2:1 path keeps using the original
+ * kernels byte-for-byte; these are only selected when group > 2 or when a
+ * similarity map overrides the spatial pair table. */
+struct h3_token_group_args {
+    uint input_offset;
+    uint original_offset;
+    uint baseline_offset;
+    uint rows;
+    uint width;
+    uint stride;
+};
+
+kernel void h3_token_pool_group_bf16(
+                         device const ushort *input [[buffer(0)]],
+                         device const uint *sources [[buffer(1)]],
+                         device const uint *counts [[buffer(2)]],
+                         device ushort *output [[buffer(3)]],
+                         device ushort *baseline [[buffer(4)]],
+                         device const uint *baseline_indices [[buffer(5)]],
+                         device ushort *original [[buffer(6)]],
+                         constant h3_token_group_args &args [[buffer(7)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint count = counts[row];
+    float sum = 0.0f;
+    for (uint k = 0; k < count; ++k) {
+        uint source = sources[row * args.stride + k];
+        ushort value = input[args.input_offset + source * args.width + column];
+        original[args.original_offset + source * args.width + column] = value;
+        sum += h3_bf16_to_f32(value);
+    }
+    ushort pooled = count == 1 ? input[args.input_offset +
+        sources[row * args.stride] * args.width + column] :
+        h3_f32_to_bf16(sum / float(count));
+    output[row * args.width + column] = pooled;
+    uint baseline_index = baseline_indices[row];
+    if (baseline_index != 0xffffffffu)
+        baseline[args.baseline_offset + baseline_index * args.width + column] =
+            pooled;
+}
+
+struct h3_token_pool_group_avg_args {
+    uint rows;
+    uint width;
+    uint input_rows;
+    uint head_dim;
+    uint head_major;
+    uint stride;
+};
+
+/* KV-only group pooling: same source list, no snapshot or baseline side
+ * effects. Handles row-major and head-major Q/K/V layouts. */
+kernel void h3_token_pool_group_avg_bf16(
+                         device const ushort *input [[buffer(0)]],
+                         device const uint *sources [[buffer(1)]],
+                         device const uint *counts [[buffer(2)]],
+                         device ushort *output [[buffer(3)]],
+                         constant h3_token_pool_group_avg_args &args
+                             [[buffer(4)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint count = counts[row];
+    float sum = 0.0f;
+    for (uint k = 0; k < count; ++k) {
+        uint source = sources[row * args.stride + k];
+        uint index;
+        if (args.head_major) {
+            uint head = column / args.head_dim;
+            uint lane = column % args.head_dim;
+            index = (head * args.input_rows + source) * args.head_dim + lane;
+        } else {
+            index = source * args.width + column;
+        }
+        sum += h3_bf16_to_f32(input[index]);
+    }
+    uint destination;
+    if (args.head_major) {
+        uint head = column / args.head_dim;
+        uint lane = column % args.head_dim;
+        destination = (head * args.rows + row) * args.head_dim + lane;
+    } else {
+        destination = row * args.width + column;
+    }
+    output[destination] = count == 1 ?
+        input[args.head_major ?
+            ((column / args.head_dim) * args.input_rows +
+             sources[row * args.stride]) * args.head_dim +
+             column % args.head_dim :
+             sources[row * args.stride] * args.width + column] :
+        h3_f32_to_bf16(sum / float(count));
+}
+
+struct h3_token_pool_group_adaln_args {
+    uint input_offset;
+    uint original_offset;
+    uint baseline_offset;
+    uint rows;
+    uint width;
+    uint slots;
+    uint shift_slot;
+    uint scale_slot;
+    uint stride;
+    float epsilon;
+};
+
+/* Fused pool + snapshot + attention AdaLN for generalized groups. */
+kernel void h3_token_pool_group_adaln_bf16(
+                         device const ushort *input [[buffer(0)]],
+                         device const uint *sources [[buffer(1)]],
+                         device const uint *counts [[buffer(2)]],
+                         device ushort *residual [[buffer(3)]],
+                         device ushort *baseline [[buffer(4)]],
+                         device const uint *baseline_indices [[buffer(5)]],
+                         device ushort *original [[buffer(6)]],
+                         device const ushort *weight [[buffer(7)]],
+                         device const ushort *modulation [[buffer(8)]],
+                         device const uint *row_map [[buffer(9)]],
+                         device ushort *output [[buffer(10)]],
+                         constant h3_token_pool_group_adaln_args &args
+                             [[buffer(11)]],
+                         uint3 group [[threadgroup_position_in_grid]],
+                         uint3 thread_position
+                             [[thread_position_in_threadgroup]],
+                         uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    if (row >= args.rows) return;
+    threadgroup float reductions[256];
+    threadgroup ushort pooled_values[5376];
+    uint count = counts[row];
+    uint baseline_index = baseline_indices[row];
+    float local_sum = 0.0f;
+    for (uint column = tid; column < args.width; column += threads) {
+        float sum = 0.0f;
+        for (uint k = 0; k < count; ++k) {
+            uint source = sources[row * args.stride + k];
+            ushort value = input[args.input_offset + source * args.width +
+                                 column];
+            original[args.original_offset + source * args.width + column] =
+                value;
+            sum += h3_bf16_to_f32(value);
+        }
+        ushort pooled = count == 1 ? input[args.input_offset +
+            sources[row * args.stride] * args.width + column] :
+            h3_f32_to_bf16(sum / float(count));
+        uint destination = row * args.width + column;
+        residual[destination] = pooled;
+        pooled_values[column] = pooled;
+        if (baseline_index != 0xffffffffu)
+            baseline[args.baseline_offset +
+                     baseline_index * args.width + column] = pooled;
+        float value = h3_bf16_to_f32(pooled);
+        local_sum = fma(value, value, local_sum);
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(args.width) + args.epsilon);
+    uint base = row_map[row] * args.slots * args.width;
+    for (uint column = tid; column < args.width; column += threads) {
+        float normalized = h3_bf16_to_f32(pooled_values[column]) * inverse *
+            h3_bf16_to_f32(weight[column]);
+        float shift = h3_bf16_to_f32(
+            modulation[base + args.shift_slot * args.width + column]);
+        float scale = h3_bf16_to_f32(
+            modulation[base + args.scale_slot * args.width + column]);
+        output[row * args.width + column] =
+            h3_f32_to_bf16(normalized * (1.0f + scale) + shift);
+    }
+}
+
 struct h3_euler_args {
     uint sample_offset;
     uint elements;

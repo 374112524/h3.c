@@ -238,6 +238,15 @@ struct h3_dit {
     h3_gpu_tensor *attention_heads;
     h3_gpu_tensor *attention_output;
     h3_gpu_tensor *token_pool_pairs;
+    /* Generalized grouping tables: sources is [reduced_sequence, group]
+     * u32, counts is [reduced_sequence] u32. NULL when group == 2. */
+    h3_gpu_tensor *token_group_sources;
+    h3_gpu_tensor *token_group_counts;
+    /* Host-side grouping tables, consumed by prepare_token_reduction_maps and
+     * released immediately after upload. `stride` entries per reduced row. */
+    uint32_t *group_source_host;
+    uint32_t *group_count_host;
+    uint32_t group_stride;
     h3_gpu_tensor *token_baseline_indices;
     h3_gpu_tensor *token_expand_parents;
     h3_gpu_tensor *token_branch;
@@ -466,6 +475,9 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
     return 1;
 }
 
+static int load_group_map(h3_dit *dit, const char *path, char *error,
+                          size_t error_size);
+
 static int configure_token_reduction(h3_dit *dit, int requested,
                                      char *error, size_t error_size) {
     const char *enabled = getenv("H3_TOKEN_REDUCTION");
@@ -562,9 +574,28 @@ static int configure_token_reduction(h3_dit *dit, int requested,
             return 0;
         }
     }
+    /* Generalized N:1 grouping. `group` is the maximum number of spatial
+     * tokens folded into one reduced row. group=2 preserves the original
+     * uint2 pair path byte-for-byte. Larger groups use the source-table
+     * kernels; an optional similarity map can override which rows form a
+     * group (covers the ToMe-style content-adaptive case). */
+    unsigned group = 2;
+    const char *group_text = getenv("H3_TOKEN_REDUCTION_GROUP");
+    if (group_text && *group_text && strcmp(group_text, "2")) {
+        char *tail = NULL;
+        unsigned long parsed = strtoul(group_text, &tail, 10);
+        if (tail == group_text || *tail || parsed < 2 || parsed > 64) {
+            fail(error, error_size,
+                 "H3_TOKEN_REDUCTION_GROUP must be 2..64");
+            return 0;
+        }
+        group = (unsigned)parsed;
+    }
+    dit->token_reduction_group = group;
+    dit->token_reduction_grouped = group != 2;
     uint32_t spatial_height = (uint32_t)dit->latent_h / 2;
     uint32_t spatial_width = (uint32_t)dit->latent_w / 2;
-    uint32_t reduced_width = (spatial_width + 1) / 2;
+    uint32_t reduced_width = (spatial_width + group - 1) / group;
     uint64_t reduced_video =
         (uint64_t)(uint32_t)dit->latent_t * spatial_height * reduced_width;
     if (!spatial_height || !spatial_width ||
@@ -577,6 +608,7 @@ static int configure_token_reduction(h3_dit *dit, int requested,
              "token reduction requires the target video to end the packed layout");
         return 0;
     }
+    dit->group_stride = group;
     dit->token_reduction = 1;
     const char *attention_only = getenv("H3_TOKEN_REDUCTION_ATTENTION_ONLY");
     int attention_mode = 0;
@@ -594,9 +626,27 @@ static int configure_token_reduction(h3_dit *dit, int requested,
     dit->token_reduction_step_end = step_end;
     dit->token_reduction_scale = scale;
     dit->reduced_video_rows = (uint32_t)reduced_video;
-    dit->token_baseline_rows = dit->video_rows - dit->reduced_video_rows;
+    if (dit->token_reduction_grouped) {
+        /* One baseline row per reduced video group with more than one source.
+         * A short tail group (width not divisible by group) has count 1. */
+        uint32_t full_groups = group > 1 ? spatial_width / group : 0;
+        uint32_t tail = spatial_width - full_groups * group;
+        uint64_t per_row = full_groups + (tail > 1 ? 1u : 0u);
+        dit->token_baseline_rows =
+            (uint32_t)((uint64_t)(uint32_t)dit->latent_t * spatial_height *
+                       per_row);
+    } else {
+        dit->token_baseline_rows = dit->video_rows - dit->reduced_video_rows;
+    }
     dit->reduced_sequence = dit->video_target_start +
                             dit->reduced_video_rows;
+    /* An explicit similarity/custom map may replace the spatial grouping.
+     * It must agree with the group and reduced sequence just configured. */
+    const char *map_path = getenv("H3_TOKEN_REDUCTION_MAP");
+    if (map_path && *map_path) {
+        if (!load_group_map(dit, map_path, error, error_size)) return 0;
+        dit->token_reduction_grouped = 1;
+    }
     return 1;
 }
 
@@ -621,10 +671,132 @@ static void token_pool_sources(const h3_dit *dit, uint32_t reduced_row,
 static uint32_t token_reduced_parent(const h3_dit *dit, uint32_t full_row) {
     if (full_row < dit->video_target_start) return full_row;
     uint32_t spatial_width = (uint32_t)dit->latent_w / 2;
-    uint32_t reduced_width = (spatial_width + 1) / 2;
+    uint32_t group = dit->token_reduction_group;
+    uint32_t reduced_width = (spatial_width + group - 1) / group;
     uint32_t local = full_row - dit->video_target_start;
     return dit->video_target_start + (local / spatial_width) * reduced_width +
-           (local % spatial_width) / 2;
+           (local % spatial_width) / group;
+}
+
+/* Fill up to `group` source rows that fold into `reduced_row`. Returns the
+ * count (1 for a non-video prefix row). Used by RoPE averaging, row maps and
+ * the CPU map builder. The 2:1 case reproduces token_pool_sources exactly. */
+static uint32_t token_group_sources(const h3_dit *dit, uint32_t reduced_row,
+                                    uint32_t *out) {
+    uint32_t group = dit->token_reduction_group;
+    if (reduced_row < dit->video_target_start) {
+        out[0] = reduced_row;
+        return 1;
+    }
+    /* A similarity map, once loaded, replaces the spatial layout below. */
+    if (dit->group_source_host) {
+        uint32_t count = dit->group_count_host[reduced_row];
+        for (uint32_t k = 0; k < count; k++)
+            out[k] = dit->group_source_host[
+                (size_t)reduced_row * dit->group_stride + k];
+        return count;
+    }
+    uint32_t spatial_width = (uint32_t)dit->latent_w / 2;
+    uint32_t reduced_width = (spatial_width + group - 1) / group;
+    uint32_t local = reduced_row - dit->video_target_start;
+    uint32_t column = (local % reduced_width) * group;
+    uint32_t row_base = dit->video_target_start +
+                        (local / reduced_width) * spatial_width + column;
+    uint32_t available = column < spatial_width ? spatial_width - column : 0;
+    uint32_t count = available < group ? available : group;
+    if (!count) { out[0] = row_base; return 1; }
+    for (uint32_t k = 0; k < count; k++) out[k] = row_base + k;
+    return count;
+}
+
+/* Load an explicit grouping partition over the video-target rows. The file is
+ * prompt-independent (only the video grid), so it can be generated offline
+ * from a latent dump. Format, all little-endian u32:
+ *   magic 0x48334752, group, video_rows, reduced_video_rows,
+ *   then video_rows group ids, each in [0, reduced_video_rows).
+ * Every group id must occur between 1 and `group` times. Group ids are
+ * remapped to packed-layout reduced rows internally. */
+static int load_group_map(h3_dit *dit, const char *path, char *error,
+                          size_t error_size) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        fail(error, error_size, "cannot open token reduction map: %s", path);
+        return 0;
+    }
+    uint32_t header[4];
+    int ok = fread(header, sizeof(header), 1, file) == 1;
+    uint32_t group = header[1], video_rows = header[2],
+             reduced_video = header[3];
+    if (ok && (header[0] != 0x48334752u || group != dit->token_reduction_group ||
+               group < 2 || group > 64 || video_rows != dit->video_rows ||
+               reduced_video != dit->reduced_video_rows ||
+               !reduced_video)) ok = 0;
+    uint32_t *group_of = ok ? malloc((size_t)video_rows * sizeof(*group_of))
+                            : NULL;
+    if (!group_of) ok = 0;
+    if (ok && fread(group_of, sizeof(*group_of), video_rows, file) !=
+                  video_rows) ok = 0;
+    fclose(file);
+    uint32_t *sizes = ok ? calloc(reduced_video, sizeof(*sizes)) : NULL;
+    if (!sizes) ok = 0;
+    if (ok) {
+        for (uint32_t i = 0; i < video_rows; i++) {
+            if (group_of[i] >= reduced_video) { ok = 0; break; }
+            if (++sizes[group_of[i]] > group) { ok = 0; break; }
+        }
+        if (ok) for (uint32_t g = 0; g < reduced_video; g++)
+            if (!sizes[g]) { ok = 0; break; }
+    }
+    if (!ok) {
+        free(group_of); free(sizes);
+        fail(error, error_size,
+             "invalid token reduction map (grid/group/coverage mismatch)");
+        return 0;
+    }
+    /* Build the full [reduced_sequence, group] source table: prefix rows are
+     * identity singletons, video rows come from the partition. */
+    uint32_t stride = group;
+    size_t table_count = (size_t)dit->reduced_sequence * stride;
+    uint32_t *sources = malloc(table_count * sizeof(*sources));
+    uint32_t *counts = malloc((size_t)dit->reduced_sequence * sizeof(*counts));
+    if (!sources || !counts) {
+        free(group_of); free(sizes); free(sources); free(counts);
+        fail(error, error_size, "out of memory building grouping map");
+        return 0;
+    }
+    for (uint32_t row = 0; row < dit->video_target_start; row++) {
+        counts[row] = 1;
+        for (uint32_t k = 0; k < stride; k++)
+            sources[(size_t)row * stride + k] = row;
+    }
+    uint32_t *cursor = calloc(reduced_video, sizeof(*cursor));
+    for (uint32_t row = dit->video_target_start;
+         row < dit->reduced_sequence; row++) counts[row] = 0;
+    for (uint32_t i = 0; i < video_rows; i++) {
+        uint32_t group_id = group_of[i];
+        uint32_t reduced = dit->video_target_start + group_id;
+        uint32_t slot = cursor[group_id]++;
+        sources[(size_t)reduced * stride + slot] =
+            dit->video_target_start + i;
+        counts[reduced]++;
+    }
+    for (uint32_t row = dit->video_target_start;
+         row < dit->reduced_sequence; row++) {
+        uint32_t count = counts[row];
+        for (uint32_t k = count; k < stride; k++)
+            sources[(size_t)row * stride + k] =
+                sources[(size_t)row * stride + (count ? count - 1 : 0)];
+    }
+    uint32_t baseline_rows = 0;
+    for (uint32_t row = dit->video_target_start;
+         row < dit->reduced_sequence; row++)
+        if (counts[row] > 1) baseline_rows++;
+    dit->token_baseline_rows = baseline_rows;
+    free(group_of); free(sizes); free(cursor);
+    dit->group_source_host = sources;
+    dit->group_count_host = counts;
+    dit->group_stride = stride;
+    return 1;
 }
 
 static int load_block(h3_dit *dit, h3_dit_block *block, const char *prefix,
@@ -1088,15 +1260,21 @@ static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
         }
     }
     for (uint32_t row = 0; row < dit->reduced_sequence; row++) {
-        uint32_t first, second;
-        token_pool_sources(dit, row, &first, &second);
+        uint32_t sources[64];
+        uint32_t source_count = dit->token_reduction_grouped ?
+            token_group_sources(dit, row, sources) :
+            (token_pool_sources(dit, row, &sources[0], &sources[1]), 2u);
+        double t = 0.0, h = 0.0, w = 0.0;
+        for (uint32_t k = 0; k < source_count; k++) {
+            t += dit->layout.positions[sources[k]].t;
+            h += dit->layout.positions[sources[k]].h;
+            w += dit->layout.positions[sources[k]].w;
+        }
+        double inverse_count = 1.0 / (double)source_count;
         float axes[] = {
-            (float)((dit->layout.positions[first].t +
-                     dit->layout.positions[second].t) * 0.5),
-            (float)((dit->layout.positions[first].h +
-                     dit->layout.positions[second].h) * 0.5) * spatial_scale,
-            (float)((dit->layout.positions[first].w +
-                     dit->layout.positions[second].w) * 0.5) * spatial_scale
+            (float)(t * inverse_count),
+            (float)(h * inverse_count) * spatial_scale,
+            (float)(w * inverse_count) * spatial_scale
         };
         for (uint32_t axis = 0; axis < 3; axis++) {
             for (uint32_t frequency = 0; frequency < ROPE_FREQS; frequency++) {
@@ -1197,10 +1375,12 @@ static int prepare_maps(h3_dit *dit, const uint8_t *tags, size_t tokens,
         }
         if (dit->token_reduction) {
             for (uint32_t row = 0; row < dit->reduced_sequence; row++) {
-                uint32_t first, second;
-                token_pool_sources(dit, row, &first, &second);
-                (void)second;
-                reduced[row] = rows[first];
+                uint32_t sources[64];
+                if (dit->token_reduction_grouped)
+                    token_group_sources(dit, row, sources);
+                else
+                    token_pool_sources(dit, row, &sources[0], &sources[1]);
+                reduced[row] = rows[sources[0]];
             }
             dit->reduced_row_maps[step] = h3_gpu_tensor_from_u32(
                 dit->gpu, reduced, dit->reduced_sequence);
@@ -1306,34 +1486,85 @@ static int prepare_token_reduction_maps(h3_dit *dit, char *error,
         return 0;
     }
     uint32_t baseline_row = 0;
+    uint32_t *group_sources = NULL, *group_counts = NULL;
+    if (dit->token_reduction_grouped) {
+        size_t group_count = (size_t)dit->reduced_sequence * dit->group_stride;
+        group_sources = malloc(group_count * sizeof(*group_sources));
+        group_counts = malloc((size_t)dit->reduced_sequence *
+                              sizeof(*group_counts));
+        if (!group_sources || !group_counts) {
+            free(group_sources); free(group_counts);
+            free(pairs); free(baseline_indices); free(parents);
+            fail(error, error_size,
+                 "out of memory allocating group source maps");
+            return 0;
+        }
+    }
     for (uint32_t row = 0; row < dit->reduced_sequence; row++) {
-        token_pool_sources(dit, row, &pairs[(size_t)row * 2],
-                           &pairs[(size_t)row * 2 + 1]);
-        baseline_indices[row] =
-            row >= dit->video_target_start &&
-            pairs[(size_t)row * 2] != pairs[(size_t)row * 2 + 1] ?
-                baseline_row++ : UINT32_MAX;
+        if (dit->token_reduction_grouped) {
+            uint32_t sources[64];
+            uint32_t count = token_group_sources(dit, row, sources);
+            group_counts[row] = count;
+            for (uint32_t k = 0; k < dit->group_stride; k++)
+                group_sources[(size_t)row * dit->group_stride + k] =
+                    sources[count ? (k < count ? k : count - 1) : 0];
+            baseline_indices[row] = count > 1 ? baseline_row++ : UINT32_MAX;
+        } else {
+            token_pool_sources(dit, row, &pairs[(size_t)row * 2],
+                               &pairs[(size_t)row * 2 + 1]);
+            baseline_indices[row] =
+                row >= dit->video_target_start &&
+                pairs[(size_t)row * 2] != pairs[(size_t)row * 2 + 1] ?
+                    baseline_row++ : UINT32_MAX;
+        }
     }
     if (baseline_row != dit->token_baseline_rows) {
+        free(group_sources); free(group_counts);
         free(pairs);
         free(baseline_indices);
         free(parents);
         fail(error, error_size, "token-reduction baseline map is inconsistent");
         return 0;
     }
-    for (uint32_t row = 0; row < dit->sequence; row++)
-        parents[row] = token_reduced_parent(dit, row);
+    if (dit->token_reduction_grouped && dit->group_source_host) {
+        /* Custom partition: build the inverse of the source table directly. */
+        for (uint32_t row = 0; row < dit->sequence; row++) parents[row] = row;
+        for (uint32_t reduced = dit->video_target_start;
+             reduced < dit->reduced_sequence; reduced++) {
+            uint32_t count = group_counts[reduced];
+            for (uint32_t k = 0; k < count; k++)
+                parents[group_sources[(size_t)reduced * dit->group_stride +
+                                      k]] = reduced;
+        }
+    } else {
+        for (uint32_t row = 0; row < dit->sequence; row++)
+            parents[row] = dit->token_reduction_grouped ?
+                token_reduced_parent(dit, row) :
+                (row < dit->video_target_start ? row :
+                 token_reduced_parent(dit, row));
+    }
     dit->token_pool_pairs = h3_gpu_tensor_from_u32(
         dit->gpu, pairs, pair_count);
+    if (dit->token_reduction_grouped) {
+        dit->token_group_sources = h3_gpu_tensor_from_u32(dit->gpu,
+            group_sources, (size_t)dit->reduced_sequence * dit->group_stride);
+        dit->token_group_counts = h3_gpu_tensor_from_u32(dit->gpu,
+            group_counts, dit->reduced_sequence);
+    }
     dit->token_baseline_indices = h3_gpu_tensor_from_u32(
         dit->gpu, baseline_indices, dit->reduced_sequence);
     dit->token_expand_parents = h3_gpu_tensor_from_u32(
         dit->gpu, parents, dit->sequence);
+    free(group_sources); free(group_counts);
+    free(dit->group_source_host); dit->group_source_host = NULL;
+    free(dit->group_count_host); dit->group_count_host = NULL;
     free(pairs);
     free(baseline_indices);
     free(parents);
-    if (!dit->token_pool_pairs || !dit->token_baseline_indices ||
-        !dit->token_expand_parents) {
+    if (!dit->token_baseline_indices || !dit->token_expand_parents ||
+        (!dit->token_reduction_grouped && !dit->token_pool_pairs) ||
+        (dit->token_reduction_grouped &&
+         (!dit->token_group_sources || !dit->token_group_counts))) {
         fail(error, error_size,
              "cannot allocate token-reduction map tensors: %s",
              h3_gpu_error(dit->gpu));
@@ -2373,13 +2604,24 @@ static int enter_token_reduction(h3_dit *dit, char *error,
                                  size_t error_size) {
     h3_gpu_tensor *original = dit->token_original_in_qkv ?
         dit->qkv : dit->token_original;
-    if (!gpu_op(dit, h3_gpu_token_pool_bf16(
+    int ok;
+    if (dit->token_reduction_grouped)
+        ok = h3_gpu_token_pool_group_bf16(
+            dit->gpu, dit->attention_output, dit->hidden, 0,
+            original, dit->token_original_offset, dit->attention_output,
+            dit->token_baseline_offset, dit->token_baseline_indices,
+            dit->token_group_sources, dit->token_group_counts,
+            dit->sequence, dit->reduced_sequence, dit->token_baseline_rows,
+            HIDDEN, dit->group_stride);
+    else
+        ok = h3_gpu_token_pool_bf16(
             dit->gpu, dit->attention_output, dit->hidden, 0,
             original, dit->token_original_offset, dit->attention_output,
             dit->token_baseline_offset, dit->token_baseline_indices,
             dit->token_pool_pairs, dit->sequence, dit->reduced_sequence,
-            dit->token_baseline_rows, HIDDEN),
-            error, error_size, "snapshot and pool video tokens")) return 0;
+            dit->token_baseline_rows, HIDDEN);
+    if (!gpu_op(dit, ok, error, error_size,
+                "snapshot and pool video tokens")) return 0;
     h3_gpu_tensor *swap = dit->hidden;
     dit->hidden = dit->attention_output;
     dit->attention_output = swap;
@@ -2395,15 +2637,28 @@ static int enter_token_reduction_adaln(h3_dit *dit, unsigned block,
     h3_dit_block *weight = &dit->blocks[block];
     const h3_gpu_tensor *modulation = h3_dit_schedule_block(
         dit->schedule, block);
-    if (!gpu_op(dit, h3_gpu_token_pool_adaln_bf16(
+    int ok;
+    if (dit->token_reduction_grouped)
+        ok = h3_gpu_token_pool_group_adaln_bf16(
+            dit->gpu, dit->attention_output, dit->mod_attention,
+            dit->hidden, 0, original, dit->token_original_offset,
+            dit->attention_output, dit->token_baseline_offset,
+            dit->token_baseline_indices, dit->token_group_sources,
+            dit->token_group_counts, weight->norm1, modulation,
+            dit->reduced_row_maps[step], dit->sequence,
+            dit->reduced_sequence, dit->token_baseline_rows, HIDDEN,
+            SLOTS, 0, 1, dit->group_stride, 1e-5f);
+    else
+        ok = h3_gpu_token_pool_adaln_bf16(
             dit->gpu, dit->attention_output, dit->mod_attention,
             dit->hidden, 0, original, dit->token_original_offset,
             dit->attention_output, dit->token_baseline_offset,
             dit->token_baseline_indices, dit->token_pool_pairs,
             weight->norm1, modulation, dit->reduced_row_maps[step],
             dit->sequence, dit->reduced_sequence, dit->token_baseline_rows,
-            HIDDEN, SLOTS, 0, 1, 1e-5f), error, error_size,
-            "snapshot, pool, and apply attention AdaLN")) return 0;
+            HIDDEN, SLOTS, 0, 1, 1e-5f);
+    if (!gpu_op(dit, ok, error, error_size,
+                "snapshot, pool, and apply attention AdaLN")) return 0;
     h3_gpu_tensor *swap = dit->hidden;
     dit->hidden = dit->attention_output;
     dit->attention_output = swap;
@@ -2509,15 +2764,27 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         if (attention_only) {
             h3_gpu_tensor *original = dit->token_original_in_qkv ?
                 dit->qkv : dit->token_original;
-            OP(h3_gpu_token_pool_adaln_bf16(
-                dit->gpu, dit->attention_output, dit->mod_attention,
-                dit->hidden, 0, original, dit->token_original_offset,
-                dit->attention_output, dit->token_baseline_offset,
-                dit->token_baseline_indices, dit->token_pool_pairs,
-                weight->norm1, modulation, dit->reduced_row_maps[step],
-                dit->sequence, dit->reduced_sequence,
-                dit->token_baseline_rows, HIDDEN, SLOTS, 0, 1, 1e-5f),
-               "pool attention tokens and apply AdaLN");
+            if (dit->token_reduction_grouped)
+                OP(h3_gpu_token_pool_group_adaln_bf16(
+                    dit->gpu, dit->attention_output, dit->mod_attention,
+                    dit->hidden, 0, original, dit->token_original_offset,
+                    dit->attention_output, dit->token_baseline_offset,
+                    dit->token_baseline_indices, dit->token_group_sources,
+                    dit->token_group_counts, weight->norm1, modulation,
+                    dit->reduced_row_maps[step], dit->sequence,
+                    dit->reduced_sequence, dit->token_baseline_rows, HIDDEN,
+                    SLOTS, 0, 1, dit->group_stride, 1e-5f),
+                   "pool attention tokens and apply AdaLN");
+            else
+                OP(h3_gpu_token_pool_adaln_bf16(
+                    dit->gpu, dit->attention_output, dit->mod_attention,
+                    dit->hidden, 0, original, dit->token_original_offset,
+                    dit->attention_output, dit->token_baseline_offset,
+                    dit->token_baseline_indices, dit->token_pool_pairs,
+                    weight->norm1, modulation, dit->reduced_row_maps[step],
+                    dit->sequence, dit->reduced_sequence,
+                    dit->token_baseline_rows, HIDDEN, SLOTS, 0, 1, 1e-5f),
+                   "pool attention tokens and apply AdaLN");
         } else
             OP(h3_gpu_adaln_bf16(dit->gpu, dit->mod_attention, dit->hidden,
                 weight->norm1, modulation, row_map, rows, HIDDEN, SLOTS,
@@ -2568,23 +2835,46 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     if (kv_pool) {
         int head_major_inputs =
             h3_gpu_head_major_attention_inputs(dit->gpu);
-        OP(h3_gpu_token_pool_avg_bf16(
-            dit->gpu, dit->token_key_pool, dit->key, dit->token_pool_pairs,
-            rows, dit->reduced_sequence, INNER, HEAD_DIM,
-            head_major_inputs), "pool attention keys");
-        OP(h3_gpu_token_pool_avg_bf16(
-            dit->gpu, dit->token_value_pool, dit->value,
-            dit->token_pool_pairs, rows, dit->reduced_sequence, INNER,
-            HEAD_DIM, head_major_inputs), "pool attention values");
+        if (dit->token_reduction_grouped) {
+            OP(h3_gpu_token_pool_group_avg_bf16(
+                dit->gpu, dit->token_key_pool, dit->key,
+                dit->token_group_sources, dit->token_group_counts,
+                rows, dit->reduced_sequence, INNER, HEAD_DIM,
+                head_major_inputs, dit->group_stride), "pool attention keys");
+            OP(h3_gpu_token_pool_group_avg_bf16(
+                dit->gpu, dit->token_value_pool, dit->value,
+                dit->token_group_sources, dit->token_group_counts,
+                rows, dit->reduced_sequence, INNER, HEAD_DIM,
+                head_major_inputs, dit->group_stride), "pool attention values");
+        } else {
+            OP(h3_gpu_token_pool_avg_bf16(
+                dit->gpu, dit->token_key_pool, dit->key, dit->token_pool_pairs,
+                rows, dit->reduced_sequence, INNER, HEAD_DIM,
+                head_major_inputs), "pool attention keys");
+            OP(h3_gpu_token_pool_avg_bf16(
+                dit->gpu, dit->token_value_pool, dit->value,
+                dit->token_pool_pairs, rows, dit->reduced_sequence, INNER,
+                HEAD_DIM, head_major_inputs), "pool attention values");
+        }
     }
     int int8_attention_output = dit->int8_attention_out &&
         !getenv("H3_DISABLE_INT8_ATTENTION_OUT");
-    /* Sol-Attn replaces the dense SDPA on the tiles it routes; the pooled
-     * key/value path of token reduction is a different reduction and keeps
-     * its own SDPA. */
-    int sparse_attention = dit->sparse_enabled && !kv_pool &&
+    /* Sol-Attn replaces the dense SDPA on the tiles it routes. While token
+     * reduction is active the running Q/K/V live on the merged grid, which is
+     * shorter than the layout the sparse plan was built for; routing those
+     * tiles would read past the merged tensor. The two reductions also stack
+     * on the same video rows. Keep the merged window dense: token reduction
+     * merges, Sol-Attn stays off there and resumes once the rows are restored.
+     * The pooled key/value path of token reduction is a different reduction
+     * and keeps its own SDPA as well. */
+    int sparse_attention = dit->sparse_enabled && !dit->token_reduction_active &&
+        !kv_pool &&
         (int)dit->layout.seq_len >= dit->sparse_min_tokens &&
-        step + h3_dit_schedule_first_step(dit->schedule) >= dit->sparse_start;
+        step + h3_dit_schedule_first_step(dit->schedule) >= dit->sparse_start &&
+        index >= dit->sparse_block_start;
+    if (getenv("H3_TRACE_BLOCK_SPARSE"))
+        fprintf(stderr, "TRACE block %u step %d reduction %d sparse %d rows %u\n",
+                index, step, dit->token_reduction_active, sparse_attention, rows);
     if (sparse_attention &&
         (!dit->sparse || !h3_sparse_plan_fits(dit->sparse, &dit->layout, HEADS,
                                               dit->sparse_tau))) {
@@ -4421,7 +4711,8 @@ static void free_run_state(h3_dit *dit) {
     FREE(step_cache_partials_x); FREE(step_cache_partials_v);
     free(dit->step_cache_host_x); dit->step_cache_host_x = NULL;
     free(dit->step_cache_host_v); dit->step_cache_host_v = NULL;
-    FREE(token_pool_pairs); FREE(token_baseline_indices);
+    FREE(token_pool_pairs); FREE(token_group_sources);
+    FREE(token_group_counts); FREE(token_baseline_indices);
     FREE(token_expand_parents); FREE(token_branch); FREE(token_key_pool);
     FREE(token_value_pool); FREE(token_original);
     dit->token_original_in_qkv = 0;
@@ -4491,6 +4782,8 @@ void h3_dit_free(h3_dit *dit) {
     h3_weight_store_free(dit->weights);
     h3_lora_free(dit->lora);
     h3_layout_free(&dit->layout);
+    free(dit->group_source_host);
+    free(dit->group_count_host);
     free(dit);
 }
 

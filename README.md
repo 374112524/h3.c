@@ -820,18 +820,33 @@ was 5.56%/15.14%. First/middle/last fox frames retained one clean muzzle,
 coherent legs, and sharp fur; an independent surfer remained consistent with
 one rider and board through the wave spray. It changes composition and is
 therefore opt-in rather than the close-reference default.
+`H3_TOKEN_REDUCTION_GROUP=N` generalizes the fixed 2:1 horizontal merge to N
+adjacent target tokens (2..64, default 2). `N=2` keeps the original pair kernels
+byte-for-byte; `N>2` routes through the generalized group kernels with an
+explicit per-row source table and averages N source rows. `H3_TOKEN_REDUCTION_MAP=<path>`
+replaces the spatial pairing with an explicit content-derived partition over the
+video rows (see `outputs/tr_group_ab/make_map.py` for a cosine-similarity/ToMe
+generator). The map format is prompt-independent: `<4I>` magic `0x48334752`,
+group, video_rows, reduced_video_rows, then one u32 group id per video row.
+Group kernels use the same full-resolution bypass/delta restore, so any group
+size remains a lossy-but-structured approximation rather than a hard crop.
+
 `H3_TOKEN_REDUCTION_BLOCKS` can override the later `4:30` interval;
 `H3_TOKEN_REDUCTION_EARLY=STEPS:END` overrides the early schedule and `0`
 disables it. `H3_TOKEN_REDUCTION_STEPS=BEGIN:END` restricts the reduction to the
 denoiser-step window `[BEGIN, END)` (default covers every step, so it is
 bit-identical when unset); it narrows the reduction to a chosen subset of steps
-within a token-reduction run, e.g. only the tail steps `2:4`. It does not combine
-the reduction with sparse attention — the two modes are mutually exclusive (see
-below). `H3_DISABLE_TOKEN_REDUCTION=1` provides an in-context exact oracle.
-**Token reduction and sparse attention are mutually exclusive**: passing both
-`--token-reduction` and `--attention sol` is rejected at validation, because they
-reduce the same attention work (little extra speed) while their composition
-errors compound to an unwatchable result. Pick one mode.
+within a token-reduction run, e.g. only the tail steps `2:4`.
+`H3_DISABLE_TOKEN_REDUCTION=1` provides an in-context exact oracle.
+
+**Token reduction and Sol-Attn can be enabled together.** Passing both
+`--token-reduction` and `--attention sol` is accepted. They never stack on the
+same rows: while the merged grid is active in `[BEGIN, END)`, Sol-Attn is
+suspended and attention stays dense on the merged tokens; before/after that
+window the full grid is restored and Sol-Attn routes normally. This avoids the
+old composition error (0.73–0.78 SSIM vs dense when both routed the same rows).
+Use `H3_SPARSE_DIAG=1` to confirm which steps actually routed, and
+`H3_SPARSE_START` / `H3_SPARSE_MIN_TOKENS` to control where sparse begins.
 `H3_DISABLE_FUSED_TOKEN_POOL_ADALN=1` and
 `H3_DISABLE_FUSED_TOKEN_ADALN=1` independently restore the two-kernel entry and
 exit boundaries for diagnosis.

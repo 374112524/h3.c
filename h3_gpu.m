@@ -467,6 +467,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_gqa_causal_bf16", @"h3_add_bf16", @"h3_sub_bf16",
             @"h3_token_pool_bf16", @"h3_token_pool_adaln_bf16",
             @"h3_token_gather_bf16", @"h3_token_pool_avg_bf16",
+            @"h3_token_pool_group_bf16", @"h3_token_pool_group_avg_bf16",
+            @"h3_token_pool_group_adaln_bf16",
             @"h3_token_expand_delta_bf16",
             @"h3_token_expand_adaln_bf16",
             @"h3_euler_bf16", @"h3_renoise_bf16", @"h3_silu_mul_bf16",
@@ -5464,6 +5466,220 @@ int h3_gpu_token_pool_adaln_bf16(
         [encoder setBuffer:TENSOR(row_map).buffer offset:0 atIndex:8];
         [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:9];
         [encoder setBytes:&args length:sizeof(args) atIndex:10];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
+}
+
+/* Generalized N:1 token pooling. `sources` holds `stride` u32 source indices
+ * per reduced row; `counts` holds the valid source count per reduced row. */
+int h3_gpu_token_pool_group_bf16(
+                           h3_gpu *opaque, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *input, size_t input_offset,
+                           h3_gpu_tensor *original, size_t original_offset,
+                           h3_gpu_tensor *baseline, size_t baseline_offset,
+                           const h3_gpu_tensor *baseline_indices,
+                           const h3_gpu_tensor *sources,
+                           const h3_gpu_tensor *counts,
+                           uint32_t input_rows, uint32_t rows,
+                           uint32_t baseline_rows, uint32_t width,
+                           uint32_t stride) {
+    H3GPU *gpu = GPU(opaque);
+    size_t elements = (size_t)rows * width;
+    size_t input_elements = (size_t)input_rows * width;
+    size_t baseline_elements = (size_t)baseline_rows * width;
+    if (!input_rows || !rows || rows > input_rows || !width ||
+        !stride || stride > 64 || elements > UINT32_MAX ||
+        input_offset > UINT32_MAX ||
+        input_elements > UINT32_MAX - input_offset ||
+        original_offset > UINT32_MAX ||
+        input_elements > UINT32_MAX - original_offset ||
+        baseline_offset > UINT32_MAX ||
+        baseline_elements > UINT32_MAX - baseline_offset ||
+        !h3_gpu_require_bf16(gpu, input, input_elements,
+                             @"group token pool input") ||
+        input_offset > TENSOR(input).elements ||
+        input_elements > TENSOR(input).elements - input_offset ||
+        !original || TENSOR(original).dtype != H3_GPU_BF16 ||
+        original_offset > TENSOR(original).elements ||
+        input_elements > TENSOR(original).elements - original_offset ||
+        !h3_gpu_require_bf16(gpu, output, elements,
+                             @"group token pool output") ||
+        !baseline || TENSOR(baseline).dtype != H3_GPU_BF16 ||
+        baseline_offset > TENSOR(baseline).elements ||
+        baseline_elements > TENSOR(baseline).elements - baseline_offset ||
+        !h3_gpu_require_elements(gpu, baseline_indices, rows,
+                                 @"group token pool baseline indices") ||
+        TENSOR(baseline_indices).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_elements(gpu, sources, (size_t)rows * stride,
+                                 @"group token pool sources") ||
+        TENSOR(sources).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_elements(gpu, counts, rows,
+                                 @"group token pool counts") ||
+        TENSOR(counts).dtype != H3_GPU_U32) return 0;
+    struct {
+        uint32_t input_offset, original_offset, baseline_offset;
+        uint32_t rows, width, stride;
+    } args = {
+        (uint32_t)input_offset, (uint32_t)original_offset,
+        (uint32_t)baseline_offset, rows, width, stride
+    };
+    return h3_gpu_dispatch_2d(gpu, @"h3_token_pool_group_bf16", width, rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(sources).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(baseline).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(baseline_indices).buffer
+                          offset:0 atIndex:5];
+            [encoder setBuffer:TENSOR(original).buffer offset:0 atIndex:6];
+            [encoder setBytes:&args length:sizeof(args) atIndex:7];
+        });
+}
+
+int h3_gpu_token_pool_group_avg_bf16(
+                           h3_gpu *opaque, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *input,
+                           const h3_gpu_tensor *sources,
+                           const h3_gpu_tensor *counts,
+                           uint32_t input_rows, uint32_t rows,
+                           uint32_t width, uint32_t head_dim,
+                           int head_major, uint32_t stride) {
+    H3GPU *gpu = GPU(opaque);
+    size_t elements = (size_t)rows * width;
+    size_t input_elements = (size_t)input_rows * width;
+    if (!input_rows || !rows || rows > input_rows || !width ||
+        !stride || stride > 64 ||
+        (head_major && (!head_dim || head_dim > width ||
+                        width % head_dim)) ||
+        elements > UINT32_MAX || input_elements > UINT32_MAX ||
+        !h3_gpu_require_bf16(gpu, input, input_elements,
+                             @"group token pool avg input") ||
+        !h3_gpu_require_bf16(gpu, output, elements,
+                             @"group token pool avg output") ||
+        !h3_gpu_require_elements(gpu, sources, (size_t)rows * stride,
+                                 @"group token pool avg sources") ||
+        TENSOR(sources).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_elements(gpu, counts, rows,
+                                 @"group token pool avg counts") ||
+        TENSOR(counts).dtype != H3_GPU_U32) return 0;
+    struct {
+        uint32_t rows, width, input_rows, head_dim, head_major, stride;
+    } args = {
+        rows, width, input_rows, head_dim, head_major != 0, stride
+    };
+    return h3_gpu_dispatch_2d(gpu, @"h3_token_pool_group_avg_bf16",
+        width, rows, ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(sources).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+int h3_gpu_token_pool_group_adaln_bf16(
+                           h3_gpu *opaque, h3_gpu_tensor *residual,
+                           h3_gpu_tensor *output,
+                           const h3_gpu_tensor *input, size_t input_offset,
+                           h3_gpu_tensor *original, size_t original_offset,
+                           h3_gpu_tensor *baseline, size_t baseline_offset,
+                           const h3_gpu_tensor *baseline_indices,
+                           const h3_gpu_tensor *sources,
+                           const h3_gpu_tensor *counts,
+                           const h3_gpu_tensor *norm_weight,
+                           const h3_gpu_tensor *modulation,
+                           const h3_gpu_tensor *row_map,
+                           uint32_t input_rows, uint32_t rows,
+                           uint32_t baseline_rows, uint32_t width,
+                           uint32_t slots, uint32_t shift_slot,
+                           uint32_t scale_slot, uint32_t stride,
+                           float epsilon) {
+    H3GPU *gpu = GPU(opaque);
+    size_t elements = (size_t)rows * width;
+    size_t input_elements = (size_t)input_rows * width;
+    size_t baseline_elements = (size_t)baseline_rows * width;
+    if (!input_rows || !rows || rows > input_rows || !width || width > 5376 ||
+        !stride || stride > 64 || baseline_rows > rows ||
+        shift_slot >= slots || scale_slot >= slots || elements > UINT32_MAX ||
+        input_offset > UINT32_MAX ||
+        input_elements > UINT32_MAX - input_offset ||
+        original_offset > UINT32_MAX ||
+        input_elements > UINT32_MAX - original_offset ||
+        baseline_offset > UINT32_MAX ||
+        baseline_elements > UINT32_MAX - baseline_offset ||
+        !h3_gpu_require_bf16(gpu, input, input_elements,
+                             @"group fused token pool input") ||
+        input_offset > TENSOR(input).elements ||
+        input_elements > TENSOR(input).elements - input_offset ||
+        !original || TENSOR(original).dtype != H3_GPU_BF16 ||
+        original_offset > TENSOR(original).elements ||
+        input_elements > TENSOR(original).elements - original_offset ||
+        !h3_gpu_require_bf16(gpu, residual, elements,
+                             @"group fused token pool residual") ||
+        !baseline || TENSOR(baseline).dtype != H3_GPU_BF16 ||
+        baseline_offset > TENSOR(baseline).elements ||
+        baseline_elements > TENSOR(baseline).elements - baseline_offset ||
+        !h3_gpu_require_elements(gpu, baseline_indices, rows,
+                                 @"group fused token pool baseline indices") ||
+        TENSOR(baseline_indices).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_elements(gpu, sources, (size_t)rows * stride,
+                                 @"group fused token pool sources") ||
+        TENSOR(sources).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_elements(gpu, counts, rows,
+                                 @"group fused token pool counts") ||
+        TENSOR(counts).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_bf16(gpu, norm_weight, width,
+                             @"group fused token pool norm") ||
+        !h3_gpu_require_bf16(gpu, modulation, 1,
+                             @"group fused token pool modulation") ||
+        !h3_gpu_require_elements(gpu, row_map, rows,
+                                 @"group fused token pool row map") ||
+        TENSOR(row_map).dtype != H3_GPU_U32 ||
+        !h3_gpu_require_bf16(gpu, output, elements,
+                             @"group fused token pool output") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    struct {
+        uint32_t input_offset, original_offset, baseline_offset;
+        uint32_t rows, width, slots, shift_slot, scale_slot, stride;
+        float epsilon;
+    } args = {
+        (uint32_t)input_offset, (uint32_t)original_offset,
+        (uint32_t)baseline_offset, rows, width, slots, shift_slot,
+        scale_slot, stride, epsilon
+    };
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
+        gpu, @"h3_token_pool_group_adaln_bf16");
+    if (!pipeline) return 0;
+    const NSUInteger threads = 256;
+    if (pipeline.maxTotalThreadsPerThreadgroup < threads) {
+        h3_gpu_set_error(gpu,
+            @"group fused token pool AdaLN needs a 256-thread threadgroup");
+        return 0;
+    }
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(sources).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:3];
+        [encoder setBuffer:TENSOR(baseline).buffer offset:0 atIndex:4];
+        [encoder setBuffer:TENSOR(baseline_indices).buffer
+                      offset:0 atIndex:5];
+        [encoder setBuffer:TENSOR(original).buffer offset:0 atIndex:6];
+        [encoder setBuffer:TENSOR(norm_weight).buffer offset:0 atIndex:7];
+        [encoder setBuffer:TENSOR(modulation).buffer offset:0 atIndex:8];
+        [encoder setBuffer:TENSOR(row_map).buffer offset:0 atIndex:9];
+        [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:10];
+        [encoder setBytes:&args length:sizeof(args) atIndex:11];
         [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         [encoder endEncoding];

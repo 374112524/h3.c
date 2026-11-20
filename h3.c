@@ -188,6 +188,7 @@ static int h3_structure_key(h3_key *key) {
     const char *const names[] = {
         "H3_TOKEN_REDUCTION_BLOCKS", "H3_TOKEN_REDUCTION_SCALE",
         "H3_TOKEN_REDUCTION_EARLY", "H3_TOKEN_REDUCTION_ATTENTION_ONLY",
+        "H3_TOKEN_REDUCTION_GROUP", "H3_TOKEN_REDUCTION_STEPS",
         "H3_ATTN_BCAST", "H3_STEP_CACHE", "H3_SKIP_CACHE",
         "H3_VAE_TILE_PIXELS", "H3_VAE_PIPELINE", "H3_DIT_COMMAND_BLOCKS",
         "H3_SIGMA_KNOTS", "H3_AUDIO_FROZEN"
@@ -197,6 +198,10 @@ static int h3_structure_key(h3_key *key) {
         if (!h3_key_append(key, "|%s=%s", names[index],
                            value && *value ? value : "-")) return 0;
     }
+    /* A custom grouping map changes the DiT source tables, so its identity
+     * (path + size + mtime) must key the cache. */
+    if (!h3_key_file(key, "trmap", getenv("H3_TOKEN_REDUCTION_MAP")))
+        return 0;
     return 1;
 }
 
