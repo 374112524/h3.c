@@ -19,9 +19,24 @@ LIB_M := h3_metal.m h3_gpu.m h3_tokenizer.m h3_superres.m h3_mux.m
 LIB_OBJ := $(LIB_C:.c=.o) $(LIB_M:.m=.o)
 CLI_OBJ := main.o h3_cli.o h3_serve.o linenoise.o
 
-.PHONY: all test parity real-parity clean
+.PHONY: all test parity real-parity clean frc tools
 
 all: h3 libh3.a
+
+# VideoToolbox frame-rate tools. vtfrc needs macOS 15.4+, vtlfi needs 26+;
+# compile them only on demand so the main build stays portable.
+tools: tools/vtfrc tools/vtlfi
+frc: tools
+
+tools/vtfrc: tools/vtfrc.m
+	clang -fobjc-arc -fmodules -O2 $< -o $@ \
+		-framework Foundation -framework VideoToolbox -framework CoreVideo \
+		-framework CoreMedia -framework CoreGraphics -framework ImageIO
+
+tools/vtlfi: tools/vtlfi.m
+	clang -fobjc-arc -fmodules -mmacosx-version-min=26.0 -O2 $< -o $@ \
+		-framework Foundation -framework VideoToolbox -framework CoreVideo \
+		-framework CoreMedia -framework CoreGraphics -framework ImageIO
 
 h3: $(CLI_OBJ) $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
@@ -246,4 +261,5 @@ clean:
 		h3_real_video_vae_test h3_semantic_vae_test \
 		h3_bench_video_vae h3_bench_audio_vae \
 	h3_dit_bench h3_dit_bench_864 \
+	tools/vtfrc tools/vtlfi \
 	libh3.a *.o *.d tests/*.o tests/*.d
