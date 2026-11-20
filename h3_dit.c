@@ -173,6 +173,10 @@ struct h3_dit {
      * reference blocks inside self-attention (ComfyUI reference_strength).
      * 1.0 leaves the exact reference path untouched. */
     float ref_strength;
+    /* Per-reference strength overrides, indexed by reference order. -1 means
+     * "use the global ref_strength"; sized by set_reference_weights(). */
+    float *ref_weights;
+    size_t ref_weight_count;
     /* Condition determinism (ComfyUI visual_cond_noise_aug). Stored so a
      * canvas/prompt reprepare can rebuild the schedule with the same pin. */
     float cond_aug;
@@ -2407,6 +2411,8 @@ static h3_dit *load_dit(const char *weight_directory,
     dit->spatial_rope_scale = spatial_rope_scale;
     dit->cond_aug = cond_aug;
     dit->ref_strength = 1.0f;
+    dit->ref_weights = NULL;
+    dit->ref_weight_count = 0;
     configure_active_blocks(dit, active_blocks);
     if (!copy_layout(dit, layout, error, error_size) ||
         !validate_layout(dit, text, error, error_size) ||
@@ -2826,18 +2832,23 @@ static int run_block(h3_dit *dit, unsigned index, int step,
      * never pools them), so their [start, stop) indices are valid in the
      * projected value on both the full and reduced grids. Skip the exact path
      * at 1.0; the kernel reads the head-major flag the QKV projection set. */
-    if (dit->ref_strength != 1.0f) {
+    if (dit->ref_strength != 1.0f || dit->ref_weight_count) {
         for (size_t seg = 0; seg < dit->layout.segment_count; seg++) {
             const h3_segment *segment = &dit->layout.segments[seg];
             if (segment->kind != H3_SEG_REF_IMAGE &&
                 segment->kind != H3_SEG_REF_AUDIO) continue;
+            float strength = dit->ref_strength;
+            if (segment->ref_index < dit->ref_weight_count &&
+                dit->ref_weights[segment->ref_index] >= 0.0f)
+                strength = dit->ref_weights[segment->ref_index];
+            if (strength == 1.0f) continue;
             uint32_t begin = (uint32_t)segment->start;
             uint32_t end = (uint32_t)segment->stop;
             if (end > rows) end = rows;
             if (begin >= end) continue;
             OP(h3_gpu_scale_value_rows_bf16(
                 dit->gpu, dit->value, rows, HEADS, HEAD_DIM, begin, end,
-                dit->ref_strength), "DiT reference value strength");
+                strength), "DiT reference value strength");
         }
     }
     /* Keys/values only: pool after RoPE so the query grid, the residual
@@ -3535,6 +3546,19 @@ void h3_dit_set_seed(h3_dit *dit, uint64_t seed) {
 
 void h3_dit_set_reference_strength(h3_dit *dit, float strength) {
     if (dit) dit->ref_strength = strength;
+}
+
+void h3_dit_set_reference_weights(h3_dit *dit, const float *weights,
+                                  size_t count) {
+    if (!dit) return;
+    free(dit->ref_weights);
+    dit->ref_weights = NULL;
+    dit->ref_weight_count = 0;
+    if (!weights || !count) return;
+    dit->ref_weights = malloc(count * sizeof(*dit->ref_weights));
+    if (!dit->ref_weights) return;
+    memcpy(dit->ref_weights, weights, count * sizeof(*weights));
+    dit->ref_weight_count = count;
 }
 
 int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
@@ -4753,6 +4777,8 @@ static void free_run_state(h3_dit *dit) {
 
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;
+    free(dit->ref_weights);
+    dit->ref_weights = NULL;
     free_run_state(dit);
     h3_dit_schedule_free(dit->schedule);
     dit->schedule = NULL;

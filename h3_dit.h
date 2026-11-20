@@ -145,6 +145,11 @@ void h3_dit_set_seed(h3_dit *dit, uint64_t seed);
  * ComfyUI's reference_strength. 1.0 (the default) is the exact reference path;
  * 0 disables the reference's contribution. Call after load/reprepare. */
 void h3_dit_set_reference_strength(h3_dit *dit, float strength);
+/* Per-reference overrides (same order as the ordered reference list). A
+ * negative value means "use the global ref_strength" for that reference.
+ * Pass NULL to clear. */
+void h3_dit_set_reference_weights(h3_dit *dit, const float *weights,
+                                  size_t count);
 /* The sigma a pass leaves its samples at: zero once the schedule has run to
  * completion, above zero for a partial pass handing off mid-trajectory. */
 void h3_dit_sigma_end(const h3_dit *dit, float *video, float *audio);

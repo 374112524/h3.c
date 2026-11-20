@@ -86,6 +86,8 @@ static void usage(const char *program) {
         "      --ref-image-size S  Image sizing: match (default) or max\n"
         "      --ref-strength N    Reference influence 0-2 (default 1.0);\n"
         "                         scales reference tokens' value in attention\n"
+        "      --ref-weight N:V   Override reference N (1-based) strength;\n"
+        "                         V=-1 uses the global --ref-strength\n"
         "      --cond-aug N        Condition determinism 0-1 (default 0.999);\n"
         "                         noise mixed into keyframe/reference conditions\n"
         "      --ref-video PATH    Append video, including embedded audio\n"
@@ -612,7 +614,7 @@ int main(int argc, char **argv) {
            OPT_SEED,
            OPT_LORA, OPT_LORA_SCALE, OPT_LORA_STEPS, OPT_LORA_SHIFT,
            OPT_FIRST, OPT_LAST, OPT_REF_IMAGE, OPT_REF_IMAGE_SIZE,
-           OPT_REF_STRENGTH, OPT_COND_AUG,
+           OPT_REF_STRENGTH, OPT_REF_WEIGHT, OPT_COND_AUG,
            OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
            OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM, OPT_STILL,
            OPT_SUPERRES, OPT_SUPERRES_OUTPUT, OPT_SUPERRES_CRF,
@@ -682,6 +684,7 @@ int main(int argc, char **argv) {
         {"ref-image", required_argument, NULL, OPT_REF_IMAGE},
         {"ref-image-size", required_argument, NULL, OPT_REF_IMAGE_SIZE},
         {"ref-strength", required_argument, NULL, OPT_REF_STRENGTH},
+        {"ref-weight", required_argument, NULL, OPT_REF_WEIGHT},
         {"cond-aug", required_argument, NULL, OPT_COND_AUG},
         {"ref-video", required_argument, NULL, OPT_REF_VIDEO},
         {"ref-silent-video", required_argument, NULL, OPT_REF_SILENT_VIDEO},
@@ -896,6 +899,28 @@ int main(int argc, char **argv) {
                     references, &reference_count);
                 reference->kind = H3_REFERENCE_IMAGE;
                 reference->path = optarg;
+                break;
+            }
+            case OPT_REF_WEIGHT: {
+                char *colon = strchr(optarg, ':');
+                if (!colon) {
+                    fprintf(stderr, "h3: --ref-weight wants N:V\n");
+                    return 2;
+                }
+                *colon = '\0';
+                char *end = NULL;
+                long n = strtol(optarg, &end, 10);
+                double value = strtod(colon + 1, &end);
+                if (*end || n < 1 || n > 12 ||
+                    !isfinite(value) || value < -1.0 || value > 2.0) {
+                    fprintf(stderr, "h3: --ref-weight wants N=1..12, V=-1 or 0..2\n");
+                    return 2;
+                }
+                if ((size_t)n > reference_count) {
+                    fprintf(stderr, "h3: reference %ld not added yet\n", n);
+                    return 2;
+                }
+                references[n - 1].weight = (float)value;
                 break;
             }
             case OPT_REF_IMAGE_SIZE:

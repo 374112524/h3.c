@@ -2807,6 +2807,17 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         goto cleanup;
     }
     h3_dit_set_reference_strength(dit, params->ref_strength);
+    /* Per-reference overrides. A negative weight means "use the global". */
+    if (params->reference_count && params->references) {
+        float *weights = malloc(params->reference_count * sizeof(*weights));
+        if (weights) {
+            for (size_t index = 0; index < params->reference_count; index++)
+                weights[index] = params->references[index].weight;
+            h3_dit_set_reference_weights(dit, weights,
+                                         params->reference_count);
+            free(weights);
+        }
+    }
     h3_stage_mark(&stage_clock, "DiT prepared");
     /* A fresh load materialized the whole sigma grid; the draft pass runs the
      * head of it and the canvas swap later takes the tail. */

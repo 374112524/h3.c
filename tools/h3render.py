@@ -210,7 +210,7 @@ def resolve(role, recipe):
 def build(prompt, frames, seed, role, out, recipe=None,
           refs=(), silent_video_refs=(), first_frame=None, last_frame=None,
           frames_dir=None,
-          lora_scale=1.0, ref_strength=1.0, cond_aug=0.999,
+          lora_scale=1.0, ref_strength=1.0, ref_weights=(), cond_aug=0.999,
           model=MODEL, width=864, height=480,
           extra=(), audio=None, video_ref=None, shift=None, sampler=None, knots=None,
           still=False, oversize=False,
@@ -323,6 +323,9 @@ def build(prompt, frames, seed, role, out, recipe=None,
         cmd += ["--ref-silent-video", p]
     for p in refs:
         cmd += ["--ref-image", p]
+    for index, weight in enumerate(ref_weights, 1):
+        if weight is not None:
+            cmd += ["--ref-weight", f"{index}:{weight:g}"]
     if ref_strength != 1.0:
         cmd += ["--ref-strength", str(ref_strength)]
     if cond_aug != 0.999:

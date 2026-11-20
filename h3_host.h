@@ -38,6 +38,9 @@ typedef struct {
     size_t start;
     size_t stop;
     h3_segment_kind kind;
+    /* Index into the ordered reference list that emitted this segment, or
+     * SIZE_MAX for prompt/condition/target segments. */
+    size_t ref_index;
 } h3_segment;
 
 typedef enum {

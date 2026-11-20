@@ -174,6 +174,7 @@ static void print_help(void) {
     puts("  !refs [clear]            List or clear ordered references");
     puts("  !ref-remove N            Remove ordered reference N");
     puts("  !ref-strength [N]        Set or show reference strength (0-2)");
+    puts("  !ref-weight N V          Set reference N strength (0-2; -1 = global)");
     puts("  !cond-aug [N]            Set or show condition aug (0-1, default 0.999)");
     puts("  !show [on|off]           Toggle denoising previews");
     puts("  !zoom N                  Set terminal image zoom");
@@ -357,7 +358,7 @@ static void add_reference_image(h3_cli_state *state, char *argument) {
         return;
     }
     size_t index = state->params.reference_count++;
-    state->references[index] = (h3_reference){H3_REFERENCE_IMAGE, path, NULL, 0};
+    state->references[index] = (h3_reference){H3_REFERENCE_IMAGE, path, NULL, 0, 0.0f};
     h3_cache_clear(state->ctx);
     printf("Added reference %zu as <Picture %zu>: %s\n",
            index + 1, images + 1, path);
@@ -727,6 +728,35 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         } else fprintf(stderr, "h3: use !refs or !refs clear\n");
     } else if (!strcasecmp(command, "ref-remove"))
         remove_reference(state, argument);
+    else if (!strcasecmp(command, "ref-weight")) {
+        char *rest = skip_spaces(argument);
+        char *end = NULL;
+        long parsed = strtol(rest, &end, 10);
+        if (!*rest || end == rest || parsed < 1 ||
+            parsed > (long)state->params.reference_count) {
+            fprintf(stderr, "h3: !ref-weight needs index 1..%zu and a value\n",
+                    state->params.reference_count);
+        } else {
+            int number = (int)parsed;
+            char *value_text = skip_spaces(end);
+            if (!*value_text) {
+                printf("Reference %d weight: %.4g\n", number,
+                       state->references[number - 1].weight);
+            } else {
+                errno = 0;
+                double value = strtod(value_text, &end);
+                while (end && isspace((unsigned char)*end)) end++;
+                if (errno || !end || end == value_text || *end ||
+                    !isfinite(value) || value < -1.0 || value > 2.0) {
+                    fprintf(stderr, "h3: ref-weight must be -1 (global) or 0..2\n");
+                } else {
+                    state->references[number - 1].weight = (float)value;
+                    h3_cache_clear(state->ctx);
+                    printf("Reference %d weight = %.4g\n", number, value);
+                }
+            }
+        }
+    }
     else if (!strcasecmp(command, "ref-strength")) {
         argument = skip_spaces(argument);
         if (!*argument) {

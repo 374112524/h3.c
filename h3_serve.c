@@ -327,6 +327,19 @@ static const char *serve_params(const char *body, h3_params *params,
             reference->audio_path = NULL;
         }
     }
+    /* Optional per-reference weights, in the same order as the references
+     * appended above. Values outside [-1,2] are ignored (negative = global). */
+    if (*reference_count) {
+        char weight_key[64];
+        for (size_t index = 0; index < *reference_count; index++) {
+            double per_ref = 0;
+            snprintf(weight_key, sizeof(weight_key),
+                     "ref-weight-%zu", index + 1);
+            if (json_get_number(body, weight_key, &per_ref) &&
+                per_ref >= -1.0 && per_ref <= 2.0)
+                references[index].weight = (float)per_ref;
+        }
+    }
     return NULL;
 }
 

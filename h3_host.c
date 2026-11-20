@@ -292,8 +292,9 @@ static int h3_reserve_segment(h3_layout_builder *builder) {
     return 1;
 }
 
-static int h3_emit(h3_layout_builder *builder, h3_segment_kind kind,
-                   const h3_position *positions, size_t count) {
+static int h3_emit_ref(h3_layout_builder *builder, h3_segment_kind kind,
+                       const h3_position *positions, size_t count,
+                       size_t ref_index) {
     h3_layout *layout = builder->layout;
     if (!h3_reserve_positions(builder, count) || !h3_reserve_segment(builder)) {
         return 0;
@@ -302,8 +303,13 @@ static int h3_emit(h3_layout_builder *builder, h3_segment_kind kind,
     if (count) memcpy(layout->positions + start, positions, count * sizeof(*positions));
     layout->seq_len += count;
     layout->segments[layout->segment_count++] =
-        (h3_segment){start, layout->seq_len, kind};
+        (h3_segment){start, layout->seq_len, kind, ref_index};
     return 1;
+}
+
+static int h3_emit(h3_layout_builder *builder, h3_segment_kind kind,
+                   const h3_position *positions, size_t count) {
+    return h3_emit_ref(builder, kind, positions, count, SIZE_MAX);
 }
 
 static int h3_frame_grid(int latent_h, int latent_w, h3_position **positions,
@@ -449,7 +455,8 @@ int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
             if (!h3_frame_grid(reference->latent_h, reference->latent_w,
                                &ref_frame, &ref_rows, &ref_w, &ref_w_count)) goto oom;
             for (size_t row = 0; row < ref_rows; row++) ref_frame[row].t = cursor;
-            int ok = h3_emit(&builder, H3_SEG_REF_IMAGE, ref_frame, ref_rows);
+            int ok = h3_emit_ref(&builder, H3_SEG_REF_IMAGE, ref_frame,
+                                 ref_rows, index);
             free(ref_frame);
             free(ref_w);
             if (!ok) goto fail;
@@ -461,7 +468,8 @@ int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
                                                w_axis[0], w_axis[w_count - 1], &rows);
             if (!audio) goto oom;
             int ok = 1;
-            if (rows) ok = h3_emit(&builder, H3_SEG_REF_AUDIO, audio, rows);
+            if (rows) ok = h3_emit_ref(&builder, H3_SEG_REF_AUDIO, audio,
+                                       rows, index);
             free(audio);
             if (!ok) goto fail;
             layout->audio_cond_rows += rows;
@@ -483,7 +491,8 @@ int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
                     free(ref_w);
                     goto oom;
                 }
-                int ok = h3_emit(&builder, H3_SEG_REF_AUDIO, audio, audio_rows);
+                int ok = h3_emit_ref(&builder, H3_SEG_REF_AUDIO, audio,
+                                     audio_rows, index);
                 free(audio);
                 if (!ok) {
                     free(ref_frame);
@@ -498,7 +507,8 @@ int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
             free(ref_frame);
             free(ref_w);
             if (!video) goto oom;
-            int ok = h3_emit(&builder, H3_SEG_REF_IMAGE, video, video_rows);
+            int ok = h3_emit_ref(&builder, H3_SEG_REF_IMAGE, video,
+                                 video_rows, index);
             free(video);
             if (!ok) goto fail;
             layout->img_cond_rows += video_rows;
