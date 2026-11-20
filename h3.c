@@ -2315,14 +2315,16 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                         "video soundtrack %zu has no decoded video", index + 1);
                     goto cleanup;
                 }
+                /* The soundtrack's length is independent of the visual frame
+                 * count: h3_ffmpeg_read_video_f32 rounds the decoded frames
+                 * down to the 5-mod-17 crop lattice (48 -> 39), so deriving
+                 * the audio window from condition_frames rejects a genuine
+                 * 2-second clip (39*32000/24 = 52000 < 64000). Read the full
+                 * audio VAE window instead; h3_ffmpeg_read_audio_f32 still
+                 * enforces its own >=2s / <=15s limits on what it decodes. */
                 max_samples = (int)llround(
                     (double)condition_frames[visual] * 32000.0 / H3_FPS);
-                if (max_samples < 64000) {
-                    h3_set_error(ctx,
-                        "video soundtrack %zu requires at least 2 seconds; "
-                        "request at least 56 output frames", index + 1);
-                    goto cleanup;
-                }
+                if (max_samples < 64000) max_samples = 64000;
             }
             float *pcm = NULL;
             int samples = 0;
@@ -2330,6 +2332,21 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                     audio_path, max_samples, truncate, &pcm, &samples,
                     detail, sizeof(detail))) {
                 free(pcm);
+                if (truncate) {
+                    /* A video reference's soundtrack is optional. If it is
+                     * missing, shorter than the 2-second AudioVAE window, or
+                     * otherwise undecodable, drop just the audio and keep the
+                     * video reference. layout_references[index].audio_t and
+                     * presentations[index].has_audio were zero-initialized,
+                     * so no audio span is emitted -- the same path as
+                     * --ref-silent-video. Standalone --ref-audio (truncate=0)
+                     * is an explicit audio input and still fails loudly. */
+                    fprintf(stderr,
+                        "h3: warning: reference %zu soundtrack unusable (%s); "
+                        "keeping the video reference without audio\n",
+                        index + 1, detail);
+                    continue;
+                }
                 h3_set_error(ctx, "%s", detail);
                 goto cleanup;
             }
