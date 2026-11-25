@@ -437,7 +437,11 @@ Supported adapter names follow the released checkpoint layout:
 
 Common naming conventions are accepted: `lora_A`/`lora_B`, `lora_down`/
 `lora_up`, and the `transformer.`, `base_model.model.`, `diffusion_model.` and
-`model.` prefixes are stripped. Adapters that do not match the checkpoint
+`model.` prefixes are stripped. Diffusers names are normalized too:
+`transformer_blocks.N.attn.to_out.0` and
+`transformer_blocks.N.ff.net.{0.proj,2}` map to H3's `blocks.N.attn` /
+`blocks.N.mlp` scopes; the `ff.net.0.proj` B matrix is row-swapped into H3's
+`[scale, shift]` fc1 layout. Adapters that do not match the checkpoint
 shapes are reported and skipped instead of failing the run.
 
 ### 10. Apply a step-acceleration LoRA
@@ -467,6 +471,15 @@ h3: LoRA requests a 7 flow shift
 shift. An explicit `--steps N` keeps the requested step count instead of the
 checkpoint recommendation. The interactive session offers the same controls
 with `!lora-steps N` and `!lora-shift N`.
+
+**pi-H3 partial support.** Non-DWD pi-H3 2/4-step adapters can be run through
+`tools/h3render.py` recipes `pi-2step` / `pi-4step`; they use the pi-Flow knot
+grids and merge all 150 DiT LoRA adapters. The remaining 57 full tensors in
+those checkpoints (per-block AdaLN, final norm and output heads) are *not*
+applied: official pi-H3 uses an 8-dimensional time embedding, while the h3.c
+Singularity model uses 2688. Treat these recipes as a fast experimental
+schedule + LoRA subset, not a bit-for-bit pi-H3 port. DWD heads are not
+implemented.
 
 The merge itself is a single fused Metal pass that adds the low-rank update to
 the BF16 weight in place, so it costs one read and one write of the target

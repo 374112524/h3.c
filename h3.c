@@ -1788,9 +1788,11 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             return NULL;
         }
         fprintf(stderr,
-                "h3: LoRA %s: %zu adapters, alpha %.4g, scale %.4g\n",
+                "h3: LoRA %s: %zu adapters, alpha %.4g, scale %.4g, "
+                "%zu tensors skipped\n",
                 params->lora_path, h3_lora_adapter_count(lora),
-                h3_lora_alpha(lora), h3_lora_scale(lora));
+                h3_lora_alpha(lora), h3_lora_scale(lora),
+                h3_lora_skipped_count(lora));
         if (params->lora_steps > 0) {
             steps = params->lora_steps;
         } else if (params->lora_steps == 0) {
@@ -1859,10 +1861,17 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         has_knots = 1;
         fprintf(stderr, "h3: sampling %d steps on the knot grid %s\n",
                 steps, knots_env);
-        if (knot_grid[0] != 1000.0f && !params->init_latent) {
+        /* A grid below 1000 normally means a refinement pass that must start
+         * from a re-noised dump. Distilled few-step adapters are the other
+         * case: pi-H3 trains its first knot at max_raw_t (0.93 / 0.96), so the
+         * grid legitimately starts below pure noise on a fresh sample. Require
+         * an explicit opt-in so the refinement guard stays strict by default. */
+        if (knot_grid[0] != 1000.0f && !params->init_latent &&
+            !getenv("H3_KNOT_ALLOW_PARTIAL")) {
             h3_lora_free(lora);
             h3_set_error(ctx, "a knot grid starting below 1000 needs "
-                         "--init-latent to re-noise, got: %s", knots_env);
+                         "--init-latent to re-noise (or H3_KNOT_ALLOW_PARTIAL "
+                         "for distilled few-step adapters), got: %s", knots_env);
             return NULL;
         }
         if (knot_grid[steps] != 0.0f && !params->dump_latent) {

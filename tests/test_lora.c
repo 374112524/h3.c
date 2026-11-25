@@ -456,10 +456,57 @@ static void test_rank_alpha_fallback(h3_gpu *gpu) {
     remove(path);
 }
 
+/* pi-H3 uses Diffusers names: transformer_blocks.N and ff.net.*. Their
+ * projection names must normalize to the H3 scopes used by h3_lora_merge. */
+static void test_diffusers_names(void) {
+    const char *path = "/tmp/h3_test_lora_diffusers.safetensors";
+    static char names[6][128];
+    static float a[3][RANK * COLUMNS];
+    static float b[3][ROWS * RANK];
+    lora_fixture_tensor tensors[6];
+    static const char *roots[3] = {
+        "transformer_blocks.0.attn.to_out.0",
+        "transformer_blocks.0.ff.net.0.proj",
+        "transformer_blocks.0.ff.net.2"
+    };
+    for (int pair = 0; pair < 3; pair++) {
+        for (size_t index = 0; index < RANK * COLUMNS; index++)
+            a[pair][index] = (float)(int)(index % 5) * 0.25f;
+        for (size_t index = 0; index < ROWS * RANK; index++)
+            b[pair][index] = (float)(int)(index % 3) * 0.5f;
+        snprintf(names[pair * 2], sizeof(names[pair * 2]),
+                 "%s.lora_A.weight", roots[pair]);
+        snprintf(names[pair * 2 + 1], sizeof(names[pair * 2 + 1]),
+                 "%s.lora_B.weight", roots[pair]);
+        tensors[pair * 2].name = names[pair * 2];
+        tensors[pair * 2].rows = RANK;
+        tensors[pair * 2].columns = COLUMNS;
+        tensors[pair * 2].data = a[pair];
+        tensors[pair * 2 + 1].name = names[pair * 2 + 1];
+        tensors[pair * 2 + 1].rows = ROWS;
+        tensors[pair * 2 + 1].columns = RANK;
+        tensors[pair * 2 + 1].data = b[pair];
+    }
+    write_lora_multi(path, tensors, 6, 4.0f);
+
+    char error[512];
+    h3_lora *lora = h3_lora_load(path, 1.0f, error, sizeof(error));
+    if (!lora) fail(error);
+    require(h3_lora_adapter_count(lora) == 3,
+            "the Diffusers-name LoRA checkpoint has an unexpected count");
+    require(h3_lora_has_scope(lora, "blocks.0.attn"),
+            "transformer_blocks.0.attn did not normalize to blocks.0.attn");
+    require(h3_lora_has_scope(lora, "blocks.0.mlp"),
+            "transformer_blocks.0.ff did not normalize to blocks.0.mlp");
+    h3_lora_free(lora);
+    remove(path);
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
     if (!gpu) fail(error);
+    test_diffusers_names();
     test_fused_adapter(gpu);
     test_split_adapter(gpu);
     test_refiner_capacity(gpu);

@@ -66,6 +66,15 @@ FLEX_FUSED_LORAS = {
         "~/models/h3-loras/open_regenerate_2k/"
         "pika_flex_plus_regenerate_r16.safetensors"),
 }
+# pi-H3（Lakonik/ComfyUI-piFlow）2/4 步蒸馏适配器，非 DWD 版。
+# DWD 版在最后一步直出像素、跳过 VAE 解码器，需要 h3.c 没有的 pixel head，
+# 本档只接非 DWD 版（仍走正常 VAE 解码）。FL2VA only（pi-H3 只有 FL2VA 模型）。
+# 权重需自行下载到该目录，见 outputs/... 的说明；文件缺失时 resolve() 会报错。
+PI_LORA_DIR = os.path.expanduser("~/models/h3-loras/pi_h3")
+PI_LORAS = {
+    2: os.path.join(PI_LORA_DIR, "pi_h3_2step_adapter.safetensors"),
+    4: os.path.join(PI_LORA_DIR, "pi_h3_4step_adapter.safetensors"),
+}
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 FFPROBE = "/opt/homebrew/bin/ffprobe"
 
@@ -107,6 +116,14 @@ PROFILES = {
     # 二采尾：2 步只跑尾部网格 500,125,0，确定性 euler，shift 沿用 12。
     ("ref2va", 2): dict(shift=12.0, audio_shift=3.0, sampler="euler", knots="500,125,0"),
     ("fl2va",  2): dict(shift=12.0, audio_shift=3.0, sampler="euler", knots="500,125,0"),
+    # pi-H3 蒸馏适配器（FL2VA）。调度来自 pi-Flow：raw_t = linspace(max_raw_t,
+    # (max_raw_t-min_raw_t)*0.6/(steps-1+0.6), steps)，max_raw_t 2步=0.93 /
+    # 4步=0.96；pi-Flow 的 warp_t(raw) 与 h3.c 的 shift 公式同构，故 raw_t*1000
+    # 就是 knot。shift 12/3、sampler euler 取自 pi-H3 工作流 ModelSamplingMiniMaxH3。
+    ("fl2va-pi", 2): dict(shift=12.0, audio_shift=3.0, sampler="euler",
+                          knots="930,348.75,0"),
+    ("fl2va-pi", 4): dict(shift=12.0, audio_shift=3.0, sampler="euler",
+                          knots="960,693.333,426.667,160,0"),
     # Flex 是 post-trained 六步模型，必须在它自己的格子上采样：
     # 通用六步 Euler 同步步数**不等价**（旧建议"不要带 knots"已作废，那是把他们的格
     # 子跑在没人训练过的确定性 Euler 上得出的）。
@@ -143,6 +160,19 @@ RECIPES = {
     # TR＋稀疏混合；不 lift、不尾档。
     "turbo4-mix":      dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=True,
                            tok="full", tr_steps="2:4", sparse_start=2),
+    # pi-H3（Lakonik/ComfyUI-piFlow）蒸馏适配器，非 DWD 版，FL2VA only。
+    # 单趟全步：不 lift、不尾档、不 TR；pi-Flow 调度由 profile 的 knots 给出，
+    # shift 12/3 + euler 取自官方工作流。权重走 PI_LORAS 绝对路径。
+    # 注意：150 个 DiT LoRA 会全部合并；另外 57 个 full tensor（adaln/norm/
+    # output heads）因 pi-H3 的 8 维时间嵌入与 h3.c 底模型的 2688 维不兼容而未应用，
+    # 所以这是调度＋LoRA 子集的部分接入，不等价于官方 pi-H3。
+    # DWD 版（末步直出像素跳 VAE）需要 h3.c 没有的 pixel head，未接。
+    "pi-2step":        dict(steps=2, layers=50, int8_row_fc2=False, vae_bf16=True,
+                            tok=None, lora=PI_LORAS[2], profile=("fl2va-pi", 2),
+                            allow_partial_knots=True),
+    "pi-4step":        dict(steps=4, layers=50, int8_row_fc2=False, vae_bf16=True,
+                            tok=None, lora=PI_LORAS[4], profile=("fl2va-pi", 4),
+                            allow_partial_knots=True),
     # 超分路线与 --still 出图的默认档；配置与 film480 相同（六步、不压 token）。
     # 该路线不 lift、不尾档、不 --dump-latent；成片后另走 VTFrameProcessor HQ 4x。
     "film480-flex-sr": dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
@@ -200,12 +230,22 @@ def resolve(role, recipe):
     if role not in LORAS:
         _fail(f"role 只能是 {list(LORAS)}")
     steps = r["steps"]
-    if steps not in LORAS[role]:
-        _fail(f"{role} 没有 {steps} 步权重，可选 {sorted(LORAS[role])}")
-    fname = LORAS[role][steps]
-    if not os.path.exists(os.path.join(LORA_DIR, fname)):
-        _fail(f"权重不在盘上：{fname}（8step_hd 那对已于 2026-11-02 删除）")
-    prof = PROFILES.get((role, steps), {})
+    # recipe 可自带绝对路径 LoRA（pi-H3 等不在 pika 目录的适配器）：
+    # 跳过 LORAS 查表，直接校验该绝对路径存在。
+    lora_override = r.get("lora")
+    if isinstance(lora_override, str) and os.path.isabs(lora_override):
+        fname = lora_override
+        if not os.path.exists(fname):
+            _fail(f"权重不在盘上：{fname}（按 recipe 指定的绝对路径）")
+    else:
+        if steps not in LORAS[role]:
+            _fail(f"{role} 没有 {steps} 步权重，可选 {sorted(LORAS[role])}")
+        fname = LORAS[role][steps]
+        if not os.path.exists(os.path.join(LORA_DIR, fname)):
+            _fail(f"权重不在盘上：{fname}（8step_hd 那对已于 2026-11-02 删除）")
+    # pi-H3 用 role 后缀区分调度（fl2va-pi），recipe 显式给出 profile key。
+    prof_key = r.get("profile", (role, steps))
+    prof = PROFILES.get(prof_key, {})
     shift = r.get("force_shift", prof.get("shift", 12.0))
     audio = r.get("force_audio_shift", prof.get("audio_shift", 3.0))
     return r, fname, shift, audio, prof
@@ -277,10 +317,12 @@ def build(prompt, frames, seed, role, out, recipe=None,
               + ("；要更大用 oversize=True（或 still=True）" if limit == MAX_PIXELS
                  else "（4x768p 已是硬上限）"))
     r, fname, r_shift, r_audio, prof = resolve(role, recipe)
-    # recipe 显式指定 LoRA 来源：只有二采尾的 flex 融合件（绝对路径，
-    # os.path.join 原样保留）；其余档一律走 LORAS[role][steps] 官方映射。
+    # recipe 显式指定 LoRA 来源：flex 融合件与 pi-H3 适配器都不在 pika 目录
+    # （绝对路径，os.path.join 原样保留）；其余档走 LORAS[role][steps] 映射。
     if r.get("lora") == "flex_fused":
         fname = FLEX_FUSED_LORAS[role]
+    elif isinstance(r.get("lora"), str) and os.path.isabs(r["lora"]):
+        fname = r["lora"]
     # 调用方可以覆盖，但默认来自 (路由, 步数) 的官方 profile
     use_shift = shift if shift is not None else r_shift
     use_sampler = sampler if sampler is not None else prof.get("sampler")
@@ -368,8 +410,21 @@ def build(prompt, frames, seed, role, out, recipe=None,
         env["H3_TOKEN_REDUCTION_STEPS"] = r["tr_steps"]
     else:
         env.pop("H3_TOKEN_REDUCTION_STEPS", None)
+    if r.get("allow_partial_knots"):
+        # pi-H3 的 pi-Flow 网格从 max_raw_t (930/960) 起步，不是纯噪声 1000；
+        # 显式豁免 h3.c 的「<1000 需 --init-latent」续接守卫。
+        env["H3_KNOT_ALLOW_PARTIAL"] = "1"
+    else:
+        env.pop("H3_KNOT_ALLOW_PARTIAL", None)
+    # Default the read-only derived-state cache to INT8_CACHE. This mirrors the
+    # user's .zshrc but also applies to non-interactive callers (the agent shell
+    # does not source .zshrc, so it used to miss every time). H3_INT8_CACHE=<dir>
+    # only reads; the engine writes only with H3_INT8_CACHE_WRITE=1, which we
+    # strip unless the caller explicitly opts in via H3_ALLOW_INT8_CACHE.
+    # Set H3_INT8_CACHE="" in the caller's env to disable the default.
+    if "H3_INT8_CACHE" not in env:
+        env["H3_INT8_CACHE"] = INT8_CACHE
     if not env.get("H3_ALLOW_INT8_CACHE"):
-        env.pop("H3_INT8_CACHE", None)
         env.pop("H3_INT8_CACHE_WRITE", None)
     return cmd, env
 

@@ -38,6 +38,9 @@ typedef struct {
     float *b;
     int have_a;
     int have_b;
+    /* Diffusers ff.net.0.proj stores SwiGLU [shift, scale]; H3's fused fc1
+     * stores [scale, shift]. The B matrix must be row-swapped on load. */
+    int swap_fc1;
 } h3_lora_adapter;
 
 struct h3_lora {
@@ -196,6 +199,17 @@ static void strip_prefix(char *module) {
         "base_model.model.", "diffusion_model.", "transformer.",
         "base_model.", "lora_unet.", "unet.", "model."
     };
+    /* Diffusers calls the stack "transformer_blocks.N"; H3 weights call it
+     * "blocks.N". Keep the block family instead of deleting the whole prefix. */
+    static const char diffusers_blocks[] = "transformer_blocks.";
+    static const char h3_blocks[] = "blocks.";
+    if (!strncmp(module, diffusers_blocks, sizeof(diffusers_blocks) - 1)) {
+        memmove(module + sizeof(h3_blocks) - 1,
+                module + sizeof(diffusers_blocks) - 1,
+                strlen(module + sizeof(diffusers_blocks) - 1) + 1);
+        memcpy(module, h3_blocks, sizeof(h3_blocks) - 1);
+        return;
+    }
     for (size_t index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]);
          index++) {
         size_t length = strlen(prefixes[index]);
@@ -267,7 +281,9 @@ static int lora_module_kind(const char *module, h3_lora_module *kind,
     if (token_is(last, "proj") && previous && token_is(previous, "0")) {
         *kind = H3_LORA_MODULE_FC1;
         *slot = H3_LORA_SLOT_FULL;
-        *consumed = 2;
+        /* blocks.N.ff.net.0.proj -> scope blocks.N.mlp (all three trailing
+         * components belong to the projection), not blocks.N.ff.net. */
+        *consumed = count >= 3 && token_is(tokens[count - 3], "net") ? 3 : 2;
         return 1;
     }
     if (token_is(last, "2") && previous && token_is(previous, "net")) {
@@ -299,16 +315,27 @@ static int lora_module_kind(const char *module, h3_lora_module *kind,
 
 /* Normalize the family component of a scope so that "attention" and "attn"
  * or "feed_forward" and "mlp" describe the same block. */
+static void replace_last_token(char *token, const char *replacement) {
+    size_t old_length = strlen(token);
+    size_t new_length = strlen(replacement);
+    if (new_length > old_length) {
+        /* The caller's scope buffer has H3_LORA_PATH_MAX bytes; this helper
+         * only touches the final token, so growing by a few bytes is safe. */
+        memmove(token + new_length, token + old_length, 1);
+    }
+    memcpy(token, replacement, new_length);
+    token[new_length] = '\0';
+}
+
 static void normalize_scope(char *scope) {
     char *last = strrchr(scope, '.');
     if (!last) return;
     char *token = last + 1;
-    if (token_is(token, "attention") || token_is(token, "self_attn") ||
-        token_is(token, "attn")) {
-        snprintf(token, strlen(token) + 1, "attn");
+    if (token_is(token, "attention") || token_is(token, "self_attn")) {
+        replace_last_token(token, "attn");
     } else if (token_is(token, "feed_forward") || token_is(token, "ff") ||
-               token_is(token, "ffn") || token_is(token, "mlp")) {
-        snprintf(token, strlen(token) + 1, "mlp");
+               token_is(token, "ffn")) {
+        replace_last_token(token, "mlp");
     }
 }
 
@@ -331,6 +358,18 @@ static h3_lora_adapter *lora_find_adapter(h3_lora *lora, const char *scope,
     adapter->module_kind = kind;
     adapter->slot = slot;
     return adapter;
+}
+
+static void swap_fc1_rows(float *values, uint32_t rows, uint32_t columns) {
+    if (!values || rows < 2 || (rows & 1u) || !columns) return;
+    uint32_t half = rows / 2;
+    size_t half_bytes = (size_t)half * columns * sizeof(*values);
+    float *temporary = malloc(half_bytes);
+    if (!temporary) return;
+    memcpy(temporary, values, half_bytes);
+    memmove(values, values + half * columns, half_bytes);
+    memcpy(values + half * columns, temporary, half_bytes);
+    free(temporary);
 }
 
 static int lora_read_matrix(const h3_st_header *header,
@@ -510,6 +549,9 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             lora->skipped++;
             continue;
         }
+        if (kind == H3_LORA_MODULE_FC1 && slot == H3_LORA_SLOT_FULL &&
+            strstr(module, ".ff.net.0.proj"))
+            adapter->swap_fc1 = 1;
         if (is_a) {
             /* The down matrix is [rank, input channels]. */
             free(adapter->a);
@@ -519,6 +561,7 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             adapter->have_a = 1;
         } else {
             /* The up matrix is [output rows, rank]. */
+            if (adapter->swap_fc1) swap_fc1_rows(values, rows, columns);
             free(adapter->b);
             adapter->b = values;
             adapter->rows = rows;
@@ -545,6 +588,20 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
         usable++;
     }
     lora->usable_count = usable;
+    if (getenv("H3_LORA_DEBUG_SCOPES")) {
+        size_t shown = 0;
+        for (size_t index = 0; index < lora->adapter_count &&
+                               shown < 12; index++) {
+            h3_lora_adapter *adapter = &lora->adapters[index];
+            if (!adapter->have_a || !adapter->have_b) continue;
+            fprintf(stderr, "h3: LoRA scope %s module %d slot %d "
+                            "rank %u rows %u cols %u\n",
+                    adapter->scope, (int)adapter->module_kind,
+                    (int)adapter->slot, adapter->rank, adapter->rows,
+                    adapter->columns);
+            shown++;
+        }
+    }
     if (!usable) {
         fail(error, error_size,
              "%s: no usable H3 DiT LoRA adapters were found", path);
