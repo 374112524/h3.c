@@ -657,9 +657,14 @@ static int run_block(vae_context *vae, int index, char *error,
         OP(h3_gpu_video_qkv_rope_bf16(vae->gpu, vae->query, vae->key,
             vae->value, vae->qkv, vae->rope_cos, vae->rope_sin, rows, HEADS,
             HEAD_DIM, ROPE_HALF, 1e-5f), "video VAE QK norm/RoPE");
-        OP(h3_gpu_sdpa_bf16(vae->gpu, vae->heads, vae->query, vae->key,
-            vae->value, rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-           "video VAE attention");
+        if (getenv("H3_VAE_HEAD_MAJOR_QKV"))
+            OP(h3_gpu_sdpa_bf16_head_major_inputs(vae->gpu, vae->heads,
+                vae->query, vae->key, vae->value, rows, HEADS, HEAD_DIM,
+                1.0f / sqrtf((float)HEAD_DIM)), "video VAE head-major attention");
+        else
+            OP(h3_gpu_sdpa_bf16(vae->gpu, vae->heads, vae->query, vae->key,
+                vae->value, rows, HEADS, HEAD_DIM,
+                1.0f / sqrtf((float)HEAD_DIM)), "video VAE attention");
         OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->heads,
             weight->out_w, weight->out_b, rows, INNER, HIDDEN),
            "video VAE attention output");

@@ -119,6 +119,15 @@ h3_dit_bench: tests/bench_dit.o $(LIB_OBJ)
 h3_dit_bench_864: tests/bench_dit_864.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
+h3_dit_bench_56: tests/bench_dit_56.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+tests/bench_dit_56.o: tests/bench_dit.c
+	$(CC) $(CFLAGS) -I. -DH3_BENCH_TEXT_ROWS=76 \
+		-DH3_BENCH_LATENT_T=17 -DH3_BENCH_LATENT_H=48 \
+		-DH3_BENCH_LATENT_W=84 -DH3_BENCH_AUDIO_T=93 \
+		-DH3_BENCH_FRAME_COUNT=56 -c $< -o $@
+
 tests/bench_dit_864.o: tests/bench_dit.c
 	$(CC) $(CFLAGS) -I. -DH3_BENCH_LATENT_H=30 \
 		-DH3_BENCH_LATENT_W=54 -c $< -o $@

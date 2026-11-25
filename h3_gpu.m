@@ -454,6 +454,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_rms_norm_f32",
             @"h3_scale_add_f32", @"h3_layer_norm_f32",
             @"h3_video_qkv_rope_f32", @"h3_video_qkv_rope_bf16",
+            @"h3_video_qkv_rope_bf16_coop64",
             @"h3_scale_add_bf16", @"h3_scale_value_rows_bf16",
             @"h3_adaln_f32", @"h3_gate_f32", @"h3_qkv_rope_f32",
             @"h3_swiglu_f32", @"h3_linear_bf16", @"h3_silu_bf16",
@@ -2147,7 +2148,38 @@ int h3_gpu_video_qkv_rope_bf16(h3_gpu *opaque, h3_gpu_tensor *query,
         !h3_gpu_require_bf16(gpu, key, count, @"video key") ||
         !h3_gpu_require_bf16(gpu, value, count, @"video value") ||
         rope_half * 2 > head_dim) return 0;
-    qkv_args args = {sequence, heads, head_dim, rope_half, 0, epsilon};
+    qkv_args args = {sequence, heads, head_dim, rope_half,
+                     getenv("H3_VAE_HEAD_MAJOR_QKV") != NULL, epsilon};
+    if (head_dim == 64 && !(heads % 4) &&
+        !getenv("H3_DISABLE_COOP_VIDEO_QKV")) {
+        if (!h3_gpu_require_command(gpu)) return 0;
+        id<MTLComputePipelineState> pipeline =
+            h3_gpu_pipeline(gpu, @"h3_video_qkv_rope_bf16_coop64");
+        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) {
+            h3_gpu_set_error(gpu,
+                @"cooperative video QKV/RoPE needs a 128-thread threadgroup");
+            return 0;
+        }
+        @autoreleasepool {
+            id<MTLComputeCommandEncoder> encoder =
+                [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:TENSOR(qkv).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(rope_cos).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(rope_sin).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:5];
+            [encoder setBytes:&args length:sizeof(args) atIndex:6];
+            [encoder dispatchThreadgroups:MTLSizeMake(heads / 4, sequence, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder endEncoding];
+        }
+        h3_gpu_stats stats = gpu.stats;
+        stats.direct_dispatches++;
+        gpu.stats = stats;
+        return 1;
+    }
     return h3_gpu_dispatch_3d(gpu, @"h3_video_qkv_rope_bf16",
         MTLSizeMake(head_dim, heads, sequence),
         ^(id<MTLComputeCommandEncoder> encoder) {

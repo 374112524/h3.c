@@ -623,6 +623,94 @@ kernel void h3_video_qkv_rope_bf16(
     value[output_index] = qkv[base + args.head_dim * 2 + dimension];
 }
 
+/* VAE uses head_dim=64. One SIMD group per head caches Q/K once and lane zero
+ * keeps the original scalar FMA order, replacing 64 redundant RMS reductions. */
+kernel void h3_video_qkv_rope_bf16_coop64(
+                            device const ushort *qkv [[buffer(0)]],
+                            device const ushort *rope_cos [[buffer(1)]],
+                            device const ushort *rope_sin [[buffer(2)]],
+                            device ushort *query [[buffer(3)]],
+                            device ushort *key [[buffer(4)]],
+                            device ushort *value [[buffer(5)]],
+                            constant qkv_args &args [[buffer(6)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint WIDTH = 64;
+    constexpr uint HEADS_PER_GROUP = 4;
+    uint head = group.x * HEADS_PER_GROUP + simdgroup;
+    uint row = group.y;
+    if (head >= args.heads || row >= args.sequence) return;
+    uint inner = args.heads * args.head_dim;
+    uint row_base = row * inner * 3;
+    uint q_base = row_base + head * args.head_dim * 3;
+    uint k_base = q_base + args.head_dim;
+    uint v_base = k_base + args.head_dim;
+
+    threadgroup ushort q_values[HEADS_PER_GROUP * WIDTH];
+    threadgroup ushort k_values[HEADS_PER_GROUP * WIDTH];
+    uint cache_base = simdgroup * WIDTH;
+    for (uint dimension = lane; dimension < WIDTH; dimension += 32) {
+        q_values[cache_base + dimension] = qkv[q_base + dimension];
+        k_values[cache_base + dimension] = qkv[k_base + dimension];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float q_inverse[HEADS_PER_GROUP];
+    threadgroup float k_inverse[HEADS_PER_GROUP];
+    if (lane == 0) {
+        float q_sum = 0.0f, k_sum = 0.0f;
+        for (uint dimension = 0; dimension < WIDTH; dimension++) {
+            float q = h3_bf16_to_f32(q_values[cache_base + dimension]);
+            float k = h3_bf16_to_f32(k_values[cache_base + dimension]);
+            q_sum = fma(q, q, q_sum);
+            k_sum = fma(k, k, k_sum);
+        }
+        q_inverse[simdgroup] =
+            rsqrt(q_sum / float(args.head_dim) + args.epsilon);
+        k_inverse[simdgroup] =
+            rsqrt(k_sum / float(args.head_dim) + args.epsilon);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint dimension = lane; dimension < WIDTH; dimension += 32) {
+        float q0 = h3_bf16_to_f32(q_values[cache_base + dimension]) *
+                   q_inverse[simdgroup];
+        float k0 = h3_bf16_to_f32(k_values[cache_base + dimension]) *
+                   k_inverse[simdgroup];
+        if (dimension < args.rope_half) {
+            uint pair = dimension + args.rope_half;
+            float q1 = h3_bf16_to_f32(q_values[cache_base + pair]) *
+                       q_inverse[simdgroup];
+            float k1 = h3_bf16_to_f32(k_values[cache_base + pair]) *
+                       k_inverse[simdgroup];
+            float c = h3_bf16_to_f32(
+                rope_cos[row * args.rope_half + dimension]);
+            float s = h3_bf16_to_f32(
+                rope_sin[row * args.rope_half + dimension]);
+            q0 = q0 * c - q1 * s;
+            k0 = k0 * c - k1 * s;
+        } else if (dimension < args.rope_half * 2) {
+            uint pair = dimension - args.rope_half;
+            float q1 = h3_bf16_to_f32(q_values[cache_base + pair]) *
+                       q_inverse[simdgroup];
+            float k1 = h3_bf16_to_f32(k_values[cache_base + pair]) *
+                       k_inverse[simdgroup];
+            float c = h3_bf16_to_f32(
+                rope_cos[row * args.rope_half + pair]);
+            float s = h3_bf16_to_f32(
+                rope_sin[row * args.rope_half + pair]);
+            q0 = q0 * c + q1 * s;
+            k0 = k0 * c + k1 * s;
+        }
+        uint output_index = args.grouped
+            ? (head * args.sequence + row) * args.head_dim + dimension
+            : (row * args.heads + head) * args.head_dim + dimension;
+        query[output_index] = h3_f32_to_bf16(q0);
+        key[output_index] = h3_f32_to_bf16(k0);
+        value[output_index] = qkv[v_base + dimension];
+    }
+}
+
 struct adaln_args {
     uint rows;
     uint width;

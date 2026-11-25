@@ -8,22 +8,34 @@
 #include <string.h>
 #include <time.h>
 
+#ifndef H3_BENCH_TEXT_ROWS
+#define H3_BENCH_TEXT_ROWS 6
+#endif
+#ifndef H3_BENCH_LATENT_T
+#define H3_BENCH_LATENT_T 7
+#endif
 #ifndef H3_BENCH_LATENT_H
 #define H3_BENCH_LATENT_H 32
 #endif
 #ifndef H3_BENCH_LATENT_W
 #define H3_BENCH_LATENT_W 32
 #endif
+#ifndef H3_BENCH_AUDIO_T
+#define H3_BENCH_AUDIO_T 37
+#endif
+#ifndef H3_BENCH_FRAME_COUNT
+#define H3_BENCH_FRAME_COUNT 22
+#endif
 
 enum {
-    TEXT_ROWS = 6,
+    TEXT_ROWS = H3_BENCH_TEXT_ROWS,
     TEXT_WIDTH = 5120,
-    LATENT_T = 7,
+    LATENT_T = H3_BENCH_LATENT_T,
     LATENT_H = H3_BENCH_LATENT_H,
     LATENT_W = H3_BENCH_LATENT_W,
     CANVAS_H = LATENT_H * 16,
     CANVAS_W = LATENT_W * 16,
-    AUDIO_T = 37,
+    AUDIO_T = H3_BENCH_AUDIO_T,
     VIDEO_ELEMENTS = 24 * LATENT_T * LATENT_H * LATENT_W,
     AUDIO_ELEMENTS = 32 * 2 * AUDIO_T
 };
@@ -47,6 +59,24 @@ static uint64_t hash_bytes(const void *data, size_t bytes) {
         hash *= UINT64_C(1099511628211);
     }
     return hash;
+}
+
+static void dump_recurrence_latent(const char *kind, size_t run,
+                                   const float *video, const float *audio) {
+    const char *prefix = getenv("H3_BENCH_LATENT_OUT");
+    if (!prefix || !*prefix) return;
+    char path[1200];
+    if (snprintf(path, sizeof(path), "%s.%s.%zu.bin", prefix, kind, run) >=
+        (int)sizeof(path)) die("recurrence dump path is too long");
+    FILE *stream = fopen(path, "wb");
+    if (!stream) die("cannot open recurrence latent dump");
+    size_t video_bytes = VIDEO_ELEMENTS * sizeof(*video);
+    size_t audio_bytes = AUDIO_ELEMENTS * sizeof(*audio);
+    if (fwrite(video, 1, video_bytes, stream) != video_bytes ||
+        fwrite(audio, 1, audio_bytes, stream) != audio_bytes ||
+        fclose(stream) != 0)
+        die("cannot write recurrence latent dump");
+    printf("RECURRENCE_DUMP %s\n", path);
 }
 
 static uint16_t *load_text(const char *path) {
@@ -182,6 +212,113 @@ static void run_graph_data_ab(h3_dit *dit, float *video, float *audio,
                (baseline_seconds * cached_count));
     free(video_reference);
     free(audio_reference);
+}
+
+static void run_recurrence_ab(h3_dit *dit, float *video, float *audio,
+                             float *video_velocity, float *audio_velocity) {
+    static const int cache_pattern[] = {0, 1, 0, 1};
+    static const int cache_pattern_once[] = {1};
+    int once = getenv("H3_BENCH_RECURRENCE_ONCE") != NULL;
+    const int *pattern = once ? cache_pattern_once : cache_pattern;
+    size_t pattern_count = once ? 1 :
+        sizeof(cache_pattern) / sizeof(*cache_pattern);
+    float *reference_video = malloc(VIDEO_ELEMENTS * sizeof(*reference_video));
+    float *reference_audio = malloc(AUDIO_ELEMENTS * sizeof(*reference_audio));
+    if (!reference_video || !reference_audio)
+        die("out of memory allocating recurrence references");
+    for (size_t run = 0; run < pattern_count; run++) {
+        char error[512];
+        if (pattern[run]) unsetenv("H3_DISABLE_GRAPH_DATA_CACHE");
+        else setenv("H3_DISABLE_GRAPH_DATA_CACHE", "1", 1);
+        double start = seconds();
+        if (!h3_dit_forward(dit, 6, video, audio, video_velocity, audio_velocity,
+                            error, sizeof(error))) die(error);
+        double elapsed = seconds() - start;
+        uint64_t video_hash = hash_bytes(video_velocity,
+            VIDEO_ELEMENTS * sizeof(*video_velocity));
+        uint64_t audio_hash = hash_bytes(audio_velocity,
+            AUDIO_ELEMENTS * sizeof(*audio_velocity));
+        dump_recurrence_latent("forward", run, video_velocity, audio_velocity);
+        double video_max = 0.0, audio_max = 0.0;
+        if (!run) {
+            memcpy(reference_video, video_velocity,
+                   VIDEO_ELEMENTS * sizeof(*reference_video));
+            memcpy(reference_audio, audio_velocity,
+                   AUDIO_ELEMENTS * sizeof(*reference_audio));
+        } else {
+            for (size_t index = 0; index < VIDEO_ELEMENTS; index++) {
+                double delta = fabs((double)video_velocity[index] -
+                                    reference_video[index]);
+                if (delta > video_max) video_max = delta;
+            }
+            for (size_t index = 0; index < AUDIO_ELEMENTS; index++) {
+                double delta = fabs((double)audio_velocity[index] -
+                                    reference_audio[index]);
+                if (delta > audio_max) audio_max = delta;
+            }
+        }
+        printf("RECURRENCE run %zu cache %d %.3fs video %016llx "
+               "audio %016llx video_max %.9g audio_max %.9g\n",
+               run, pattern[run], elapsed,
+               (unsigned long long)video_hash, (unsigned long long)audio_hash,
+               video_max, audio_max);
+    }
+    unsetenv("H3_DISABLE_GRAPH_DATA_CACHE");
+    free(reference_video);
+    free(reference_audio);
+}
+
+static void run_denoise_recurrence_ab(h3_dit *dit, float *video, float *audio) {
+    static const int cache_pattern[] = {0, 1};
+    static const int cache_pattern_once[] = {1};
+    int once = getenv("H3_BENCH_RECURRENCE_ONCE") != NULL;
+    const int *pattern = once ? cache_pattern_once : cache_pattern;
+    size_t pattern_count = once ? 1 :
+        sizeof(cache_pattern) / sizeof(*cache_pattern);
+    float *initial_video = malloc(VIDEO_ELEMENTS * sizeof(*initial_video));
+    float *initial_audio = malloc(AUDIO_ELEMENTS * sizeof(*initial_audio));
+    float *reference_video = malloc(VIDEO_ELEMENTS * sizeof(*reference_video));
+    float *reference_audio = malloc(AUDIO_ELEMENTS * sizeof(*reference_audio));
+    if (!initial_video || !initial_audio || !reference_video || !reference_audio)
+        die("out of memory allocating denoise recurrence state");
+    memcpy(initial_video, video, VIDEO_ELEMENTS * sizeof(*initial_video));
+    memcpy(initial_audio, audio, AUDIO_ELEMENTS * sizeof(*initial_audio));
+    for (size_t run = 0; run < pattern_count; run++) {
+        char error[512];
+        memcpy(video, initial_video, VIDEO_ELEMENTS * sizeof(*video));
+        memcpy(audio, initial_audio, AUDIO_ELEMENTS * sizeof(*audio));
+        if (pattern[run]) unsetenv("H3_DISABLE_GRAPH_DATA_CACHE");
+        else setenv("H3_DISABLE_GRAPH_DATA_CACHE", "1", 1);
+        double start = seconds();
+        if (!h3_dit_denoise_euler(dit, video, audio, 1, NULL, NULL,
+                                  error, sizeof(error))) die(error);
+        double elapsed = seconds() - start;
+        uint64_t video_hash = hash_bytes(video, VIDEO_ELEMENTS * sizeof(*video));
+        uint64_t audio_hash = hash_bytes(audio, AUDIO_ELEMENTS * sizeof(*audio));
+        dump_recurrence_latent("denoise", run, video, audio);
+        double video_max = 0.0, audio_max = 0.0;
+        if (!run) {
+            memcpy(reference_video, video, VIDEO_ELEMENTS * sizeof(*reference_video));
+            memcpy(reference_audio, audio, AUDIO_ELEMENTS * sizeof(*reference_audio));
+        } else {
+            for (size_t index = 0; index < VIDEO_ELEMENTS; index++) {
+                double delta = fabs((double)video[index] - reference_video[index]);
+                if (delta > video_max) video_max = delta;
+            }
+            for (size_t index = 0; index < AUDIO_ELEMENTS; index++) {
+                double delta = fabs((double)audio[index] - reference_audio[index]);
+                if (delta > audio_max) audio_max = delta;
+            }
+        }
+        printf("DENOISE_RECURRENCE run %zu cache %d %.3fs video %016llx "
+               "audio %016llx video_max %.9g audio_max %.9g\n",
+               run, pattern[run], elapsed,
+               (unsigned long long)video_hash, (unsigned long long)audio_hash,
+               video_max, audio_max);
+    }
+    unsetenv("H3_DISABLE_GRAPH_DATA_CACHE");
+    free(initial_video); free(initial_audio);
+    free(reference_video); free(reference_audio);
 }
 
 static void run_mps_command_ab(h3_dit *dit, float *video, float *audio,
@@ -1521,10 +1658,29 @@ int main(int argc, char **argv) {
     float *audio_velocity = malloc(AUDIO_ELEMENTS * sizeof(*audio_velocity));
     if (!video || !audio || !video_velocity || !audio_velocity)
         die("out of memory allocating benchmark latents");
-    for (size_t index = 0; index < VIDEO_ELEMENTS; index++)
-        video[index] = (float)((int)(index % 257) - 128) / 128.0f;
-    for (size_t index = 0; index < AUDIO_ELEMENTS; index++)
-        audio[index] = (float)((int)(index % 127) - 63) / 64.0f;
+    int recurrence_ab = getenv("H3_BENCH_RECURRENCE_AB") != NULL;
+    int denoise_recurrence_ab =
+        getenv("H3_BENCH_DENOISE_RECURRENCE_AB") != NULL;
+    uint64_t recurrence_seed = UINT64_C(4242);
+    if (recurrence_ab || denoise_recurrence_ab) {
+        const char *seed_text = getenv("H3_BENCH_SEED");
+        if (seed_text && *seed_text)
+            recurrence_seed = strtoull(seed_text, NULL, 10);
+        h3_rng video_rng, audio_rng;
+        h3_rng_seed(&video_rng, recurrence_seed);
+        h3_rng_seed(&audio_rng, recurrence_seed);
+        h3_rng_fill_normal(&video_rng, video, VIDEO_ELEMENTS);
+        h3_rng_fill_normal(&audio_rng, audio, AUDIO_ELEMENTS);
+        fprintf(stderr, "BENCH_SHAPE text=%d frames=%d video=[24,%d,%d,%d] "
+                "audio=[32,2,%d] seed=%llu\n", TEXT_ROWS,
+                H3_BENCH_FRAME_COUNT, LATENT_T, LATENT_H, LATENT_W, AUDIO_T,
+                (unsigned long long)recurrence_seed);
+    } else {
+        for (size_t index = 0; index < VIDEO_ELEMENTS; index++)
+            video[index] = (float)((int)(index % 257) - 128) / 128.0f;
+        for (size_t index = 0; index < AUDIO_ELEMENTS; index++)
+            audio[index] = (float)((int)(index % 127) - 63) / 64.0f;
+    }
 
     h3_text_embedding text = {
         .tokens = TEXT_ROWS,
@@ -1539,7 +1695,8 @@ int main(int argc, char **argv) {
         {H3_LAYOUT_REF_AUDIO, 0, 0, 0, 24}
     };
     h3_layout_spec spec = {TEXT_ROWS, LATENT_T, LATENT_H, LATENT_W, AUDIO_T,
-                           22, NULL, 0, ref_layout ? references : NULL,
+                           H3_BENCH_FRAME_COUNT, NULL, 0,
+                           ref_layout ? references : NULL,
                            ref_layout ? sizeof(references) / sizeof(*references)
                                       : 0};
     h3_layout layout;
@@ -1607,6 +1764,15 @@ int main(int argc, char **argv) {
             die("H3_BENCH_REUSE must be in [1, 3]");
         reuse_interval = (int)parsed;
     }
+    h3_lora *lora = NULL;
+    const char *lora_path = getenv("H3_BENCH_LORA");
+    if (lora_path && *lora_path) {
+        const char *scale_text = getenv("H3_BENCH_LORA_SCALE");
+        float lora_scale = scale_text && *scale_text ?
+            strtof(scale_text, NULL) : 1.0f;
+        lora = h3_lora_load(lora_path, lora_scale, error, sizeof(error));
+        if (!lora) die(error);
+    }
     double load_start = seconds();
     if (final_slice_ab) {
         setenv("H3_DISABLE_FUSED_FINAL_HEAD", "1", 1);
@@ -1635,7 +1801,7 @@ int main(int argc, char **argv) {
         if (!video_condition || !audio_condition)
             die("out of memory allocating reference conditions");
         dit = h3_dit_load_conditioned(
-            weights, "h3_shaders.metal", &text, &layout, &sigmas, NULL,
+            weights, "h3_shaders.metal", &text, &layout, &sigmas, lora,
             active_blocks, 1, enable_token_reduction, ssd_streaming, 1.0f, 0.999f,
             all_bf16, all_bf16, all_bf16, 0, 0, 0, 0, 0, 0,
             use_slower_grouped_quantizer, use_int8_row_fc2,
@@ -1646,7 +1812,7 @@ int main(int argc, char **argv) {
         free(audio_condition);
     } else {
         dit = h3_dit_load_t2va(
-            weights, "h3_shaders.metal", &text, &layout, &sigmas, NULL,
+            weights, "h3_shaders.metal", &text, &layout, &sigmas, lora,
             active_blocks, 1, enable_token_reduction, ssd_streaming, 1.0f, 0.999f,
             all_bf16, all_bf16, all_bf16, 0, 0, 0, 0, 0, 0,
             use_slower_grouped_quantizer, use_int8_row_fc2,
@@ -1654,6 +1820,16 @@ int main(int argc, char **argv) {
             sizeof(error));
     }
     if (!dit) die(error);
+    if (recurrence_ab || denoise_recurrence_ab)
+        h3_dit_set_seed(dit, recurrence_seed);
+    if (sparse_layout_ab) {
+        if (!h3_dit_set_sparse_attention(dit, 1, 1.3f, 0, 0,
+                                          error, sizeof(error)) ||
+            !h3_dit_set_sparse_topk(dit, 0.2f, error, sizeof(error)) ||
+            !h3_dit_set_sparse_reblock(dit, 1, error, sizeof(error)) ||
+            !h3_dit_set_sparse_tail_query(dit, 1, error, sizeof(error)))
+            die(error);
+    }
     if (final_slice_ab) {
         unsetenv("H3_DISABLE_FUSED_FINAL_HEAD");
         unsetenv("H3_DISABLE_FUSED_FINAL_SLICE");
@@ -1692,6 +1868,28 @@ int main(int argc, char **argv) {
         run_command_ab(dit, (int)interval, video, audio, video_velocity,
                        audio_velocity);
         printf("DiT %ux%u/%u-layer load %.3fs before command AB\n",
+               (unsigned)CANVAS_W, (unsigned)CANVAS_H,
+               active_blocks, load_seconds);
+        h3_dit_free(dit);
+        h3_layout_free(&layout);
+        free(text_values); free(video); free(audio);
+        free(video_velocity); free(audio_velocity);
+        return 0;
+    }
+    if (getenv("H3_BENCH_DENOISE_RECURRENCE_AB")) {
+        run_denoise_recurrence_ab(dit, video, audio);
+        printf("DiT %ux%u/%u-layer load %.3fs before denoise recurrence AB\n",
+               (unsigned)CANVAS_W, (unsigned)CANVAS_H,
+               active_blocks, load_seconds);
+        h3_dit_free(dit);
+        h3_layout_free(&layout);
+        free(text_values); free(video); free(audio);
+        free(video_velocity); free(audio_velocity);
+        return 0;
+    }
+    if (getenv("H3_BENCH_RECURRENCE_AB")) {
+        run_recurrence_ab(dit, video, audio, video_velocity, audio_velocity);
+        printf("DiT %ux%u/%u-layer load %.3fs before recurrence AB\n",
                (unsigned)CANVAS_W, (unsigned)CANVAS_H,
                active_blocks, load_seconds);
         h3_dit_free(dit);
