@@ -41,6 +41,10 @@ H3_BIN = os.path.join(H3_DIR, "h3")
 # 见 SKILL.md「已知局限」7）。老项目要复现旧片，显式传 model=~/models/MiniMax-H3。
 MODEL = os.path.expanduser("~/models/MiniMax-H3-Singularity-sharded")
 LORA_DIR = os.path.expanduser("~/models/h3-loras/pika")
+# Derived-state cache root. Read-only by default (the engine only writes when
+# H3_INT8_CACHE_WRITE=1, which build() strips unless H3_ALLOW_INT8_CACHE is set).
+# A cache miss is harmless: the engine just re-quantizes in memory.
+INT8_CACHE = os.path.expanduser("~/models/h3-cache")
 # 二采尾专用：pika turbo 4-step 与 refiner 的融合件，不在 pika 目录。
 # 绝对路径会被 os.path.join 原样保留。turbo 权重只在二采尾出现，跑 2 步。
 TAIL_LORAS = {
