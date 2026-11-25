@@ -213,7 +213,7 @@ static void check(const char *case_path, const char *ref_path) {
                                               sizeof(error));
     if (!plan) die(error[0] ? error : "no sparse plan");
     if (!h3_gpu_begin(gpu)) die("cannot begin a command buffer");
-    if (!h3_sparse_attention(plan, o, q, k, v, error, sizeof(error)))
+    if (!h3_sparse_attention(plan, o, q, k, v, NULL, error, sizeof(error)))
         die(error[0] ? error : "sparse attention failed");
     if (!h3_gpu_submit(gpu)) die("cannot submit the attention pass");
     if (!h3_gpu_tensor_read_bf16(o, o_bits, count))
@@ -247,9 +247,110 @@ static void check(const char *case_path, const char *ref_path) {
     printf("PASS tests/test_sparse.c\n");
 }
 
+/* Top-K budget gate: same case, but route a fixed fraction of key tiles and
+ * compare the output against dense SDPA. The static-exact sink/adjacent/dense
+ * rows are outside the budget, so the routed fraction must land between the
+ * budget and budget plus that baseline. No external reference is needed. */
+static void check_topk(const char *case_path, float ratio) {
+    FILE *file = fopen(case_path, "rb");
+    if (!file) die("cannot read the case");
+    uint32_t tokens = read_u32(file), heads = read_u32(file);
+    uint32_t dim = read_u32(file);
+    (void)read_f32(file);
+    const float scale = read_f32(file);
+    (void)read_u32(file);
+    (void)read_u32(file);
+    if (dim != DIM || heads != HEADS) die("case header mismatch");
+    size_t count = (size_t)tokens * heads * dim;
+    float *query = read_block(file, count), *key = read_block(file, count);
+    float *value = read_block(file, count);
+    fclose(file);
+
+    char error[512] = {0};
+    h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
+    if (!gpu) die(error[0] ? error : "no Metal context");
+    uint16_t *bits[4];
+    for (int i = 0; i < 4; i++) {
+        bits[i] = malloc(count * sizeof(uint16_t));
+        if (!bits[i]) die("out of memory");
+    }
+    for (size_t i = 0; i < count; i++) {
+        bits[0][i] = to_bf16(query[i]);
+        bits[1][i] = to_bf16(key[i]);
+        bits[2][i] = to_bf16(value[i]);
+    }
+    h3_gpu_tensor *q = h3_gpu_tensor_new_bf16(gpu, count);
+    h3_gpu_tensor *k = h3_gpu_tensor_new_bf16(gpu, count);
+    h3_gpu_tensor *v = h3_gpu_tensor_new_bf16(gpu, count);
+    h3_gpu_tensor *dense_out = h3_gpu_tensor_new_bf16(gpu, count);
+    h3_gpu_tensor *sparse_out = h3_gpu_tensor_new_bf16(gpu, count);
+    if (!q || !k || !v || !dense_out || !sparse_out)
+        die("cannot allocate attention tensors");
+    if (!h3_gpu_tensor_write_bf16(q, bits[0], count) ||
+        !h3_gpu_tensor_write_bf16(k, bits[1], count) ||
+        !h3_gpu_tensor_write_bf16(v, bits[2], count))
+        die("cannot upload the attention tensors");
+
+    h3_layout layout;
+    build_layout(&layout);
+    h3_sparse_plan *plan = h3_sparse_plan_new(gpu, &layout, HEADS, TAU, error,
+                                              sizeof(error));
+    if (!plan) die(error[0] ? error : "no sparse plan");
+    h3_sparse_plan_set_topk(plan, ratio);
+    if (!h3_gpu_begin(gpu)) die("cannot begin a command buffer");
+    if (!h3_gpu_sdpa_bf16(gpu, dense_out, q, k, v, tokens, heads, dim, scale) ||
+        !h3_sparse_attention(plan, sparse_out, q, k, v, NULL, error, sizeof(error)))
+        die(error[0] ? error : "attention failed");
+    if (!h3_gpu_submit(gpu)) die("cannot submit attention");
+    if (!h3_gpu_tensor_read_bf16(dense_out, bits[3], count))
+        die("cannot read the dense output");
+    if (!h3_gpu_tensor_read_bf16(sparse_out, bits[0], count))
+        die("cannot read the sparse output");
+
+    double difference = 0.0, worst = 0.0, magnitude = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        double got = from_bf16(bits[0][i]), want = from_bf16(bits[3][i]);
+        double delta = fabs(got - want);
+        if (!isfinite(got)) die("topk output is not finite");
+        difference += delta;
+        magnitude += want * want;
+        if (delta > worst) worst = delta;
+    }
+    double rms = sqrt(magnitude / (double)count);
+    double mad = difference / (double)count;
+    double routed = 0.0;
+    if (!h3_sparse_routed_fraction(plan, &routed))
+        die("cannot read the routed fraction");
+    /* Upper bound: budget on every row plus the static-exact baseline. */
+    const uint32_t tiles = h3_sparse_plan_tiles(plan);
+    const uint32_t budget = (uint32_t)ceilf(ratio * (float)tiles);
+    const uint32_t sink_tiles = h3_sparse_plan_args(plan)->sink_key_end;
+    const double upper = ((double)budget + sink_tiles + 3.0) / (double)tiles;
+    printf("topk ratio %.2f | budget %u/%u | routed %.4f (<= %.4f) | "
+           "dense rms %.5f | MAD %.6f | worst %.6f\n",
+           ratio, budget, tiles, routed, upper, rms, mad, worst);
+    if (routed < (double)budget / tiles - 1e-6 || routed > upper + 1e-6)
+        die("topk routed fraction is outside the expected band");
+    if (mad > 0.5 * rms) die("topk output deviates too far from dense");
+    printf("PASS tests/test_sparse.c (topk)\n");
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "topk")) {
+        if (argc != 4) {
+            fprintf(stderr, "usage: %s topk CASE RATIO\n", argv[0]);
+            return 2;
+        }
+        char *end = NULL;
+        float ratio = strtof(argv[3], &end);
+        if (end == argv[3] || *end || !(ratio > 0.0f) || ratio > 1.0f)
+            die("ratio must be in (0, 1]");
+        check_topk(argv[2], ratio);
+        return 0;
+    }
     if (argc != 4) {
-        fprintf(stderr, "usage: %s gen|check CASE REF\n", argv[0]);
+        fprintf(stderr, "usage: %s gen|check CASE REF | topk CASE RATIO\n",
+                argv[0]);
         return 2;
     }
     if (!strcmp(argv[1], "gen")) write_case(argv[2]);

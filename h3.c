@@ -303,7 +303,7 @@ static char *h3_prepared_key(const char *conditioning,
             &key,
             "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d|shift=%.6g/%.6g"
-            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%d:%.3f|ref-str=%.6g"
+            "|sampler=%s|draft=%d@%dx%d|sparse=%d:%d:%.3f:%.3f|ref-str=%.6g"
             "|cond-aug=%.6g"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, params->frames,
@@ -314,7 +314,8 @@ static char *h3_prepared_key(const char *conditioning,
             sampler ? sampler : "euler",
             params->draft_steps, render_width / 2, render_height / 2,
             params->sparse_attention, params->sparse_start,
-            (double)params->sparse_tau, (double)params->ref_strength,
+            (double)params->sparse_tau, (double)params->sparse_topk,
+            (double)params->ref_strength,
             (double)params->cond_aug,
             params->use_slower_bf16_mlp,
             params->use_slower_bf16_qkv,
@@ -540,8 +541,7 @@ static int h3_conditioning_read(FILE *stream, void *buffer, size_t elements,
 }
 
 /* A fingerprint of one conditioning set, so a disk round trip can be proven
- * faithful and two fresh encodings can be compared without trusting the
- * sampler, which is not reproducible across runs at these settings. */
+ * faithful and two fresh encodings can be compared independently of sampling. */
 /* One range of the conditioning, so a run-to-run difference names the encoder
  * that produced it instead of only proving something moved. */
 static uint64_t h3_conditioning_hash_bytes(uint64_t hash, const void *data,
@@ -1089,6 +1089,19 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
     }
     if (params->sparse_tau > 0.0f && params->sparse_tau < 0.5f) {
         h3_set_error(ctx, "sparse tau below 0.5 routes almost everything");
+        return 0;
+    }
+    if (!(params->sparse_topk >= 0.0f) || params->sparse_topk > 1.0f) {
+        h3_set_error(ctx, "sparse topk must be in [0, 1]");
+        return 0;
+    }
+    if (params->sparse_tail_query != 0 && params->sparse_tail_query != 1) {
+        h3_set_error(ctx, "sparse query-tail must be zero or one");
+        return 0;
+    }
+    if (params->sparse_output_head_major != 0 &&
+        params->sparse_output_head_major != 1) {
+        h3_set_error(ctx, "sparse head-major output must be zero or one");
         return 0;
     }
     if (params->dit_layers < H3_MIN_DIT_LAYERS ||
@@ -2916,10 +2929,52 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_set_error(ctx, "%s", detail);
         goto cleanup;
     }
+    if (params->sparse_attention && params->sparse_topk > 0.0f &&
+        !h3_dit_set_sparse_topk(dit, params->sparse_topk, detail,
+                                sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    if (params->sparse_attention && params->sparse_mass &&
+        !h3_dit_set_sparse_mass(dit, 1, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    if (params->sparse_attention && params->sparse_reblock &&
+        !h3_dit_set_sparse_reblock(dit, 1, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    if (params->sparse_attention && params->sparse_tail_query &&
+        !h3_dit_set_sparse_tail_query(dit, 1, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    if (params->sparse_attention && params->sparse_topk_blocks &&
+        !h3_dit_set_sparse_topk_blocks(dit, params->sparse_topk_blocks, detail,
+                                       sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
+    if (params->sparse_attention && params->sparse_output_head_major &&
+        !h3_dit_set_sparse_output_head_major(dit, 1, detail, sizeof(detail))) {
+        h3_set_error(ctx, "%s", detail);
+        goto cleanup;
+    }
     if (params->sparse_attention && getenv("H3_SPARSE_STATS"))
-        fprintf(stderr, "h3: Sol-Attn from step %d, tau "
-                "%.2f, dense below %d tokens\n", params->sparse_start,
-                (double)sparse_tau, sparse_min_tokens);
+        fprintf(stderr, "h3: %s from step %d, %s %.2f, dense below %d tokens; "
+                        "query-tail %d, fixed blocks %u, head-major output %d\n",
+                params->sparse_topk > 0.0f ? "Spark Top-K" : "Sol-Attn",
+                params->sparse_start,
+                params->sparse_topk > 0.0f ? "budget" : "tau",
+                params->sparse_topk > 0.0f ? (double)params->sparse_topk :
+                                             (double)sparse_tau,
+                sparse_min_tokens,
+                params->sparse_tail_query ||
+                getenv("H3_SPARSE_TAIL_QUERY") != NULL,
+                params->sparse_topk_blocks,
+                params->sparse_output_head_major ||
+                getenv("H3_SPARSE_OUTPUT_HEAD_MAJOR") != NULL);
     if (progress.cancelled) goto cleanup;
     if (params->preview_denoise && !have_draft && !params->image) {
         h3_progress_emit(&progress, "preview VAE load", 0, 36);

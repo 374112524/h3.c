@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
         if (!h3_gpu_begin(gpu) ||
             !h3_gpu_sparse_attention_simdmat_bf16(
                 gpu, output, query, key, value, routes, counts, tails,
-                key_mean, &args) ||
+                key_mean, NULL, key_mean, key_mean, counts, NULL, NULL, NULL, &args) ||
             !h3_gpu_submit(gpu)) {
             fprintf(stderr, "attn_bench: warmup failed: %s\n",
                     h3_gpu_error(gpu));
@@ -110,7 +110,7 @@ int main(int argc, char **argv) {
         if (!h3_gpu_begin(gpu) ||
             !h3_gpu_sparse_attention_simdmat_bf16(
                 gpu, output, query, key, value, routes, counts, tails,
-                key_mean, &args) ||
+                key_mean, NULL, key_mean, key_mean, counts, NULL, NULL, NULL, &args) ||
             !h3_gpu_submit(gpu)) {
             fprintf(stderr, "attn_bench: timed run failed: %s\n",
                     h3_gpu_error(gpu));

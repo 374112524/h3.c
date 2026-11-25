@@ -16,6 +16,15 @@
 #include <sys/stat.h>
 #include <time.h>
 
+static uint32_t sparse_topk_blocks_from_env(void) {
+    const char *value = getenv("H3_SPARSE_TOPK_BLOCKS");
+    if (!value || !*value) return 0;
+    char *end = NULL;
+    const unsigned long blocks = strtoul(value, &end, 10);
+    return end != value && *end == '\0' && blocks <= UINT32_MAX
+        ? (uint32_t)blocks : 0;
+}
+
 enum {
     TEXT_DIM = 5120,
     HIDDEN = 5376,
@@ -2738,6 +2747,130 @@ static int leave_token_reduction_adaln(h3_dit *dit, unsigned block,
     return 1;
 }
 
+/* True when `spec` ("0:0,25:3") lists this block/step pair. Shared by the QKV
+ * dump and the dense diagnostic so a 100k-token run can score only a handful
+ * of blocks instead of paying for a dense SDPA at every layer and step. */
+static int sparse_at_matches(const char *spec, unsigned index, int step) {
+    if (!spec || !*spec) return 1;
+    char copy[256];
+    snprintf(copy, sizeof(copy), "%s", spec);
+    char *cursor = copy;
+    while (cursor && *cursor) {
+        char *comma = strchr(cursor, ',');
+        if (comma) *comma = '\0';
+        unsigned want_block = 0;
+        int want_step = 0;
+        if (sscanf(cursor, "%u:%d", &want_block, &want_step) == 2 &&
+            want_block == index && want_step == step)
+            return 1;
+        cursor = comma ? comma + 1 : NULL;
+    }
+    return 0;
+}
+
+/* Dump one or more layer/step Q/K/V samples so an external reference can score
+ * tail approximations against the exact attention. Off unless
+ * H3_SPARSE_DUMP_QKV names a directory. H3_SPARSE_DUMP_AT lists captures as
+ * block:step pairs ("0:0,25:3"); H3_SPARSE_DUMP_BLOCK/STEP still work and
+ * default to 0:0 when neither is set. Each capture lands in its own subdir as
+ * raw little-endian bf16 in [token][head][dim] order plus a meta.txt the loader
+ * reads; the tensors themselves may be head-major, so the flag is recorded
+ * rather than silently un-permuted. */
+static int sparse_dump_qkv(h3_dit *dit, unsigned index, int step,
+                           uint32_t rows, int head_major) {
+    const char *root = getenv("H3_SPARSE_DUMP_QKV");
+    if (!root || !*root) return 1;
+    char spec[256];
+    const char *at = getenv("H3_SPARSE_DUMP_AT");
+    if (at && *at) {
+        snprintf(spec, sizeof(spec), "%s", at);
+    } else {
+        const char *block_env = getenv("H3_SPARSE_DUMP_BLOCK");
+        const char *step_env = getenv("H3_SPARSE_DUMP_STEP");
+        snprintf(spec, sizeof(spec), "%d:%d",
+                 block_env ? atoi(block_env) : 0,
+                 step_env ? atoi(step_env) : 0);
+    }
+    int wanted = 0;
+    char *cursor = spec;
+    while (cursor && *cursor) {
+        char *comma = strchr(cursor, ',');
+        if (comma) *comma = '\0';
+        unsigned want_block = 0;
+        int want_step = 0;
+        if (sscanf(cursor, "%u:%d", &want_block, &want_step) == 2 &&
+            want_block == index && want_step == step)
+            wanted = 1;
+        cursor = comma ? comma + 1 : NULL;
+        if (wanted) break;
+    }
+    if (!wanted) return 1;
+    /* One capture per spec: with classifier-free guidance the block runs
+     * twice per step, and a second write would silently replace the sample a
+     * mass dump taken on the first pass refers to. */
+    static unsigned dumped_block[16];
+    static int dumped_step[16];
+    static int dumped_slots;
+    for (int known = 0; known < dumped_slots; known++)
+        if (dumped_block[known] == index && dumped_step[known] == step)
+            return 1;
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/b%u_s%d", root, index, step);
+    mkdir(dir, 0777);
+    const size_t count = (size_t)rows * INNER;
+    uint16_t *q = malloc(count * sizeof(*q));
+    uint16_t *k = malloc(count * sizeof(*k));
+    uint16_t *v = malloc(count * sizeof(*v));
+    if (!q || !k || !v) {
+        free(q); free(k); free(v);
+        fprintf(stderr, "h3: sparse qkv dump: out of memory\n");
+        return 0;
+    }
+    int ok = h3_gpu_submit(dit->gpu) &&
+             h3_gpu_tensor_read_bf16(dit->query, q, count) &&
+             h3_gpu_tensor_read_bf16(dit->key, k, count) &&
+             h3_gpu_tensor_read_bf16(dit->value, v, count);
+    if (ok && !h3_gpu_begin(dit->gpu)) ok = 0;
+    if (ok) {
+        char path[1024];
+        struct { const char *name; const uint16_t *data; } parts[3] = {
+            {"q.bin", q}, {"k.bin", k}, {"v.bin", v}
+        };
+        for (int i = 0; i < 3 && ok; i++) {
+            snprintf(path, sizeof(path), "%s/%s", dir, parts[i].name);
+            FILE *f = fopen(path, "wb");
+            if (!f) { ok = 0; break; }
+            ok = fwrite(parts[i].data, sizeof(uint16_t), count, f) == count;
+            fclose(f);
+        }
+        if (ok) {
+            snprintf(path, sizeof(path), "%s/meta.txt", dir);
+            FILE *f = fopen(path, "w");
+            if (!f) ok = 0;
+            else {
+                fprintf(f, "tokens %u\nheads %d\ndim %d\nhead_major %d\n"
+                           "block %u\nstep %d\n",
+                        rows, (int)HEADS, (int)HEAD_DIM, head_major,
+                        index, step);
+                fclose(f);
+            }
+        }
+        if (ok) {
+            fprintf(stderr, "h3: dumped qkv block %u step %d, %u tokens, "
+                            "%zu MB each -> %s\n", index, step, rows,
+                    count * sizeof(uint16_t) / (1024 * 1024), dir);
+            if (dumped_slots < (int)(sizeof(dumped_block) / sizeof(*dumped_block))) {
+                dumped_block[dumped_slots] = index;
+                dumped_step[dumped_slots] = step;
+                dumped_slots++;
+            }
+        }
+    }
+    free(q); free(k); free(v);
+    if (!ok) fprintf(stderr, "h3: sparse qkv dump failed\n");
+    return ok;
+}
+
 static int run_block(h3_dit *dit, unsigned index, int step,
                      h3_dit_block *weight,
                      int attention_adaln_ready,
@@ -2899,8 +3032,25 @@ static int run_block(h3_dit *dit, unsigned index, int step,
      * merges, Sol-Attn stays off there and resumes once the rows are restored.
      * The pooled key/value path of token reduction is a different reduction
      * and keeps its own SDPA as well. */
-    int sparse_attention = dit->sparse_enabled && !dit->token_reduction_active &&
-        !kv_pool &&
+    const uint32_t sparse_fixed_blocks = dit->sparse_topk_blocks
+        ? dit->sparse_topk_blocks : sparse_topk_blocks_from_env();
+    const size_t sparse_tiles = (dit->layout.seq_len + H3_SPARSE_BLOCK - 1) /
+                                H3_SPARSE_BLOCK;
+    const uint32_t sparse_budget = sparse_fixed_blocks
+        ? (sparse_fixed_blocks > sparse_tiles ? (uint32_t)sparse_tiles
+                                              : sparse_fixed_blocks)
+        : (uint32_t)ceil(dit->sparse_topk * (float)sparse_tiles);
+    /* Selecting every tile leaves no approximation for the sparse path to make.
+     * Its tile-wise online softmax still rounds differently from dense SDPA
+     * (observed mean error grows from 0.000312 at block 0 to 0.002210 at block
+     * 34 on a real 17,398-token canvas), and those differences can amplify over
+     * a low-step diffusion run. Use the exact dense kernel for this opt-in
+     * reference mode; it is also substantially faster than routing every tile. */
+    const int sparse_all_tiles =
+        (dit->sparse_topk > 0.0f || sparse_fixed_blocks) &&
+        sparse_budget >= sparse_tiles;
+    int sparse_attention = dit->sparse_enabled && !sparse_all_tiles &&
+        !dit->token_reduction_active && !kv_pool &&
         (int)dit->layout.seq_len >= dit->sparse_min_tokens &&
         step + h3_dit_schedule_first_step(dit->schedule) >= dit->sparse_start &&
         index >= dit->sparse_block_start;
@@ -3011,6 +3161,19 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                                         diag_count) &&
                 h3_gpu_tensor_read_bf16(dense_reference, dense_bits,
                                         diag_count);
+            const char *dense_dump = getenv("H3_SPARSE_DUMP_DENSE");
+            if (readable && dense_dump && *dense_dump) {
+                FILE *df = fopen(dense_dump, "wb");
+                if (df) {
+                    const size_t wrote = fwrite(dense_bits, sizeof(uint16_t),
+                                                diag_count, df);
+                    fclose(df);
+                    if (wrote == diag_count)
+                        fprintf(stderr,
+                                "h3: diag dense reference dumped (%zu)\n",
+                                diag_count);
+                }
+            }
             if (readable) {
                 double difference = 0.0, magnitude = 0.0, worst = 0.0;
                 size_t over = 0;
@@ -3027,10 +3190,11 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                     if (delta > 0.1) over++;
                 }
                 fprintf(stderr,
-                        "h3: H3_SPARSE_DIAG step %d rows %u: "
+                        "h3: H3_SPARSE_DIAG block %u step %d rows %u hm %d: "
                         "mean |sparse-dense| %.6f rms %.6f worst %.6f "
                         ">0.1 %zu/%zu\n",
-                        step, rows, difference / (double)diag_count,
+                        index, step, rows, sparse_head_major_inputs,
+                        difference / (double)diag_count,
                         sqrt(magnitude / (double)diag_count), worst, over,
                         diag_count);
             } else {
@@ -3042,7 +3206,10 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             h3_gpu_tensor_free(dense_reference);
             if (!h3_gpu_begin(dit->gpu)) return 0;
         }
-        head_major_attention_output = 0;
+        if (!sparse_dump_qkv(dit, index, step, rows,
+                             sparse_head_major_inputs)) return 0;
+        if (h3_sparse_plan_args(sparse)->output_head_major)
+            head_major_attention_output = 1;
         if (getenv("H3_SPARSE_STATS")) {
             double fraction = 0.0;
             if (h3_sparse_routed_fraction(sparse, &fraction))

@@ -107,6 +107,51 @@ int main(int argc, char **argv) {
             }
         }
     }
+    /* H3_SPARSE_QKV=<dir from H3_SPARSE_DUMP_QKV>: run on real Q/K/V instead of
+     * synthetic data. Random data is tail-friendly (all keys look alike), so the
+     * pooled approximation is nearly exact and the test cannot see a layout
+     * regression; real latents can. The dump is [token][head][dim] bf16. */
+    const char *qkv_dir = getenv("H3_SPARSE_QKV");
+    if (qkv_dir) {
+        char meta_path[1024];
+        snprintf(meta_path, sizeof(meta_path), "%s/meta.txt", qkv_dir);
+        FILE *meta = fopen(meta_path, "r");
+        if (!meta) die("cannot open the QKV meta");
+        char key[64];
+        long value = 0;
+        long file_tokens = 0;
+        while (fscanf(meta, "%63s %ld", key, &value) == 2)
+            if (!strcmp(key, "tokens")) file_tokens = value;
+        fclose(meta);
+        if ((size_t)file_tokens != tokens)
+            die("QKV dump token count does not match the canvas");
+        const char *names[6] = {"q.bin", "k.bin", "v.bin", "q.bin", "k.bin",
+                                "v.bin"};
+        uint16_t *targets[6] = {host_q, host_k, host_v, host_dq, host_dk,
+                                host_dv};
+        for (int side = 0; side < (head_major ? 6 : 3); side++) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s", qkv_dir, names[side]);
+            FILE *file = fopen(path, "rb");
+            if (!file) die("cannot open a QKV dump file");
+            if (fread(targets[side], sizeof(uint16_t), count, file) != count)
+                die("short QKV read");
+            fclose(file);
+        }
+        if (head_major) {
+            /* Re-derive the row-major copy the dense reference needs. */
+            for (size_t h = 0; h < (size_t)heads; h++)
+                for (size_t t = 0; t < tokens; t++)
+                    for (size_t d = 0; d < DIM; d++) {
+                        const size_t hm_at = (h * tokens + t) * DIM + d;
+                        const size_t rm_at = (t * (size_t)heads + h) * DIM + d;
+                        host_dq[rm_at] = host_q[hm_at];
+                        host_dk[rm_at] = host_k[hm_at];
+                        host_dv[rm_at] = host_v[hm_at];
+                    }
+        }
+        fprintf(stderr, "real QKV from %s (%zu tokens)\n", qkv_dir, tokens);
+    }
     h3_gpu_tensor *q = h3_gpu_tensor_new_bf16(gpu, count);
     h3_gpu_tensor *k = h3_gpu_tensor_new_bf16(gpu, count);
     h3_gpu_tensor *v = h3_gpu_tensor_new_bf16(gpu, count);
@@ -130,18 +175,63 @@ int main(int argc, char **argv) {
     /* Layout with segment boundaries matched to the target canvas: text 64,
      * audio 25 rows, video fills the rest. The exact split only affects the
      * sink rows, but it must be realistic. */
+    /* A real QKV dump comes from a production canvas; pick the spec that
+     * reproduces its token count (3211 = 45 + 2*15 + 7*16*28) so the plan's
+     * tiles line up. Only the sink boundaries differ from that run, and they
+     * are not what this comparison measures. */
+    const int real_qkv = getenv("H3_SPARSE_QKV") != NULL;
     h3_layout_spec spec = {
-        .text_len = 64,
-        .latent_t = 22,
-        .latent_h = 48,
-        .latent_w = 84,
-        .audio_t = 25,
-        .frame_count = 73,
+        .text_len = real_qkv ? 45 : 64,
+        .latent_t = real_qkv ? 7 : 22,
+        .latent_h = real_qkv ? 32 : 48,
+        .latent_w = real_qkv ? 56 : 84,
+        .audio_t = real_qkv ? 15 : 25,
+        .frame_count = real_qkv ? 22 : 73,
         .keyframes = NULL,
         .keyframe_count = 0,
         .references = NULL,
         .reference_count = 0,
     };
+    if (!real_qkv && tokens != 22290) {
+        /* Small kernel gates need only the same segment ordering, not the
+         * production aspect ratio: one latent frame supplies the exact count. */
+        const size_t video = tokens - spec.text_len - 2 * (size_t)spec.audio_t;
+        if (video < 4) die("small canvas leaves no video rows");
+        spec.latent_t = 1;
+        spec.latent_h = 2;
+        spec.latent_w = (int)(2 * video);
+    } else if (real_qkv && tokens == 17380) {
+        /* Long production replay: 58 text + 42 audio + 18*24*40 video.
+         * Attention only depends on the contiguous video region and sink rows;
+         * h3_layout_build halves each spatial axis, so use 48x80 here. */
+        spec.text_len = 58;
+        spec.audio_t = 21;
+        spec.latent_t = 18;
+        spec.latent_h = 48;
+        spec.latent_w = 80;
+    } else if (real_qkv && tokens == 17398) {
+        /* Exact 56-frame production layout: 76 text + 186 audio + 17*24*42
+         * video rows. Keeping the real sink boundary matters for Reblock,
+         * which must leave the text/audio prefix in place. */
+        spec.text_len = 76;
+        spec.audio_t = 93;
+        spec.latent_t = 17;
+        spec.latent_h = 48;
+        spec.latent_w = 84;
+        spec.frame_count = 56;
+    } else if (real_qkv) {
+        /* Other production canvases need the same row count and segment order,
+         * not the original spatial aspect ratio. One latent frame supplies the
+         * exact video-row count after h3_layout_build halves both spatial axes. */
+        spec.text_len = 58;
+        spec.audio_t = 21;
+        const size_t video = tokens - spec.text_len - 2 * (size_t)spec.audio_t;
+        if (video < 4 || video > INT32_MAX / 2)
+            die("real QKV canvas leaves an invalid video-row count");
+        spec.latent_t = 1;
+        spec.latent_h = 2;
+        spec.latent_w = (int)(2 * video);
+    }
     h3_layout layout;
     if (!h3_layout_build(&spec, &layout, error, sizeof(error)))
         die(error[0] ? error : "cannot build layout");
@@ -308,7 +398,11 @@ int main(int argc, char **argv) {
         h3_gpu_tensor *rt = h3_gpu_tensor_new_bf16(gpu, rows * a->tiles);
         h3_gpu_tensor *ct = h3_gpu_tensor_new_f32(gpu, rows);
         h3_gpu_tensor *tl = h3_gpu_tensor_new_f32(gpu, rows * (DIM + 2));
-        if (!pq || !pk || !pv || !km || !kv || !rt || !ct || !tl)
+        h3_gpu_tensor *ms = h3_gpu_tensor_new_f32(gpu, rows);
+        h3_gpu_tensor *tk = h3_gpu_tensor_new_bf16(gpu, rows * DIM);
+        h3_gpu_tensor *tv = h3_gpu_tensor_new_bf16(gpu, rows * DIM);
+        if (!pq || !pk || !pv || !km || !kv || !ms || !rt || !ct || !tl ||
+            !tk || !tv)
             die("cannot allocate stage buffers");
         mach_timebase_info_data_t tb; mach_timebase_info(&tb);
 #define TIME_STAGE(label, call) do { \
@@ -329,9 +423,15 @@ int main(int argc, char **argv) {
         } while (0)
         TIME_STAGE("pool", h3_gpu_sparse_pool_bf16(gpu, pq, pk, pv, q, k, v, a));
         TIME_STAGE("center", h3_gpu_sparse_center_keys_f32(gpu, pk, km, kv, a));
-        TIME_STAGE("route", h3_gpu_sol_route_f32(gpu, rt, ct, tl, pq, pk, pv, kv, a));
+        TIME_STAGE("mass", h3_gpu_sparse_key_mass_f32(gpu, ms, k, pk, a));
+        TIME_STAGE("route", h3_gpu_sol_route_f32(gpu, rt, ct, tl, pq, pk, pv, kv, ms, a));
+        if (a->tail_query)
+            TIME_STAGE("tail-cast", h3_gpu_sparse_tail_cast_bf16(
+                gpu, pk, pv, km, tk, tv, a));
         TIME_STAGE("attn-bf16", h3_gpu_sparse_attention_simdmat_bf16(
-            gpu, so, q, k, v, rt, ct, tl, km, a));
+            gpu, so, q, k, v, rt, ct, tl, km, NULL,
+            a->tail_query ? tk : pk, a->tail_query ? tv : pv, ms,
+            NULL, NULL, NULL, a));
 #undef TIME_STAGE
         return 0;
     }
@@ -341,7 +441,7 @@ int main(int argc, char **argv) {
         if (repeats < 1) repeats = 20;
         for (int w = 0; w < 3; w++) {
             if (!h3_gpu_begin(gpu)) die("bench begin");
-            if (!h3_sparse_attention(plan, so, q, k, v, error, sizeof(error)))
+            if (!h3_sparse_attention(plan, so, q, k, v, NULL, error, sizeof(error)))
                 die("bench attention");
             if (!h3_gpu_submit(gpu)) die("bench submit");
         }
@@ -349,15 +449,16 @@ int main(int argc, char **argv) {
         uint64_t t0 = mach_absolute_time();
         for (int i = 0; i < repeats; i++) {
             if (!h3_gpu_begin(gpu)) die("bench begin");
-            if (!h3_sparse_attention(plan, so, q, k, v, error, sizeof(error)))
+            if (!h3_sparse_attention(plan, so, q, k, v, NULL, error, sizeof(error)))
                 die("bench attention");
             if (!h3_gpu_submit(gpu)) die("bench submit");
         }
         uint64_t t1 = mach_absolute_time();
         double ms = (double)(t1 - t0) * tb.numer / tb.denom / 1e6 / repeats;
         printf("ATTN_BENCH bf16 tokens %zu heads %d tau %.2f hm %d: "
-               "%.3f ms/attention (%d reps)\n",
-               tokens, heads, tau, head_major, ms, repeats);
+               "%.3f ms/attention (%d reps, query-tail %d, out-hm %d)\n",
+               tokens, heads, tau, head_major, ms, repeats,
+               getenv("H3_SPARSE_TAIL_QUERY") != NULL, output_head_major);
         return 0;
     }
     const char *dense_env = getenv("H3_DENSE_BENCH");
@@ -480,11 +581,22 @@ int main(int argc, char **argv) {
         fwrite(sparse_out, sizeof(*sparse_out), count, f);
         fclose(f);
     }
-
+    const char *dense_dump = getenv("BIG_DENSE_DUMP");
+    if (dense_dump) {
+        FILE *f = fopen(dense_dump, "wb");
+        if (!f) die("cannot open dense dump");
+        fwrite(dense_out, sizeof(*dense_out), count, f);
+        fclose(f);
+    }
     double difference = 0.0, magnitude = 0.0, worst = 0.0;
     size_t bad = 0;
     for (size_t i = 0; i < count; i++) {
-        double a = from_bf16(sparse_out[i]);
+        const size_t h = (i / DIM) % (size_t)heads;
+        const size_t t = (i / DIM) / (size_t)heads;
+        const size_t d = i % DIM;
+        const size_t sparse_at = output_head_major
+            ? (h * tokens + t) * DIM + d : i;
+        double a = from_bf16(sparse_out[sparse_at]);
         double b = from_bf16(dense_out[i]);
         double delta = fabs(a - b);
         difference += delta;
@@ -504,7 +616,9 @@ int main(int argc, char **argv) {
             for (size_t t = 0; t < tokens; t++) {
                 for (size_t d = 0; d < DIM; d++) {
                     size_t i = (t * (size_t)heads + h) * DIM + d;
-                    double delta = fabs(from_bf16(sparse_out[i]) -
+                    size_t sparse_at = output_head_major
+                        ? (h * tokens + t) * DIM + d : i;
+                    double delta = fabs(from_bf16(sparse_out[sparse_at]) -
                                         from_bf16(dense_out[i]));
                     head_diff += delta;
                     if (delta > head_worst) head_worst = delta;

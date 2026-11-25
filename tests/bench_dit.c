@@ -1,5 +1,6 @@
 #include "h3_dit.h"
 #include "h3_safetensors.h"
+#include "h3_sparse.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -1734,15 +1735,35 @@ int main(int argc, char **argv) {
         getenv("H3_BENCH_INT8_LOCAL_SCALES_AB") != NULL;
     int local_int8_qkv_scales_ab =
         getenv("H3_BENCH_QKV_LOCAL_SCALES_AB") != NULL;
+    int sparse_layout_ab = getenv("H3_BENCH_SPARSE_LAYOUT_AB") != NULL;
     const char *qkv_ab = getenv("H3_BENCH_QKV_AB");
     int qkv_denoise_ab = qkv_ab && !strcmp(qkv_ab, "denoise");
     int qkv_step_ab = qkv_ab && !strcmp(qkv_ab, "steps");
-    if (!h3_layout_build(&spec, &layout, error, sizeof(error)) ||
-        !((sampler_ab || token_reduction_ab || cross_adaln_ab ||
-           final_slice_ab || final_head_ab || qkv_denoise_ab || qkv_step_ab)
-              ? h3_serving_schedule_build(20, &sigmas)
-              : h3_schedule_build(20, &sigmas)))
+    if (!h3_layout_build(&spec, &layout, error, sizeof(error)))
         die("cannot build benchmark layout");
+    if (denoise_recurrence_ab) {
+        setenv("H3_SAMPLER", "renoise", 1);
+        static const float production_knots[] = {
+            1000.0f, 750.0f, 500.0f, 250.0f, 100.0f, 40.0f, 0.0f
+        };
+        const char *knot_text = getenv("H3_BENCH_KNOTS");
+        float knots[H3_MAX_STEPS + 1];
+        if (knot_text && *knot_text) {
+            if (!h3_schedule_parse_knots(knot_text, 6, knots,
+                                         sizeof(knots) / sizeof(*knots)))
+                die("H3_BENCH_KNOTS does not describe a six-step grid");
+        } else {
+            memcpy(knots, production_knots, sizeof(production_knots));
+        }
+        if (!h3_serving_schedule_build_knots(6, 12.0f, 3.0f, knots,
+                                              &sigmas))
+            die("cannot build production knot schedule");
+    } else if (!((sampler_ab || token_reduction_ab || cross_adaln_ab ||
+                 final_slice_ab || final_head_ab || qkv_denoise_ab ||
+                 qkv_step_ab || recurrence_ab)
+                    ? h3_serving_schedule_build(20, &sigmas)
+                    : h3_schedule_build(20, &sigmas)))
+        die("cannot build benchmark schedule");
     char weights[1024];
     snprintf(weights, sizeof(weights), "%s/%s/transformer", model_root,
              ref_layout ? "Ref2VA" : "FL2VA");
@@ -2088,6 +2109,13 @@ int main(int argc, char **argv) {
         if (!h3_dit_forward(dit, steps[index], video, audio,
                             video_velocity, audio_velocity,
                             error, sizeof(error))) die(error);
+        if (sparse_layout_ab) {
+            const h3_sparse_args *args =
+                h3_sparse_plan_args(h3_dit_sparse_plan(dit));
+            if (!args || !args->output_head_major)
+                die("sparse output does not match the int8 head-major projection");
+            printf("SPARSE_LAYOUT step %d output_head_major 1\n", steps[index]);
+        }
         for (size_t element = 0; element < VIDEO_ELEMENTS; element++)
             video[element] += video_velocity[element] * 0.001f;
         for (size_t element = 0; element < AUDIO_ELEMENTS; element++)

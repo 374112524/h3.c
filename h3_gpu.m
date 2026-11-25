@@ -1877,6 +1877,18 @@ int h3_gpu_sdpa_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                        MPSDataTypeBFloat16, 0, 0);
 }
 
+int h3_gpu_sdpa_bf16_head_major_inputs(
+                     h3_gpu *opaque, h3_gpu_tensor *output,
+                     const h3_gpu_tensor *query, const h3_gpu_tensor *key,
+                     const h3_gpu_tensor *value, uint32_t sequence,
+                     uint32_t heads, uint32_t head_dim, float scale) {
+    H3GPU *gpu = GPU(opaque);
+    gpu.headMajorSDPAInputs = YES;
+    return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence,
+                       sequence, heads, head_dim, scale, H3_GPU_BF16,
+                       MPSDataTypeBFloat16, 0, 0);
+}
+
 int h3_gpu_sdpa_bf16_head_major_output(
                      h3_gpu *opaque, h3_gpu_tensor *output,
                      const h3_gpu_tensor *query, const h3_gpu_tensor *key,
@@ -2795,12 +2807,191 @@ int h3_gpu_sparse_center_keys_f32(h3_gpu *opaque, h3_gpu_tensor *pooled_key,
         });
 }
 
+int h3_gpu_sparse_tail_cast_bf16(h3_gpu *opaque,
+                                 const h3_gpu_tensor *pooled_key,
+                                 const h3_gpu_tensor *pooled_value,
+                                 const h3_gpu_tensor *key_mean,
+                                 h3_gpu_tensor *tail_key,
+                                 h3_gpu_tensor *tail_value,
+                                 const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->heads || !args->tiles) return 0;
+    const size_t summary = (size_t)args->heads * args->tiles * H3_SPARSE_HEAD;
+    const size_t means = (size_t)args->heads * H3_SPARSE_HEAD;
+    if (!h3_gpu_require_elements(gpu, pooled_key, summary,
+                                 @"sparse pooled key") ||
+        !h3_gpu_require_elements(gpu, pooled_value, summary,
+                                 @"sparse pooled value") ||
+        !h3_gpu_require_elements(gpu, key_mean, means, @"sparse key mean") ||
+        !h3_gpu_require_elements(gpu, tail_key, summary,
+                                 @"sparse tail key") ||
+        !h3_gpu_require_elements(gpu, tail_value, summary,
+                                 @"sparse tail value") ||
+        TENSOR(pooled_key).dtype != H3_GPU_F32 ||
+        TENSOR(pooled_value).dtype != H3_GPU_F32 ||
+        TENSOR(key_mean).dtype != H3_GPU_F32 ||
+        TENSOR(tail_key).dtype != H3_GPU_BF16 ||
+        TENSOR(tail_value).dtype != H3_GPU_BF16 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    h3_sparse_args parameters = *args;
+    /* One 256-thread group walks the contiguous summary with a grid-stride
+     * loop; dispatching one group per 256 elements would repeat the whole loop
+     * in every group. */
+    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_tail_cast_bf16", 1,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(pooled_value).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(key_mean).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(tail_key).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(tail_value).buffer offset:0 atIndex:4];
+            [encoder setBytes:&parameters length:sizeof(parameters)
+                      atIndex:5];
+        });
+}
+
+int h3_gpu_sparse_key_mass_f32(h3_gpu *opaque, h3_gpu_tensor *key_mass,
+                               const h3_gpu_tensor *key,
+                               const h3_gpu_tensor *pooled_key,
+                               const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->tokens || !args->heads || !args->tiles) {
+        if (gpu) h3_gpu_set_error(gpu, @"key mass needs a token/head/tile layout");
+        return 0;
+    }
+    size_t elements = (size_t)args->tokens * args->heads * H3_SPARSE_HEAD;
+    size_t pooled = (size_t)args->heads * args->tiles * H3_SPARSE_HEAD;
+    if (TENSOR(key).dtype != H3_GPU_BF16 ||
+        TENSOR(pooled_key).dtype != H3_GPU_F32 ||
+        TENSOR(key_mass).dtype != H3_GPU_F32) {
+        h3_gpu_set_error(gpu, @"key mass dtype mismatch key=%d pooled=%d mass=%d",
+                         (int)TENSOR(key).dtype, (int)TENSOR(pooled_key).dtype,
+                         (int)TENSOR(key_mass).dtype);
+        return 0;
+    }
+    if (!h3_gpu_require_elements(gpu, key, elements, @"sparse key") ||
+        !h3_gpu_require_elements(gpu, pooled_key, pooled,
+                                 @"sparse pooled key") ||
+        !h3_gpu_require_elements(gpu, key_mass,
+                                 (size_t)args->heads * args->tiles,
+                                 @"sparse key mass") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline =
+        h3_gpu_pipeline(gpu, @"h3_sparse_key_mass_f32");
+    if (!pipeline) {
+        h3_gpu_set_error(gpu, @"key mass pipeline is missing");
+        return 0;
+    }
+    if (pipeline.maxTotalThreadsPerThreadgroup < 32) {
+        h3_gpu_set_error(gpu, @"key mass needs 32 threads, cap is %lu",
+                         (unsigned long)pipeline.maxTotalThreadsPerThreadgroup);
+        return 0;
+    }
+    h3_sparse_args parameters = *args;
+    uint64_t groups = (uint64_t)args->heads * args->tiles;
+    if (groups > UINT32_MAX) return 0;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(key_mass).buffer offset:0 atIndex:2];
+        [encoder setBytes:&parameters length:sizeof(parameters) atIndex:3];
+        /* One SIMD group covers one (head, tile); four channels a lane. */
+        [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [encoder endEncoding];
+    }
+    return 1;
+}
+
+int h3_gpu_sparse_reweight_f32(h3_gpu *opaque,
+                               const h3_gpu_tensor *query,
+                               const h3_gpu_tensor *key,
+                               const h3_gpu_tensor *value,
+                               h3_gpu_tensor *anchor,
+                               h3_gpu_tensor *weighted_key,
+                               h3_gpu_tensor *weighted_value,
+                               h3_gpu_tensor *weighted_mass,
+                               const h3_gpu_tensor *query_perm,
+                               const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->tokens || !args->heads || !args->tiles ||
+        args->video_begin >= args->video_end || args->video_end > args->tokens) {
+        h3_gpu_set_error(gpu, @"sparse reweight needs a valid target-video span");
+        return 0;
+    }
+    const size_t elements = (size_t)args->tokens * args->heads * H3_SPARSE_HEAD;
+    const size_t table = (size_t)args->heads * args->tiles;
+    const size_t pooled = table * H3_SPARSE_HEAD;
+    if (!h3_gpu_require_elements(gpu, query, elements, @"reweight query") ||
+        !h3_gpu_require_elements(gpu, key, elements, @"reweight key") ||
+        !h3_gpu_require_elements(gpu, value, elements, @"reweight value") ||
+        !h3_gpu_require_elements(gpu, anchor,
+                                 (size_t)args->heads * H3_SPARSE_HEAD,
+                                 @"reweight anchor") ||
+        !h3_gpu_require_elements(gpu, weighted_key, pooled,
+                                 @"reweight weighted key") ||
+        !h3_gpu_require_elements(gpu, weighted_value, pooled,
+                                 @"reweight weighted value") ||
+        !h3_gpu_require_elements(gpu, weighted_mass, table,
+                                 @"reweight weighted mass") ||
+        (args->reblock && !h3_gpu_require_elements(
+             gpu, query_perm, (size_t)args->heads * args->tokens,
+             @"reweight query permutation")) ||
+        TENSOR(query).dtype != H3_GPU_BF16 ||
+        TENSOR(key).dtype != H3_GPU_BF16 ||
+        TENSOR(value).dtype != H3_GPU_BF16 ||
+        TENSOR(anchor).dtype != H3_GPU_F32 ||
+        TENSOR(weighted_key).dtype != H3_GPU_F32 ||
+        TENSOR(weighted_value).dtype != H3_GPU_F32 ||
+        TENSOR(weighted_mass).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> anchor_pipeline =
+        h3_gpu_pipeline(gpu, @"h3_sparse_reweight_anchor_bf16");
+    id<MTLComputePipelineState> summary_pipeline =
+        h3_gpu_pipeline(gpu, @"h3_sparse_reweight_summary_f32");
+    if (!anchor_pipeline || !summary_pipeline ||
+        anchor_pipeline.maxTotalThreadsPerThreadgroup < 256 ||
+        summary_pipeline.maxTotalThreadsPerThreadgroup < 128) {
+        h3_gpu_set_error(gpu, @"sparse reweight pipelines are unavailable");
+        return 0;
+    }
+    h3_sparse_args parameters = *args;
+    const uint32_t head_groups = (args->heads + 15) / 16;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:anchor_pipeline];
+        [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(anchor).buffer offset:0 atIndex:1];
+        [encoder setBytes:&parameters length:sizeof(parameters) atIndex:2];
+        [encoder setBuffer:TENSOR(query_perm ? query_perm : query).buffer
+                    offset:0 atIndex:3];
+        [encoder dispatchThreadgroups:MTLSizeMake(head_groups, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+        encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:summary_pipeline];
+        [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(anchor).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(weighted_key).buffer offset:0 atIndex:3];
+        [encoder setBuffer:TENSOR(weighted_value).buffer offset:0 atIndex:4];
+        [encoder setBuffer:TENSOR(weighted_mass).buffer offset:0 atIndex:5];
+        [encoder setBytes:&parameters length:sizeof(parameters) atIndex:6];
+        [encoder dispatchThreadgroups:MTLSizeMake(table, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder endEncoding];
+    }
+    return 1;
+}
+
 int h3_gpu_sol_route_f32(h3_gpu *opaque, h3_gpu_tensor *routes,
                          h3_gpu_tensor *counts, h3_gpu_tensor *tails,
                          const h3_gpu_tensor *pooled_query,
                          const h3_gpu_tensor *pooled_key,
                          const h3_gpu_tensor *pooled_value,
                          const h3_gpu_tensor *key_variance,
+                         const h3_gpu_tensor *key_mass,
                          const h3_sparse_args *args) {
     H3GPU *gpu = GPU(opaque);
     if (!args || !args->heads || !args->tiles) return 0;
@@ -2820,6 +3011,8 @@ int h3_gpu_sol_route_f32(h3_gpu *opaque, h3_gpu_tensor *routes,
         !h3_gpu_require_elements(gpu, key_variance,
                                  (size_t)args->heads * H3_SPARSE_HEAD,
                                  @"sparse key variance") ||
+        !h3_gpu_require_elements(gpu, key_mass, rows, @"sparse key mass") ||
+        TENSOR(key_mass).dtype != H3_GPU_F32 ||
         /* 16-bit tile indices in BF16-sized storage, uint32 counts in
          * F32-sized storage: the kernels read the bytes. */
         !h3_gpu_require_elements(gpu, routes, rows * args->tiles,
@@ -2839,9 +3032,658 @@ int h3_gpu_sol_route_f32(h3_gpu *opaque, h3_gpu_tensor *routes,
             [encoder setBuffer:TENSOR(routes).buffer offset:0 atIndex:4];
             [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
             [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
+            [encoder setBuffer:TENSOR(key_mass).buffer offset:0 atIndex:7];
             [encoder setBytes:&parameters length:sizeof(parameters)
-                      atIndex:7];
+                      atIndex:8];
         });
+}
+
+int h3_gpu_topk_route_f32(h3_gpu *opaque, h3_gpu_tensor *routes,
+                          h3_gpu_tensor *counts, h3_gpu_tensor *tails,
+                          const h3_gpu_tensor *pooled_query,
+                          const h3_gpu_tensor *pooled_key,
+                          const h3_gpu_tensor *pooled_value,
+                          const h3_gpu_tensor *key_variance,
+                          const h3_gpu_tensor *key_mass,
+                          const h3_sparse_args *args) {
+    H3GPU *gpu = GPU(opaque);
+    if (!args || !args->heads || !args->tiles ||
+        !(args->topk_ratio > 0.0f || args->topk_blocks)) return 0;
+    size_t rows = (size_t)args->heads * args->tiles;
+    size_t pooled = rows * H3_SPARSE_HEAD;
+    if (args->tiles > H3_SPARSE_MAX_TILES) {
+        h3_gpu_set_error(gpu, @"top-k sparse attention takes up to %d tiles, not %u",
+                         H3_SPARSE_MAX_TILES, args->tiles);
+        return 0;
+    }
+    if (!h3_gpu_require_elements(gpu, pooled_query, pooled,
+                                 @"sparse pooled query") ||
+        !h3_gpu_require_elements(gpu, pooled_key, pooled,
+                                 @"sparse pooled key") ||
+        !h3_gpu_require_elements(gpu, pooled_value, pooled,
+                                 @"sparse pooled value") ||
+        !h3_gpu_require_elements(gpu, key_variance,
+                                 (size_t)args->heads * H3_SPARSE_HEAD,
+                                 @"sparse key variance") ||
+        !h3_gpu_require_elements(gpu, key_mass, rows, @"sparse key mass") ||
+        TENSOR(key_mass).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, routes, rows * args->tiles,
+                                 @"sparse routes") ||
+        !h3_gpu_require_elements(gpu, counts, rows, @"sparse counts") ||
+        !h3_gpu_require_elements(gpu, tails,
+                                 rows * (H3_SPARSE_HEAD + 2),
+                                 @"sparse tails") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    h3_sparse_args parameters = *args;
+    return h3_gpu_dispatch_rows(gpu, @"h3_topk_route_f32", (uint32_t)rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(pooled_query).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(pooled_value).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(key_variance).buffer offset:0 atIndex:3];
+            [encoder setBuffer:TENSOR(routes).buffer offset:0 atIndex:4];
+            [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
+            [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
+            [encoder setBuffer:TENSOR(key_mass).buffer offset:0 atIndex:7];
+            [encoder setBytes:&parameters length:sizeof(parameters)
+                      atIndex:8];
+        });
+}
+
+/* ------------------------------ Spark reblock ------------------------------ */
+
+/* Phase profiling for the tree: H3_REBLOCK_PROFILE=1 submits after every kernel
+ * and attributes the wall time to the stage that just ran. */
+enum {
+    H3_RB_INIT,
+    H3_RB_DIRECTION,
+    H3_RB_PROJECT,
+    H3_RB_ITERATE,
+    H3_RB_PARTITION,
+    H3_RB_COPY,
+    H3_RB_OTHER,
+    H3_RB_STAGES
+};
+static const char *const h3_rb_stage_names[H3_RB_STAGES] = {
+    "init", "direction", "project", "iterate", "partition", "copy", "other"};
+static int h3_reblock_profile = -1;
+static double h3_reblock_profile_seconds[H3_RB_STAGES];
+static uint64_t h3_reblock_profile_last;
+static mach_timebase_info_data_t h3_reblock_profile_tb;
+
+static void h3_reblock_profile_begin(void) {
+    if (h3_reblock_profile >= 0) return;
+    const char *env = getenv("H3_REBLOCK_PROFILE");
+    h3_reblock_profile = env && *env ? 1 : 0;
+    mach_timebase_info(&h3_reblock_profile_tb);
+    h3_reblock_profile_last = mach_absolute_time();
+}
+
+static void h3_reblock_profile_mark(H3GPU *gpu, int stage) {
+    if (!h3_reblock_profile) return;
+    h3_gpu_submit((__bridge h3_gpu *)gpu);
+    const uint64_t now = mach_absolute_time();
+    h3_reblock_profile_seconds[stage] +=
+        (double)(now - h3_reblock_profile_last) *
+        (double)h3_reblock_profile_tb.numer /
+        (double)h3_reblock_profile_tb.denom / 1e9;
+    h3_reblock_profile_last = now;
+    h3_gpu_begin((__bridge h3_gpu *)gpu);
+}
+
+static void h3_reblock_profile_report(int trees) {
+    if (!h3_reblock_profile) return;
+    double total = 0.0;
+    for (int stage = 0; stage < H3_RB_STAGES; stage++)
+        total += h3_reblock_profile_seconds[stage];
+    fprintf(stderr, "h3: reblock profile (%d tree%s, %.2f ms total)\n", trees,
+            trees == 1 ? "" : "s", total * 1e3);
+    for (int stage = 0; stage < H3_RB_STAGES; stage++)
+        fprintf(stderr, "h3:   %-9s %8.2f ms  %5.1f%%\n",
+                h3_rb_stage_names[stage],
+                h3_reblock_profile_seconds[stage] * 1e3,
+                total > 0 ? 100.0 * h3_reblock_profile_seconds[stage] / total
+                          : 0.0);
+    for (int stage = 0; stage < H3_RB_STAGES; stage++)
+        h3_reblock_profile_seconds[stage] = 0.0;
+}
+
+/* Debug hook: dump one node's 128-channel vector (head 0, slot 0) after a stage,
+ * so the direction chain can be compared against a reference step by step.
+ * Only active for level 0 of the first tree. */
+static void h3_reblock_dump_vector(H3GPU *gpu, const char *directory,
+                                   const char *stage, int tree, int step,
+                                   const h3_gpu_tensor *tensor) {
+    if (!directory || !*directory) return;
+    h3_gpu *handle = (__bridge h3_gpu *)gpu;
+    float values[H3_SPARSE_HEAD];
+    if (!h3_gpu_submit(handle) ||
+        !h3_gpu_tensor_read_f32_range(tensor, 0, values, H3_SPARSE_HEAD) ||
+        !h3_gpu_begin(handle))
+        return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/chain_t%d_%s_%d.bin", directory, tree,
+             stage, step);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(values, sizeof(float), H3_SPARSE_HEAD, f);
+    fclose(f);
+    fprintf(stderr, "h3: chain dump t%d %s %d\n", tree, stage, step);
+}
+
+static int h3_gpu_reblock_tree(H3GPU *gpu, const h3_gpu_tensor *keys,
+                               h3_gpu_tensor *factor, h3_gpu_tensor *perm,
+                               h3_gpu_tensor *idx, h3_gpu_tensor *tmp,
+                               h3_gpu_tensor *node_v, h3_gpu_tensor *node_w,
+                               h3_gpu_tensor *node_bias,
+                               h3_gpu_tensor *node_mean,
+                               h3_gpu_tensor *projection,
+                               const h3_gpu_tensor *tables,
+                               uint32_t table_stride,
+                               const uint32_t *level_nodes,
+                               const uint32_t *level_bases, uint32_t levels,
+                               uint32_t nodes_max, uint32_t tokens,
+                               uint32_t heads, uint32_t start, uint32_t region,
+                               int head_major, int tree, int dump_chain) {
+    const size_t elements = (size_t)tokens * heads * H3_SPARSE_HEAD;
+    const size_t table = (size_t)heads * tokens;
+    const size_t pooled = (size_t)heads * nodes_max * H3_SPARSE_HEAD;
+    if (!h3_gpu_require_elements(gpu, keys, elements, @"reblock keys") ||
+        !h3_gpu_require_elements(gpu, factor,
+                                 (size_t)heads * H3_SPARSE_HEAD * H3_SPARSE_HEAD,
+                                 @"reblock factor") ||
+        !h3_gpu_require_elements(gpu, perm, table, @"reblock perm") ||
+        !h3_gpu_require_elements(gpu, idx, (size_t)heads * region,
+                                 @"reblock idx") ||
+        !h3_gpu_require_elements(gpu, tmp, (size_t)heads * region,
+                                 @"reblock tmp") ||
+        !h3_gpu_require_elements(gpu, node_v, pooled, @"reblock node v") ||
+        !h3_gpu_require_elements(gpu, node_w, pooled, @"reblock node w") ||
+        !h3_gpu_require_elements(gpu, node_mean, pooled, @"reblock node mean") ||
+        !h3_gpu_require_elements(gpu, node_bias,
+                                 (size_t)heads * nodes_max,
+                                 @"reblock node bias") ||
+        !h3_gpu_require_elements(gpu, projection, table,
+                                 @"reblock projection") ||
+        !h3_gpu_require_elements(gpu, tables,
+                                 (size_t)3 * table_stride,
+                                 @"reblock tables") ||
+        !h3_gpu_require_command(gpu)) return 0;
+
+    h3_reblock_args args = {0};
+    args.tokens = tokens;
+    args.heads = heads;
+    args.start = start;
+    args.region = region;
+    args.head_major = head_major ? 1u : 0u;
+
+    /* The three tables share one allocation: counts at +tables, capacities at
+     * +2 * tables. The bindings below re-point into the same buffer with a byte
+     * offset, which Metal allows as long as the range stays inside it. */
+    const NSUInteger offset_bytes = (NSUInteger)table_stride * sizeof(float);
+    @autoreleasepool {
+        /* The tree covers floor(region / 64) tiles; the remainder keeps its
+         * place and must survive the copy-back untouched. */
+        args.span = (args.region / H3_SPARSE_BLOCK) * H3_SPARSE_BLOCK;
+        /* Identity start. */
+        {
+            args.nodes = level_nodes[0];
+            args.node_base = level_bases[0];
+            args.stride = 1u;
+            id<MTLComputePipelineState> pipeline =
+                h3_gpu_pipeline(gpu, @"h3_reblock_reset_idx");
+            if (!pipeline) return 0;
+            id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:0];
+            [encoder setBytes:&args length:sizeof(args) atIndex:1];
+            [encoder dispatchThreads:MTLSizeMake((NSUInteger)table, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder endEncoding];
+        }
+        for (uint32_t level = 0; level < levels; level++) {
+            args.nodes = level_nodes[level];
+            args.node_base = level_bases[level];
+            /* Sample every Nth token for the power iterations. A wider stride
+             * makes each iteration cheaper but needs more of them to converge.
+             * The shipped default is stride 4 with five iterations: on four
+             * real 3211-token QKV blocks it beat the old stride-2/3-iteration
+             * pair on BOTH axes (mean |sparse-dense| 0.0811 -> 0.0787 on b0,
+             * 0.3741 -> 0.3405 on b1, and 94.1 -> 86.9 ms per build). Stride 8
+             * was rejected earlier: the root direction fell to cosine -0.79
+             * against the full-token direction. H3_REBLOCK_STRIDE=1 restores
+             * the exhaustive, bit-identical layout. */
+            static int stride_override = -1;
+            if (stride_override < 0) {
+                const char *env = getenv("H3_REBLOCK_STRIDE");
+                stride_override = env ? atoi(env) : 4;
+                if (stride_override < 1 || stride_override > 4)
+                    stride_override = 4;
+            }
+            uint32_t stride = (uint32_t)stride_override;
+            const uint32_t groups = heads * level_nodes[level];
+
+            id<MTLComputePipelineState> init =
+                h3_gpu_pipeline(gpu, @"h3_reblock_init_f32");
+            id<MTLComputePipelineState> project =
+                h3_gpu_pipeline(gpu, @"h3_reblock_project_f32");
+            id<MTLComputePipelineState> iterate =
+                h3_gpu_pipeline(gpu, @"h3_reblock_iterate_f32");
+            id<MTLComputePipelineState> partition =
+                h3_gpu_pipeline(gpu, @"h3_reblock_partition_f32");
+            id<MTLComputePipelineState> copy =
+                h3_gpu_pipeline(gpu, @"h3_reblock_copy_idx");
+            if (!init || !project || !iterate || !partition || !copy) return 0;
+
+            args.stride = stride;
+            if (getenv("H3_REBLOCK_DEBUG"))
+                fprintf(stderr, "h3: reblock level %u nodes %u base %u stride %u"
+                                " groups %u\n", level, level_nodes[level],
+                        level_bases[level], stride, groups);
+            {
+                id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                [encoder setComputePipelineState:init];
+                [encoder setBuffer:TENSOR(keys).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(node_v).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(node_mean).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(tables).buffer offset:0 atIndex:3];
+                [encoder setBuffer:TENSOR(tables).buffer offset:offset_bytes atIndex:4];
+                [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:5];
+                [encoder setBuffer:TENSOR(factor).buffer offset:0 atIndex:6];
+                [encoder setBuffer:TENSOR(node_w).buffer offset:0 atIndex:7];
+                [encoder setBuffer:TENSOR(node_bias).buffer offset:0 atIndex:8];
+                [encoder setBytes:&args length:sizeof(args) atIndex:9];
+                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [encoder endEncoding];
+                h3_reblock_profile_mark(gpu, H3_RB_INIT);
+            }
+            /* One-shot: the node mean and the seed vector right after init, so a
+             * reference can check the first link of the chain. */
+            {
+                const char *seed_dump = getenv("H3_REBLOCK_DUMP_SEED");
+                static int seed_dumped;
+                if (seed_dump && *seed_dump && level == 0 && !seed_dumped) {
+                    const size_t nodes = (size_t)heads * nodes_max;
+                    float *mean_host = malloc(nodes * H3_SPARSE_HEAD * sizeof(float));
+                    float *v_host = malloc(nodes * H3_SPARSE_HEAD * sizeof(float));
+                    h3_gpu *handle = (__bridge h3_gpu *)gpu;
+                    if (mean_host && v_host && h3_gpu_submit(handle) &&
+                        h3_gpu_tensor_read_f32(node_mean, mean_host,
+                                               nodes * H3_SPARSE_HEAD) &&
+                        h3_gpu_tensor_read_f32(node_v, v_host,
+                                               nodes * H3_SPARSE_HEAD) &&
+                        h3_gpu_begin(handle)) {
+                        char path[1024];
+                        snprintf(path, sizeof(path), "%s/mean.bin", seed_dump);
+                        FILE *f = fopen(path, "wb");
+                        if (f) { fwrite(mean_host, sizeof(float),
+                                        nodes * H3_SPARSE_HEAD, f); fclose(f); }
+                        snprintf(path, sizeof(path), "%s/v0.bin", seed_dump);
+                        f = fopen(path, "wb");
+                        if (f) { fwrite(v_host, sizeof(float),
+                                        nodes * H3_SPARSE_HEAD, f); fclose(f); }
+                        seed_dumped = 1;
+                        fprintf(stderr, "h3: reblock seed dumped\n");
+                    }
+                    free(mean_host);
+                    free(v_host);
+                }
+            }
+            /* `H3_REBLOCK_ITERS` power iterations (default 3), then one
+             * full-resolution projection for the capacity cut. Only the first
+             * step needs the seed direction: iterate already writes the
+             * identical w and bias it would recompute. Each extra iteration
+             * costs one project + one iterate dispatch per level and side, so
+             * this is the main accuracy/speed knob for the tree. */
+            static int iters_override = -1;
+            if (iters_override < 0) {
+                const char *env = getenv("H3_REBLOCK_ITERS");
+                iters_override = env ? atoi(env) : 5;
+                if (iters_override < 1 || iters_override > 8)
+                    iters_override = 5;
+            }
+            const uint32_t iterations = (uint32_t)iters_override;
+            for (uint32_t step = 0; step <= iterations; step++) {
+                /* Step 0's w/bias were produced by the fused init kernel. */
+                const char *chain = getenv("H3_REBLOCK_DUMP_CHAIN");
+                if (chain && *chain && level == 0 && dump_chain)
+                    h3_reblock_dump_vector(gpu, chain, "w", tree, (int)step,
+                                           node_w);
+                const bool last = step == iterations;
+                h3_reblock_args project_args = args;
+                project_args.stride = last ? 1u : stride;
+                {
+                    id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                    [encoder setComputePipelineState:project];
+                    [encoder setBuffer:TENSOR(keys).buffer offset:0 atIndex:0];
+                    [encoder setBuffer:TENSOR(node_w).buffer offset:0 atIndex:1];
+                    [encoder setBuffer:TENSOR(node_bias).buffer offset:0 atIndex:2];
+                    [encoder setBuffer:TENSOR(tables).buffer offset:0 atIndex:3];
+                    [encoder setBuffer:TENSOR(tables).buffer offset:offset_bytes atIndex:4];
+                    [encoder setBuffer:TENSOR(projection).buffer offset:0 atIndex:5];
+                    [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:6];
+                    [encoder setBytes:&project_args length:sizeof(project_args)
+                              atIndex:7];
+                    [encoder dispatchThreads:MTLSizeMake((NSUInteger)table, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [encoder endEncoding];
+                    h3_reblock_profile_mark(gpu, H3_RB_PROJECT);
+                }
+                if (last) break;
+                {
+                    id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                    [encoder setComputePipelineState:iterate];
+                    [encoder setBuffer:TENSOR(keys).buffer offset:0 atIndex:0];
+                    [encoder setBuffer:TENSOR(factor).buffer offset:0 atIndex:1];
+                    [encoder setBuffer:TENSOR(node_mean).buffer offset:0 atIndex:2];
+                    [encoder setBuffer:TENSOR(projection).buffer offset:0 atIndex:3];
+                    [encoder setBuffer:TENSOR(node_v).buffer offset:0 atIndex:4];
+                    [encoder setBuffer:TENSOR(node_w).buffer offset:0 atIndex:5];
+                    [encoder setBuffer:TENSOR(node_bias).buffer offset:0 atIndex:6];
+                    [encoder setBuffer:TENSOR(tables).buffer offset:0 atIndex:7];
+                    [encoder setBuffer:TENSOR(tables).buffer offset:offset_bytes atIndex:8];
+                    [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:9];
+                    [encoder setBytes:&args length:sizeof(args) atIndex:10];
+                    [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                          threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    [encoder endEncoding];
+                    h3_reblock_profile_mark(gpu, H3_RB_ITERATE);
+                }
+                const char *chain_v = getenv("H3_REBLOCK_DUMP_CHAIN");
+                if (chain_v && *chain_v && level == 0 && dump_chain)
+                    h3_reblock_dump_vector(gpu, chain_v, "v", tree,
+                                           (int)step + 1, node_v);
+            }
+            static int direction_dumped;
+            const char *dir_dump = getenv("H3_REBLOCK_DUMP_DIR");
+            if (dir_dump && *dir_dump && level == 0 && !direction_dumped) {
+                /* The root direction after the power iterations, so a reference
+                 * can compare it term by term with its own. */
+                const size_t nodes = (size_t)heads * nodes_max;
+                float *w = malloc(nodes * H3_SPARSE_HEAD * sizeof(*w));
+                float *bias = malloc(nodes * sizeof(*bias));
+                h3_gpu *handle = (__bridge h3_gpu *)gpu;
+                if (w && bias && h3_gpu_submit(handle) &&
+                    h3_gpu_tensor_read_f32(node_w, w,
+                                           nodes * H3_SPARSE_HEAD) &&
+                    h3_gpu_tensor_read_f32(node_bias, bias, nodes) &&
+                    h3_gpu_begin(handle)) {
+                    char path[1024];
+                    snprintf(path, sizeof(path), "%s/w.bin", dir_dump);
+                    FILE *f = fopen(path, "wb");
+                    if (f) {
+                        fwrite(w, sizeof(float), nodes * H3_SPARSE_HEAD, f);
+                        fclose(f);
+                    }
+                    snprintf(path, sizeof(path), "%s/bias.bin", dir_dump);
+                    f = fopen(path, "wb");
+                    if (f) {
+                        fwrite(bias, sizeof(float), nodes, f);
+                        fclose(f);
+                    }
+                    /* Also the projection table: the split follows from it. */
+                    const size_t project_n = (size_t)heads * tokens;
+                    float *proj = malloc(project_n * sizeof(*proj));
+                    if (proj && h3_gpu_submit(handle) &&
+                        h3_gpu_tensor_read_f32(projection, proj, project_n) &&
+                        h3_gpu_begin(handle)) {
+                        snprintf(path, sizeof(path), "%s/proj.bin", dir_dump);
+                        f = fopen(path, "wb");
+                        if (f) {
+                            fwrite(proj, sizeof(float), project_n, f);
+                            fclose(f);
+                        }
+                    }
+                    free(proj);
+                    direction_dumped = 1;
+                    fprintf(stderr, "h3: root direction dumped (%zu nodes)\n",
+                            nodes);
+                }
+                free(w);
+                free(bias);
+            }
+            {
+                id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                [encoder setComputePipelineState:partition];
+                [encoder setBuffer:TENSOR(projection).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(tmp).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(tables).buffer offset:0 atIndex:3];
+                [encoder setBuffer:TENSOR(tables).buffer offset:offset_bytes atIndex:4];
+                [encoder setBuffer:TENSOR(tables).buffer offset:2 * offset_bytes atIndex:5];
+                [encoder setBytes:&args length:sizeof(args) atIndex:6];
+                [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [encoder endEncoding];
+                h3_reblock_profile_mark(gpu, H3_RB_PARTITION);
+            }
+            {
+                id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                [encoder setComputePipelineState:copy];
+                [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(tmp).buffer offset:0 atIndex:1];
+                [encoder setBytes:&args length:sizeof(args) atIndex:2];
+                [encoder dispatchThreads:MTLSizeMake((NSUInteger)heads * region, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [encoder endEncoding];
+                h3_reblock_profile_mark(gpu, H3_RB_COPY);
+            }
+        }
+        /* The leaves are numbered in tree order, so the final index array is the
+         * layout: perm[start + t] = start + idx[t]. */
+        {
+            id<MTLComputePipelineState> pipeline =
+                h3_gpu_pipeline(gpu, @"h3_reblock_perm_f32");
+            if (!pipeline) return 0;
+            h3_reblock_args perm_args = args;
+            perm_args.nodes = level_nodes[0];
+            perm_args.node_base = 0;
+            perm_args.stride = 1;
+            id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:TENSOR(perm).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(idx).buffer offset:0 atIndex:1];
+            [encoder setBytes:&perm_args length:sizeof(perm_args) atIndex:2];
+            [encoder dispatchThreads:MTLSizeMake((NSUInteger)table, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder endEncoding];
+        }
+    }
+    return 1;
+}
+
+int h3_gpu_reblock_gather(h3_gpu *opaque, const h3_gpu_tensor *query,
+                          const h3_gpu_tensor *key, const h3_gpu_tensor *value,
+                          h3_gpu_tensor *query_out, h3_gpu_tensor *key_out,
+                          h3_gpu_tensor *value_out,
+                          const h3_gpu_tensor *perm_query,
+                          const h3_gpu_tensor *perm_key,
+                          uint32_t tokens, uint32_t heads, int head_major,
+                          int q_reuse_k) {
+    H3GPU *gpu = GPU(opaque);
+    if (!tokens || !heads || !h3_gpu_require_command(gpu)) return 0;
+    const size_t elements = (size_t)tokens * heads * H3_SPARSE_HEAD;
+    const size_t perm_elements = (size_t)tokens * heads;
+    id<MTLComputePipelineState> gather = h3_gpu_pipeline(gpu, @"h3_reblock_gather_bf16");
+    if (!gather) return 0;
+    if (!h3_gpu_require_elements(gpu, query, elements, @"reblock query") ||
+        !h3_gpu_require_elements(gpu, key, elements, @"reblock key") ||
+        !h3_gpu_require_elements(gpu, value, elements, @"reblock value") ||
+        !h3_gpu_require_elements(gpu, query_out, elements, @"reblock query out") ||
+        !h3_gpu_require_elements(gpu, key_out, elements, @"reblock key out") ||
+        !h3_gpu_require_elements(gpu, value_out, elements, @"reblock value out") ||
+        !h3_gpu_require_elements(gpu, perm_query, perm_elements, @"reblock query perm") ||
+        !h3_gpu_require_elements(gpu, perm_key, perm_elements, @"reblock key perm")) return 0;
+    h3_reblock_args args = {0};
+    args.tokens = tokens;
+    args.heads = heads;
+    args.head_major = head_major ? 1u : 0u;
+    const uint32_t chunks = H3_SPARSE_HEAD / 8;
+    const NSUInteger threads = (NSUInteger)tokens * heads * chunks;
+    @autoreleasepool {
+        for (int side = 0; side < 3; side++) {
+            const h3_gpu_tensor *source = side == 0 ? query :
+                (side == 1 ? key : value);
+            h3_gpu_tensor *target = side == 0 ? query_out :
+                (side == 1 ? key_out : value_out);
+            const h3_gpu_tensor *perm = (side == 0 && !q_reuse_k)
+                ? perm_query : perm_key;
+            id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:gather];
+            [encoder setBuffer:TENSOR(source).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(target).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(perm).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+            [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder endEncoding];
+        }
+    }
+    return 1;
+}
+
+int h3_gpu_reblock_build(h3_gpu *opaque, const h3_gpu_tensor *query,
+                         const h3_gpu_tensor *key,
+                         const h3_gpu_tensor *value,
+                         h3_gpu_tensor *query_out, h3_gpu_tensor *key_out,
+                         h3_gpu_tensor *value_out,
+                         h3_gpu_tensor *perm_query, h3_gpu_tensor *perm_key,
+                         h3_gpu_tensor *m2,
+                         h3_gpu_tensor *idx, h3_gpu_tensor *tmp,
+                         h3_gpu_tensor *node_v, h3_gpu_tensor *node_w,
+                         h3_gpu_tensor *node_bias, h3_gpu_tensor *node_mean,
+                         h3_gpu_tensor *projection,
+                         h3_gpu_tensor *tables, uint32_t table_stride,
+                         const uint32_t *level_nodes,
+                         const uint32_t *level_bases, uint32_t levels,
+                         uint32_t tokens, uint32_t heads, uint32_t start,
+                         uint32_t region, int head_major, int q_reuse_k,
+                         float ridge) {
+    H3GPU *gpu = GPU(opaque);
+    if (!levels || region < H3_SPARSE_BLOCK) return 0;
+    if (!h3_gpu_require_command(gpu)) return 0;
+    h3_reblock_profile_begin();
+    size_t elements = (size_t)tokens * heads * H3_SPARSE_HEAD;
+    uint32_t nodes_max = 1;
+    for (uint32_t level = 0; level < levels; level++)
+        nodes_max = level_nodes[level] > nodes_max ? level_nodes[level]
+                                                   : nodes_max;
+    h3_reblock_args m2_args = {0};
+    m2_args.tokens = tokens;
+    m2_args.heads = heads;
+    m2_args.start = start;
+    m2_args.region = region;
+    m2_args.head_major = head_major ? 1u : 0u;
+    m2_args.ridge = ridge;
+    /* M2 sampling: always about 512 tokens. A fixed stride starved small
+     * canvases (3095 tokens gave 48 samples for a 128x128 second moment, which is
+     * rank-deficient and turns the whole metric into the ridge). */
+    m2_args.stride = region > 2048 ? region / 2048 : 1;
+    if (m2_args.stride < 1) m2_args.stride = 1;
+
+    id<MTLComputePipelineState> m2_pipeline =
+        h3_gpu_pipeline(gpu, @"h3_reblock_m2_f32");
+    id<MTLComputePipelineState> cholesky =
+        h3_gpu_pipeline(gpu, @"h3_reblock_cholesky_f32");
+    if (!m2_pipeline || !cholesky) return 0;
+    if (!h3_gpu_require_elements(gpu, query, elements, @"reblock query") ||
+        !h3_gpu_require_elements(gpu, key, elements, @"reblock key") ||
+        !h3_gpu_require_elements(gpu, value, elements, @"reblock value") ||
+        !h3_gpu_require_elements(gpu, query_out, elements, @"reblock query out") ||
+        !h3_gpu_require_elements(gpu, key_out, elements, @"reblock key out") ||
+        !h3_gpu_require_elements(gpu, value_out, elements, @"reblock value out") ||
+        !h3_gpu_require_elements(gpu, m2,
+                                 (size_t)heads * H3_SPARSE_HEAD * H3_SPARSE_HEAD,
+                                 @"reblock m2")) return 0;
+
+    if (getenv("H3_REBLOCK_DEBUG"))
+        fprintf(stderr, "h3: reblock build start heads %u tokens %u region %u\n",
+                heads, tokens, region);
+    /* One chain capture per process, on the first build's query tree, so it
+     * lines up with the QKV and permutation dumps for the same block/step. */
+    static int chain_done;
+    const char *chain_env = getenv("H3_REBLOCK_DUMP_CHAIN");
+    int dump_chain = chain_env && *chain_env && !chain_done;
+    h3_reblock_profile_last = mach_absolute_time();
+    /* q_reuse_k (Spark's shipped layout) builds only the K/V tree from Q's
+     * second moment and reuses that permutation for Q too. Opt-in only: on
+     * h3.c's own Q/K/V it has 7-25% higher attention error than two trees. */
+    const int first_side = q_reuse_k ? 1 : 0;
+    for (int side = first_side; side < 2; side++) {
+        if (getenv("H3_REBLOCK_DEBUG"))
+            fprintf(stderr, "h3: reblock side %d m2\n", side);
+        const h3_gpu_tensor *source = side == 0 ? query : key;
+        /* Spark clusters each side in the OTHER side's second-moment space:
+         * queries are grouped by which keys they will meet, keys by which
+         * queries will look at them. Using each side's own moment instead
+         * produced layouts that were measurably worse than the sequence order. */
+        const h3_gpu_tensor *moment = side == 0 ? key : query;
+        h3_gpu_tensor *perm = side == 0 ? perm_query : perm_key;
+        @autoreleasepool {
+            id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:m2_pipeline];
+            [encoder setBuffer:TENSOR(moment).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(m2).buffer offset:0 atIndex:1];
+            [encoder setBytes:&m2_args length:sizeof(m2_args) atIndex:2];
+            [encoder dispatchThreadgroups:MTLSizeMake(heads, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [encoder endEncoding];
+            encoder = [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:cholesky];
+            [encoder setBuffer:TENSOR(m2).buffer offset:0 atIndex:0];
+            [encoder setBytes:&m2_args length:sizeof(m2_args) atIndex:1];
+            [encoder dispatchThreadgroups:MTLSizeMake(heads, 1, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder endEncoding];
+            h3_reblock_profile_mark(gpu, H3_RB_OTHER);
+        }
+        if (getenv("H3_REBLOCK_DEBUG"))
+            fprintf(stderr, "h3: reblock side %d tree\n", side);
+        const char *factor_dump = getenv("H3_REBLOCK_DUMP_FACTOR");
+        static int factor_dumped;
+        if (factor_dump && *factor_dump && side == 1 && !factor_dumped) {
+            /* One-shot: the factor of the key tree, so an external reference can
+             * check the ridge + Cholesky against numpy on the same Q/K. */
+            const size_t values = (size_t)heads * H3_SPARSE_HEAD * H3_SPARSE_HEAD;
+            float *host = malloc(values * sizeof(*host));
+            if (host && h3_gpu_submit(opaque) &&
+                h3_gpu_tensor_read_f32(m2, host, values) &&
+                h3_gpu_begin(opaque)) {
+                FILE *f = fopen(factor_dump, "wb");
+                if (f) {
+                    fwrite(host, sizeof(float), values, f);
+                    fclose(f);
+                }
+                factor_dumped = 1;
+                fprintf(stderr, "h3: key factor dumped (%zu values)\n", values);
+            }
+            free(host);
+        }
+        /* In single-tree mode side 1 is the only tree, so keep the one-shot
+         * capture alive until h3_gpu_reblock_tree consumes it. */
+        if (side == 1 && !q_reuse_k) dump_chain = 0;
+        if (!h3_gpu_reblock_tree(gpu, source, m2, perm, idx, tmp, node_v,
+                                 node_w, node_bias, node_mean, projection,
+                                 tables, table_stride, level_nodes, level_bases,
+                                 levels, nodes_max, tokens, heads, start,
+                                 region, head_major, side, dump_chain)) return 0;
+    }
+    if (getenv("H3_REBLOCK_DEBUG"))
+        fprintf(stderr, "h3: reblock trees built (levels %u, nodes_max %u)\n",
+                levels, nodes_max);
+    if (chain_env && *chain_env) chain_done = 1;
+    if (!h3_gpu_reblock_gather(opaque, query, key, value, query_out, key_out,
+                               value_out, perm_query, perm_key, tokens, heads,
+                               head_major, q_reuse_k)) return 0;
+    if (getenv("H3_REBLOCK_DEBUG")) {
+        const uint32_t chunks = H3_SPARSE_HEAD / 8;
+        fprintf(stderr, "h3: reblock gather encoded (threads %lu)\n",
+                (unsigned long)((size_t)tokens * heads * chunks));
+    }
+    h3_reblock_profile_mark(gpu, H3_RB_OTHER);
+    h3_reblock_profile_report(2);
+    return 1;
 }
 
 int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *opaque, h3_gpu_tensor *output,

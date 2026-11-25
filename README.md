@@ -1537,9 +1537,49 @@ sparse step. On a real 1344x768 / 73-frame canvas the
 head-major fix turned the default path from corrupt block-noise into an
 identifiable image (PSNR vs dense 11.7 dB -> 16.3 dB at tau 1.3), but heavy
 tail collapsing still costs quality and time; see `outputs/sparse73/REPORT.md`.
-Treat the route as an experiment lever for very large canvases, not a default
-speedup on this engine. The sparse attention kernel is a one-pass bf16
-`simdgroup_matrix` MMA that mirrors mmh3's `mpp_sparse_attention_128`
+`--sparse-mass entropy` replaces a tail tile's `log|B|` mass with the within-tile
+log-sum-exp at the pooled key: the one Spark-Attn tail variant that survived a
+real-tensor comparison, kept opt-in because its gain sits inside run-to-run
+variance. `H3_SPARSE_DUMP_QKV=<dir>` plus `H3_SPARSE_DUMP_AT=block:step,...`
+writes the post-RoPE Q/K/V the sparse path actually consumed (one capture per
+spec, so classifier-free guidance's second pass cannot overwrite the sample a
+`H3_SPARSE_DUMP_MASS` table refers to); `H3_SPARSE_DIAG=1` reports the sparse
+attention error against a dense SDPA reference, and `H3_SPARSE_DIAG_AT=block:step,...`
+restricts that reference to a few blocks so a 17k-token production canvas does
+not pay for a dense pass at every layer and step. `outputs/spark_full/reference.py` scores
+tail and layout variants against dense attention on those tensors, and
+`outputs/spark_full/VERDICT.md` records why Spark's weighted-K/V tails are
+measured and not shipped. `--sparse-reblock` remains an opt-in quality layout:
+its permutation and full-route equivalence are verified, and the current
+stride-4 / five-iteration two-tree build is 77.5 ms versus 94.1 ms for the older
+stride-2 / three-iteration setting on 3211-token QKV (−17.6%). On a 17,323-token
+production canvas the full run changed only from 4m38s to 4m37s, so Reblock is
+not a default speedup. `--sparse-tail-query` enables Spark/ComfyUI's per-query
+pooled-key tail: on the 3211-token Reblock replay it lowers mean |sparse-dense|
+from 0.079419 to 0.070576. The matched 768x1344 / 22-frame / 6-step production
+A/B measured +2.34 s (+1.24%) whole-process wall and +1.56 s (+1.41%) denoise
+versus Sol's legacy tail; a 17,380-token real-QKV replay measured 469.5 -> 533.0
+ms/step (+13.5%) for Reblock + routing + attention. Rendered tail-vs-Sol MAD was
+only 0.214/255 and did not rescue the tested Sol recipe's collapsed output
+(PSNR 10.83 dB vs dense), so query-tail remains opt-in and is not a quality fix.
+Subsequent kernel work removed redundant Top-K reduction arithmetic, specialized
+legacy/query-tail attention, and converted query-tail K/V to BF16 once per sparse
+call instead of once per query tile. Routes and outputs stayed bit-identical; on a
+17,398-token production-shaped synthetic replay, query-tail attention plus cast fell
+from 284.54 to 243.60 ms for Sol (−14.4%) and 305.81 to 242.26 ms for Spark (−20.8%),
+without increasing sparsity or changing Reblock. See `outputs/spark_full/VERDICT.md`
+section 16.
+The full-sparse Top-K 0.1 + Reblock recipe is not production-safe on this canvas;
+dense remains the default. See `outputs/spark_full/e2e_query_tail/report.md` and
+`outputs/spark_full/VERDICT.md` section 11. `H3_REBLOCK_STRIDE=1` restores the
+exhaustive, bit-identical layout; `H3_REBLOCK_Q_REUSE_K=1` builds only the K/V tree
+and shares its permutation
+with Q (Spark's shipped `q_reuse_k`, ~37% faster to build but 15.7–29.5% higher
+attention error on the 17,323-token replay). The engine now frees Reblock buffers
+on canvas changes and shutdown.
+
+The sparse attention kernel is a one-pass bf16 `simdgroup_matrix` MMA that mirrors
+mmh3's `mpp_sparse_attention_128`
 (online-softmax output in plain registers, bf16 P@V, direct V loads). It is the
 only sparse path: the original scalar kernel (a +41% regression vs dense) and
 the f32×f32 two-pass kernel were removed, so `--attention sol` needs no env
@@ -1558,6 +1598,33 @@ dense (the pooled-tail cost, a separate quality line); the quality/speed sweet
 spot is `--sparse-start 2 --sparse-tau 2.5` (dense first half of a 4-step
 schedule). See
 `outputs/sparse73/OPTIMIZATION.md`.
+
+**Spark-style fixed budget** (`--sparse-topk 0.1`, requires `--attention sol`):
+replaces Sol-Attn's `tau * std` score threshold with a fixed Top-K budget.
+Each (head, query tile) routes `ceil(ratio * tiles)` key tiles by pooled score,
+bisected over the threadgroup scores (12 steps); the sink prefix, self ±1 and
+dense query rows stay exact outside the budget. This addresses tau's failure
+mode on flat early attention, where few tiles clear the threshold and the run
+collapses towards dense cost. The original `h3_sol_route_f32` is untouched;
+`h3_topk_route_f32` shares the same routes/counts/tails contract and attention
+kernel, so `ratio=0` is bit-identical to the tau path. At 22,290 tokens / 56
+heads the routed fraction is 0.0686 / 0.1172 / 0.2173 / 0.3174 for ratios
+0.05 / 0.10 / 0.20 / 0.30 (a constant ~0.017 static baseline), and full-chain
+attention at 0.10 measures 472 ms versus 472 ms for tau 1.30 — the budget buys
+predictability, not a faster kernel on uniform synthetic data. The serve API
+accepts `sparse-topk` as well. `--sparse-topk-blocks N` overrides the ratio with
+a fixed score-driven tile count (zero keeps the ratio); at 3211 tokens, six fixed
+blocks match `--sparse-topk 0.1` byte for byte because both select
+`ceil(0.1 * 51)`. Sparse attention now automatically writes the layout consumed
+by the following int8 head-major output projection when the engine's layout
+prerequisites hold. This is a correctness requirement, not an opt-in speed mode:
+the former row-major default transposed heads and tokens at the projection
+boundary and collapsed 56-frame Pika Flex renders. `--sparse-output-head-major`
+and the matching serve field remain accepted as compatibility flags; no
+in-situ speedup is claimed. The serve API accepts `sparse-topk-blocks`,
+`sparse-tail-query`, `sparse-output-head-major`, `sparse-reblock`, and
+`sparse-mass` too. Gate: `./h3_sparse_test topk CASE 0.10`, or
+`H3_SPARSE_TOPK_TEST=0.10 ./h3_sparse_big_test`.
 
 **Resident server** (`h3 serve -d MODEL_DIR`): loads the model once and answers
 HTTP jobs serially on `127.0.0.1` (default port 8718, `--port N`). Endpoints:
@@ -1737,3 +1804,33 @@ at every size for A/B comparison.
 The native baseline targets the original `FL2VA/` and `Ref2VA/` checkpoint
 trees. Model phases are loaded and released separately so the 33B transformer,
 Qwen encoder, and decoders never have to coexist in unified memory.
+
+## Experimental sparse attention
+
+Dense attention remains the default. Sol/Spark-style routing is opt-in through
+`--attention sol`, `--sparse-topk R`, optional `--sparse-reblock`, and optional
+`--sparse-tail-query`. These paths are experimental and are not production
+quality presets.
+
+A full-budget request (`--sparse-topk 1.0`, or a fixed block budget covering all
+tiles) now dispatches directly to dense SDPA. Routing every tile through the
+sparse kernel has no speed or memory benefit, and its tile-wise online softmax
+rounds differently from dense SDPA. The dense dispatch provides a reliable
+exact-reference mode; partial-budget routing and all defaults are unchanged.
+
+The 56-frame, 1344x768, six-step Singularity + Pika Flex validation initially
+found that every Top-K 0.2 variant collapsed to a flat gray/brown field. The
+root cause was an output-layout mismatch: sparse attention wrote
+`[token,head,dim]` while the following int8 projection read `[head,token,dim]`.
+The engine now matches those layouts automatically. With head-major output,
+LapVar rises from about 51 to 425 (dense 408), the scene is restored, and the
+automatic and explicit-layout runs are byte-identical on all 56 frames. The
+no-statistics explicit-layout run took 350.30 s versus dense's 395.72 s, with
+denoise at 247.72 s versus 300.73 s; sampled PSNR versus dense is 19.94 dB, so
+this remains a non-exact experimental approximation rather than a dense
+replacement. The full-budget dense-dispatch control matches dense byte-for-byte
+on all 56 frames. See
+[`outputs/spark_full/VERDICT.md`](outputs/spark_full/VERDICT.md) and the
+[reproducible report](outputs/spark_full/e2e_spark_long/flex56/report.md) for
+timings, quality metrics, and scope limits. This is an h3.c Spark-style path,
+not a complete reproduction of upstream Spark-H3.

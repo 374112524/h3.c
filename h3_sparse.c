@@ -13,13 +13,23 @@ struct h3_sparse_plan {
     h3_gpu_tensor *pooled_query;
     h3_gpu_tensor *pooled_key;
     h3_gpu_tensor *pooled_value;
+    /* BF16 tail summaries converted once per sparse call for query-tail. */
+    h3_gpu_tensor *tail_key;
+    h3_gpu_tensor *tail_value;
     h3_gpu_tensor *key_mean;
     h3_gpu_tensor *key_variance;
+    /* One log-mass per (head, tile) for the entropy tail. */
+    h3_gpu_tensor *key_mass;
     /* Tile indices per (head, query tile): 16-bit values, so the storage is
      * allocated as BF16-sized and read as ushort by the kernel. */
     h3_gpu_tensor *routes;
     h3_gpu_tensor *counts;
     h3_gpu_tensor *tails;
+    /* Lazily allocated only for the opt-in global-anchor Reweight tail. */
+    h3_gpu_tensor *anchor;
+    h3_gpu_tensor *weighted_key;
+    h3_gpu_tensor *weighted_value;
+    h3_gpu_tensor *weighted_mass;
 };
 
 static void sparse_fail(char *error, size_t error_size, const char *format,
@@ -83,7 +93,10 @@ h3_sparse_plan *h3_sparse_plan_new(h3_gpu *gpu, const h3_layout *layout,
     plan->args.sink_key_end = (uint32_t)prefix_blocks;
     plan->args.sink_query_begin = (uint32_t)(audio_start / H3_SPARSE_BLOCK);
     plan->args.sink_query_end = (uint32_t)prefix_blocks;
+    plan->args.video_begin = (uint32_t)video_start;
+    plan->args.video_end = (uint32_t)tokens;
     plan->args.tau = tau;
+    plan->args.topk_ratio = 0.0f;
     /* The routing decisions are a softmax over log2 scores, so the scale of
      * 1/sqrt(128) becomes one over sqrt(128) times log2(e). */
     plan->args.log2_scale = (float)(1.0 / sqrt((double)H3_SPARSE_HEAD)) *
@@ -101,14 +114,15 @@ h3_sparse_plan *h3_sparse_plan_new(h3_gpu *gpu, const h3_layout *layout,
     plan->key_mean = h3_gpu_tensor_new_f32(gpu, (size_t)heads * H3_SPARSE_HEAD);
     plan->key_variance = h3_gpu_tensor_new_f32(gpu, (size_t)heads *
                                                H3_SPARSE_HEAD);
+    plan->key_mass = h3_gpu_tensor_new_f32(gpu, rows);
     /* A row routes at most every tile, so the table is rows * tiles wide even
      * though a real run routes a fraction of that. */
     plan->routes = h3_gpu_tensor_new_bf16(gpu, rows * tiles);
     plan->counts = h3_gpu_tensor_new_f32(gpu, rows);
     plan->tails = h3_gpu_tensor_new_f32(gpu, rows * (H3_SPARSE_HEAD + 2));
     if (!plan->pooled_query || !plan->pooled_key || !plan->pooled_value ||
-        !plan->key_mean || !plan->key_variance || !plan->routes ||
-        !plan->counts || !plan->tails) {
+        !plan->key_mean || !plan->key_variance || !plan->key_mass ||
+        !plan->routes || !plan->counts || !plan->tails) {
         h3_sparse_plan_free(plan);
         sparse_fail(error, error_size, "out of memory allocating sparse "
                     "attention buffers: %s", h3_gpu_error(gpu));
@@ -117,17 +131,94 @@ h3_sparse_plan *h3_sparse_plan_new(h3_gpu *gpu, const h3_layout *layout,
     return plan;
 }
 
+int h3_sparse_plan_debug_dump(const h3_sparse_plan *plan, const char *path) {
+    if (!plan || !path) return 0;
+    const size_t rows = (size_t)plan->args.tiles * plan->args.heads;
+    const size_t route_n = rows * plan->args.tiles;
+    const size_t tail_n = rows * (H3_SPARSE_HEAD + 2);
+    const size_t pooled_n = rows * H3_SPARSE_HEAD;
+    uint16_t *routes = (uint16_t *)malloc(route_n * sizeof(uint16_t));
+    float *counts = (float *)malloc(rows * sizeof(float));
+    float *tails = (float *)malloc(tail_n * sizeof(float));
+    float *pk = (float *)malloc(pooled_n * sizeof(float));
+    int ok = routes && counts && tails && pk;
+    if (ok)
+        ok = h3_gpu_tensor_read_bf16(plan->routes, routes, route_n) &&
+             h3_gpu_tensor_read_f32(plan->counts, counts, rows) &&
+             h3_gpu_tensor_read_f32(plan->tails, tails, tail_n) &&
+             h3_gpu_tensor_read_f32(plan->pooled_key, pk, pooled_n);
+    if (ok) {
+        FILE *f = fopen(path, "wb");
+        if (!f) ok = 0;
+        else {
+            ok = fwrite(routes, sizeof(uint16_t), route_n, f) == route_n &&
+                 fwrite(counts, sizeof(float), rows, f) == rows &&
+                 fwrite(tails, sizeof(float), tail_n, f) == tail_n &&
+                 fwrite(pk, sizeof(float), pooled_n, f) == pooled_n;
+            fclose(f);
+        }
+    }
+    free(routes);
+    free(counts);
+    free(tails);
+    free(pk);
+    return ok;
+}
+
 void h3_sparse_plan_free(h3_sparse_plan *plan) {
     if (!plan) return;
     h3_gpu_tensor_free(plan->pooled_query);
     h3_gpu_tensor_free(plan->pooled_key);
     h3_gpu_tensor_free(plan->pooled_value);
+    h3_gpu_tensor_free(plan->tail_key);
+    h3_gpu_tensor_free(plan->tail_value);
     h3_gpu_tensor_free(plan->key_mean);
     h3_gpu_tensor_free(plan->key_variance);
+    h3_gpu_tensor_free(plan->key_mass);
     h3_gpu_tensor_free(plan->routes);
     h3_gpu_tensor_free(plan->counts);
     h3_gpu_tensor_free(plan->tails);
+    h3_gpu_tensor_free(plan->anchor);
+    h3_gpu_tensor_free(plan->weighted_key);
+    h3_gpu_tensor_free(plan->weighted_value);
+    h3_gpu_tensor_free(plan->weighted_mass);
     free(plan);
+}
+
+int h3_sparse_plan_debug_reweight(const h3_sparse_plan *plan, const char *path) {
+    if (!plan || !path || !plan->weighted_key) return 0;
+    const size_t anchor_n = (size_t)plan->args.heads * H3_SPARSE_HEAD;
+    const size_t summary_n = (size_t)plan->args.heads * plan->args.tiles *
+                             H3_SPARSE_HEAD;
+    const size_t mass_n = (size_t)plan->args.heads * plan->args.tiles;
+    float *anchor = malloc(anchor_n * sizeof(*anchor));
+    float *key = malloc(summary_n * sizeof(*key));
+    float *value = malloc(summary_n * sizeof(*value));
+    float *mass = malloc(mass_n * sizeof(*mass));
+    int ok = anchor && key && value && mass &&
+        h3_gpu_tensor_read_f32(plan->anchor, anchor, anchor_n) &&
+        h3_gpu_tensor_read_f32(plan->weighted_key, key, summary_n) &&
+        h3_gpu_tensor_read_f32(plan->weighted_value, value, summary_n) &&
+        h3_gpu_tensor_read_f32(plan->weighted_mass, mass, mass_n);
+    if (ok) {
+        FILE *f = fopen(path, "wb");
+        ok = f != NULL;
+        if (f) {
+            uint32_t header[3] = { plan->args.tokens, plan->args.heads,
+                                   plan->args.tiles };
+            ok = fwrite(header, sizeof(header), 1, f) == 1 &&
+                 fwrite(anchor, sizeof(float), anchor_n, f) == anchor_n &&
+                 fwrite(key, sizeof(float), summary_n, f) == summary_n &&
+                 fwrite(value, sizeof(float), summary_n, f) == summary_n &&
+                 fwrite(mass, sizeof(float), mass_n, f) == mass_n;
+            fclose(f);
+        }
+    }
+    free(anchor);
+    free(key);
+    free(value);
+    free(mass);
+    return ok;
 }
 
 int h3_sparse_plan_fits(const h3_sparse_plan *plan, const h3_layout *layout,
@@ -151,6 +242,38 @@ int h3_sparse_plan_fits(const h3_sparse_plan *plan, const h3_layout *layout,
 
 void h3_sparse_plan_set_head_major(h3_sparse_plan *plan, int head_major) {
     if (plan) plan->args.head_major = head_major ? 1u : 0u;
+}
+
+void h3_sparse_plan_set_topk(h3_sparse_plan *plan, float ratio) {
+    if (plan) plan->args.topk_ratio = ratio > 0.0f ? ratio : 0.0f;
+}
+
+void h3_sparse_plan_set_key_mass(h3_sparse_plan *plan, int enabled) {
+    if (plan) plan->args.key_mass = enabled ? 1u : 0u;
+}
+
+void h3_sparse_plan_set_reblock(h3_sparse_plan *plan, int enabled) {
+    if (plan) plan->args.reblock = enabled ? 1u : 0u;
+}
+
+void h3_sparse_plan_set_tail_query(h3_sparse_plan *plan, int enabled) {
+    if (plan) plan->args.tail_query = enabled ? 1u : 0u;
+}
+
+void h3_sparse_plan_set_topk_blocks(h3_sparse_plan *plan, uint32_t blocks) {
+    if (plan) plan->args.topk_blocks = blocks;
+}
+
+void h3_sparse_plan_set_output_head_major(h3_sparse_plan *plan, int enabled) {
+    if (plan) plan->args.output_head_major = enabled ? 1u : 0u;
+}
+
+void h3_sparse_plan_set_reweight(h3_sparse_plan *plan, int enabled) {
+    if (!plan) return;
+    plan->args.reweight = enabled ? 1u : 0u;
+    /* Reweight is defined per real query; a block-centroid tail would discard
+     * the anchor-weighted log-mass it just computed. */
+    if (enabled) plan->args.tail_query = 1;
 }
 
 uint32_t h3_sparse_plan_tokens(const h3_sparse_plan *plan) {

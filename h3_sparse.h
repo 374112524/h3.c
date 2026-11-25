@@ -85,5 +85,12 @@ int h3_sparse_routed_fraction(const h3_sparse_plan *plan, double *fraction);
  * always-exact adjacency/sink baseline) to tell a flat-attention collapse from
  * a routing bug. Reads the counts table only. */
 void h3_sparse_route_diag(const h3_sparse_plan *plan, int step);
+/* Diagnostic: dump the last routing pass (routes, counts, tails) to a binary
+ * file so determinism can be isolated to the routing stage. */
+int h3_sparse_plan_debug_dump(const h3_sparse_plan *plan, const char *path);
+/* Diagnostic: dump the Reweight anchor, raw weighted K/V and log-mass after a
+ * submitted pass. Layout is u32 tokens, heads, tiles, then F32 anchor[heads*128],
+ * weighted_key/value[heads*tiles*128], weighted_mass[heads*tiles]. */
+int h3_sparse_plan_debug_reweight(const h3_sparse_plan *plan, const char *path);
 
 #endif /* H3_SPARSE_H */

@@ -5496,9 +5496,17 @@ inline float h3_sparse_reduce(float value, threadgroup float *scratch,
     value = MAXIMUM ? simd_max(value) : simd_sum(value);
     if (lane == 0) scratch[simd] = value;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float result = scratch[0];
-    for (uint i = 1; i < 8; i++)
-        result = MAXIMUM ? max(result, scratch[i]) : result + scratch[i];
+    /* The eight partials are identical for every thread. Reduce them once in
+     * SIMD0/lane0, preserving the original left-to-right arithmetic order. */
+    if (simd == 0 && lane == 0) {
+        float result = scratch[0];
+        for (uint i = 1; i < 8; i++)
+            result = MAXIMUM ? max(result, scratch[i]) : result + scratch[i];
+        scratch[0] = result;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float result = scratch[0];
+    /* Protect scratch[0] from the next reduction's SIMD0 write. */
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return result;
 }
@@ -5585,6 +5593,199 @@ kernel void h3_sparse_center_keys_f32(
     key_variance[head * h3_sparse_head + d] = squares / float(tiles);
 }
 
+/* Convert query-tail summaries once per sparse call instead of once per query
+ * tile in the attention kernel. The arithmetic order matches the old inline
+ * conversion exactly, including Reweight's mean removal and entropy V scaling. */
+kernel void h3_sparse_tail_cast_bf16(
+                                device const float *pooled_key [[buffer(0)]],
+                                device const float *pooled_value [[buffer(1)]],
+                                device const float *key_mean [[buffer(2)]],
+                                device ushort *tail_key [[buffer(3)]],
+                                device ushort *tail_value [[buffer(4)]],
+                                constant h3_sparse_args &args [[buffer(5)]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    const uint total = args.heads * args.tiles * h3_sparse_head;
+    for (uint index = tid; index < total; index += 256) {
+        const uint d = index % h3_sparse_head;
+        const uint row = index / h3_sparse_head;
+        const uint tile = row % args.tiles;
+        const uint head = row / args.tiles;
+        const float length = h3_sparse_tile_length(args.tokens, tile);
+        float k = pooled_key[index];
+        float v = pooled_value[index];
+        if (args.reweight) {
+            k -= key_mean[head * h3_sparse_head + d];
+        } else if (args.key_mass) {
+            v /= length;
+        }
+        tail_key[index] = h3_f32_to_bf16(k);
+        tail_value[index] = h3_f32_to_bf16(v);
+    }
+}
+
+/* Per-(head, tile) log-mass for the entropy tail: log sum_i exp(kbar . k_i /
+ * sqrt(d)) - |kbar|^2 / sqrt(d), where kbar is the tile's mean key. By the
+ * first-order expansion of log-sum-exp around q = kbar this is the block's
+ * log-mass at the anchor kbar, and it equals the entropy of the within-tile
+ * softmax (Spark's derivation, docs/spark_reweight_derivation.md). One SIMD
+ * group per (head, tile): four channels a lane, one row at a time, so the
+ * running log-sum-exp lives in two registers and the key tile is read once. */
+kernel void h3_sparse_key_mass_f32(device const ushort *key [[buffer(0)]],
+                                   device const float *pooled_key [[buffer(1)]],
+                                   device float *key_mass [[buffer(2)]],
+                                   constant h3_sparse_args &args [[buffer(3)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_threadgroup]]) {
+    const uint tiles = args.tiles, heads = args.heads;
+    const uint head = group / tiles, tile = group % tiles;
+    const uint start = tile * h3_sparse_block;
+    const uint rows = min(h3_sparse_block, args.tokens - start);
+    const uint d = lane * 4;
+    if (head >= heads || rows == 0) return;
+    const uint64_t base = (uint64_t)head * tiles * h3_sparse_head + d;
+    const float4 kbar = *(device const float4 *)(pooled_key + base + (uint64_t)tile * h3_sparse_head);
+    float maximum = -INFINITY, total = 0.0f;
+    for (uint r = 0; r < rows; r++) {
+        const uint64_t at = h3_sparse_qkv_index(start + r, head, d, heads,
+                                                args.tokens, args.head_major);
+        const float4 k = h3_bf16x4_to_f32(*(const device ushort4 *)(key + at));
+        float partial = k.x * kbar.x + k.y * kbar.y + k.z * kbar.z + k.w * kbar.w;
+        const float z = simd_sum(partial) * rsqrt(float(h3_sparse_head));
+        const float next = max(maximum, z);
+        total = total * exp(maximum - next) + exp(z - next);
+        maximum = next;
+    }
+    const float norm = kbar.x * kbar.x + kbar.y * kbar.y +
+                       kbar.z * kbar.z + kbar.w * kbar.w;
+    const float self = simd_sum(norm) * rsqrt(float(h3_sparse_head));
+    if (lane == 0)
+        key_mass[(uint64_t)head * tiles + tile] = maximum + log(total) - self;
+}
+
+/* Spark-H3 global virtual-query Reweight. The anchor is the mean target-video
+ * query. Each tile then becomes a virtual KV pair weighted by the softmax of
+ * its keys around that anchor, with log-mass
+ *   m + log2(sum exp2(score - m)) - scale * anchor . weighted_key.
+ * This is the missing half of Spark's tail: plain tile means preserve mass but
+ * not which keys inside an unrouted tile carry it. */
+kernel void h3_sparse_reweight_anchor_bf16(
+                                device const ushort *query [[buffer(0)]],
+                                device float *anchor [[buffer(1)]],
+                                constant h3_sparse_args &args [[buffer(2)]],
+                                device const int *query_perm [[buffer(3)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    constexpr uint per_thread = 8;
+    constexpr uint lanes_per_head = h3_sparse_head / per_thread;
+    constexpr uint heads_per_group = 256 / lanes_per_head;
+    const uint head = group * heads_per_group + tid / lanes_per_head;
+    const uint d = (tid % lanes_per_head) * per_thread;
+    if (head >= args.heads) return;
+    float4 lo = float4(0.0f), hi = float4(0.0f);
+    uint selected = 0;
+    const uint begin = args.reblock ? 0u : args.video_begin;
+    const uint end = args.reblock ? args.tokens : args.video_end;
+    for (uint token = begin; token < end; token++) {
+        /* Reblocking moves video tokens across the original video boundary.
+         * The official anchor is over original video Q, so select through the
+         * new-row -> original-row permutation instead of a post-reblock slice. */
+        const uint source = args.reblock
+            ? uint(query_perm[(uint64_t)head * args.tokens + token]) : token;
+        if (source < args.video_begin || source >= args.video_end) continue;
+        const uint64_t at = h3_sparse_qkv_index(
+            token, head, d, args.heads, args.tokens, args.head_major);
+        lo += h3_bf16x4_to_f32(*(const device ushort4 *)(query + at));
+        hi += h3_bf16x4_to_f32(*(const device ushort4 *)(query + at + 4));
+        selected++;
+    }
+    const float inverse = 1.0f / float(max(selected, 1u));
+    device float4 *out = (device float4 *)(anchor +
+        (uint64_t)head * h3_sparse_head + d);
+    *out = lo * inverse;
+    out[1] = hi * inverse;
+}
+
+kernel void h3_sparse_reweight_summary_f32(
+                                device const ushort *key [[buffer(0)]],
+                                device const ushort *value [[buffer(1)]],
+                                device const float *anchor [[buffer(2)]],
+                                device float *weighted_key [[buffer(3)]],
+                                device float *weighted_value [[buffer(4)]],
+                                device float *weighted_mass [[buffer(5)]],
+                                constant h3_sparse_args &args [[buffer(6)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    const uint tiles = args.tiles, heads = args.heads;
+    const uint head = group / tiles, tile = group % tiles;
+    const uint start = tile * h3_sparse_block;
+    const uint rows = uint(h3_sparse_tile_length(args.tokens, tile));
+    const uint d = lane * 4;
+    const uint warp = tid / 32;
+    threadgroup float scores[h3_sparse_block];
+    threadgroup float dot_partial[h3_sparse_block * 4];
+    threadgroup float score_max, denominator;
+    const float4 a = *(device const float4 *)(anchor +
+        (uint64_t)head * h3_sparse_head + d);
+
+    /* Four warps cover four key rows per pass. Each warp reduces its dot over
+     * all 128 channels; only lane zero publishes the row score. */
+    for (uint r = warp; r < rows; r += 4) {
+        const uint64_t at = h3_sparse_qkv_index(
+            start + r, head, d, heads, args.tokens, args.head_major);
+        const float4 k = h3_bf16x4_to_f32(*(const device ushort4 *)(key + at));
+        const float partial = simd_sum(k.x * a.x + k.y * a.y +
+                                      k.z * a.z + k.w * a.w);
+        if (lane == 0) dot_partial[r * 4 + warp] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        for (uint r = 0; r < rows; r++) {
+            const float dot = dot_partial[r * 4] + dot_partial[r * 4 + 1] +
+                              dot_partial[r * 4 + 2] + dot_partial[r * 4 + 3];
+            scores[r] = dot * args.log2_scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float m = -INFINITY;
+        for (uint r = 0; r < rows; r++) m = max(m, scores[r]);
+        float sum = 0.0f;
+        for (uint r = 0; r < rows; r++) {
+            scores[r] = exp2(scores[r] - m);
+            sum += scores[r];
+        }
+        score_max = m;
+        denominator = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 sk = float4(0.0f), sv = float4(0.0f);
+    for (uint r = 0; r < rows; r++) {
+        const uint64_t at = h3_sparse_qkv_index(
+            start + r, head, d, heads, args.tokens, args.head_major);
+        const float w = scores[r];
+        sk += w * h3_bf16x4_to_f32(*(const device ushort4 *)(key + at));
+        sv += w * h3_bf16x4_to_f32(*(const device ushort4 *)(value + at));
+    }
+    sk /= denominator;
+    sv /= denominator;
+    const uint64_t out = ((uint64_t)head * tiles + tile) * h3_sparse_head + d;
+    *(device float4 *)(weighted_key + out) = sk;
+    *(device float4 *)(weighted_value + out) = sv;
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float correction = 0.0f;
+        const uint64_t base = (uint64_t)head * tiles * h3_sparse_head +
+                              (uint64_t)tile * h3_sparse_head;
+        for (uint channel = 0; channel < h3_sparse_head; channel++)
+            correction += anchor[(uint64_t)head * h3_sparse_head + channel] *
+                          weighted_key[base + channel];
+        weighted_mass[(uint64_t)head * tiles + tile] =
+            score_max + log2(denominator) - correction * args.log2_scale;
+    }
+}
+
 /* scores[t] = (query . pooled[t]) * scale for every tile, a SIMD group a
  * tile at a time. */
 inline void h3_sparse_pooled_scores(threadgroup const float *query,
@@ -5623,7 +5824,8 @@ kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
                              device ushort *routes [[buffer(4)]],
                              device float *counts [[buffer(5)]],
                              device float *tails [[buffer(6)]],
-                             constant h3_sparse_args &args [[buffer(7)]],
+                             device const float *key_mass [[buffer(7)]],
+                             constant h3_sparse_args &args [[buffer(8)]],
                              uint group [[threadgroup_position_in_grid]],
                              uint tid [[thread_position_in_threadgroup]],
                              uint simd [[simdgroup_index_in_threadgroup]],
@@ -5650,32 +5852,193 @@ kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
                             pooled_key + (uint64_t)head * tiles * h3_sparse_head,
                             tiles, log2_scale, scores, simd, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* The log-mass joins the score before routing, so the budget and the tail
+     * weights see the same block estimate: q . kbar / sqrt(d) + m. */
+    if (args.key_mass)
+        for (uint t = tid; t < tiles; t += 256)
+            scores[t] += key_mass[(uint64_t)head * tiles + t] * 1.4426950408889634f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float maximum = -FLT_MAX;
     for (uint t = tid; t < tiles; t += 256) {
         const bool flag = dense_query || scores[t] > threshold ||
-                          max(query, t) - min(query, t) <= 1 ||
+                          (!args.reblock &&
+                           max(query, t) - min(query, t) <= 1) ||
                           (t >= args.sink_key_begin && t < args.sink_key_end);
         exact[t] = flag ? 1 : 0;
         if (!flag) maximum = max(maximum, scores[t]);
     }
-    maximum = h3_sparse_reduce<true>(maximum, scratch, simd, lane);
-    float sum = 0.0f;
-    for (uint t = tid; t < tiles; t += 256) {
-        const float weight = exact[t] ? 0.0f : exp2(scores[t] - maximum);
-        scores[t] = weight;
-        sum = fma(weight, h3_sparse_tile_length(args.tokens, t), sum);
-    }
-    sum = h3_sparse_reduce<false>(sum, scratch, simd, lane);
+    if (!args.tail_query) {
+        maximum = h3_sparse_reduce<true>(maximum, scratch, simd, lane);
+        float sum = 0.0f;
+        for (uint t = tid; t < tiles; t += 256) {
+            const float length = h3_sparse_tile_length(args.tokens, t);
+            const float weight = exact[t] ? 0.0f : exp2(scores[t] - maximum);
+            /* The value pool is the tile's unnormalised sum, so the tail value
+             * needs the per-key weight. With log|B| mass the softmax weight of
+             * the whole block is weight * |B|; with the entropy mass the block
+             * already carries its own length, hence the divide. */
+            const float value_weight = args.key_mass ? weight / length : weight;
+            scores[t] = value_weight;
+            sum = fma(value_weight, length, sum);
+        }
+        sum = h3_sparse_reduce<false>(sum, scratch, simd, lane);
 
-    const float tail = h3_sparse_weighted_values(
-        scores, pooled_value + (uint64_t)head * tiles * h3_sparse_head, tiles,
-        halves, tid);
-    device float *out = tails + (uint64_t)row * h3_sparse_tail;
-    if (tid < h3_sparse_head) out[tid] = tail;
-    if (tid == 0) {
-        out[h3_sparse_head] = maximum;
-        out[h3_sparse_head + 1] = sum;
+        const float tail = h3_sparse_weighted_values(
+            scores, pooled_value + (uint64_t)head * tiles * h3_sparse_head, tiles,
+            halves, tid);
+        device float *out = tails + (uint64_t)row * h3_sparse_tail;
+        if (tid < h3_sparse_head) out[tid] = tail;
+        if (tid == 0) {
+            out[h3_sparse_head] = maximum;
+            out[h3_sparse_head + 1] = sum;
+        }
+    }
+
+    if (simd == 0) {
+        device ushort *route = routes + (uint64_t)row * tiles;
+        uint count = 0;
+        for (uint first = 0; first < tiles; first += 32) {
+            const uint t = first + lane;
+            const uint flag = t < tiles && exact[t];
+            const uint before = simd_prefix_exclusive_sum(flag);
+            if (flag) route[count + before] = ushort(t);
+            count += simd_sum(flag);
+        }
+        if (lane == 0) counts[row] = float(count);
+    }
+}
+
+/* Spark-style fixed-budget routing. Sol-Attn's tau * std rule lets flat early
+ * attention collapse most query rows into the tail, which costs more than dense
+ * SDPA; a fixed budget avoids that. The budget is ceil(topk_ratio * tiles)
+ * score-driven tiles per (head, query tile); the sink prefix, the self and
+ * adjacent tiles, and dense query rows stay exact outside the budget, as in
+ * Spark-H3's fixed Top-K configuration. Everything after the exact mask is
+ * identical to h3_sol_route_f32, so routes/counts/tails and the attention
+ * kernel are shared unchanged.
+ *
+ * The k-th largest score is found by bisection over the pooled scores (log2
+ * units): 20 steps resolve a float score to well below the bf16 rounding of
+ * the pool, and each step is one 256-thread reduction over the already-scored
+ * threadgroup array. Twelve steps resolve the 2048-score range to 1/4096 of
+ * its span, below the bf16 rounding of the pooled scores; twenty steps only
+ * added ~9% to the full chain without changing a single route.
+ */
+kernel void h3_topk_route_f32(device const float *pooled_query [[buffer(0)]],
+                              device const float *pooled_key [[buffer(1)]],
+                              device const float *pooled_value [[buffer(2)]],
+                              device const float *key_variance [[buffer(3)]],
+                              device ushort *routes [[buffer(4)]],
+                              device float *counts [[buffer(5)]],
+                              device float *tails [[buffer(6)]],
+                              device const float *key_mass [[buffer(7)]],
+                              constant h3_sparse_args &args [[buffer(8)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_position_in_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[h3_sparse_max_tiles];
+    threadgroup uchar exact[h3_sparse_max_tiles];
+    threadgroup float centroid[h3_sparse_head], halves[h3_sparse_head];
+    threadgroup float scratch[8];
+    const uint tiles = args.tiles;
+    const float log2_scale = args.log2_scale;
+    const uint query = group % tiles, head = group / tiles, row = group;
+    const bool dense_query =
+        query >= args.sink_query_begin && query < args.sink_query_end;
+
+    if (tid < h3_sparse_head)
+        centroid[tid] = pooled_query[(uint64_t)row * h3_sparse_head + tid];
+    /* h3_sparse_pooled_scores has no entry barrier: all eight SIMD groups read
+     * the 128 centroid lanes. The tau kernel gets this barrier for free from
+     * its preceding h3_sparse_reduce(spread); without it here, groups 1..7 can
+     * read centroid before group 0 has filled it, and the race changes which
+     * tiles the bisection routes (0.9% of route slots per launch). That tiny
+     * difference is then amplified by the six-step diffusion into a different
+     * image even at a fixed seed. */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    h3_sparse_pooled_scores(centroid,
+                            pooled_key + (uint64_t)head * tiles * h3_sparse_head,
+                            tiles, log2_scale, scores, simd, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* Same estimate as the tau kernel: the log-mass is part of the block
+     * score for both the budget and the tail weights. */
+    if (args.key_mass)
+        for (uint t = tid; t < tiles; t += 256)
+            scores[t] += key_mass[(uint64_t)head * tiles + t] * 1.4426950408889634f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = tid; t < tiles; t += 256) {
+        const bool flag = dense_query ||
+                          (!args.reblock &&
+                           max(query, t) - min(query, t) <= 1) ||
+                          (t >= args.sink_key_begin && t < args.sink_key_end);
+        exact[t] = flag ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint budget = args.topk_blocks
+        ? min(args.topk_blocks, tiles) : (uint)ceil(args.topk_ratio * (float)tiles);
+    if (budget > tiles) budget = tiles;
+    const float need = dense_query ? 0.0f : (float)budget;
+    float threshold = FLT_MAX;
+    if (need > 0.0f) {
+        float local_min = FLT_MAX, local_max = -FLT_MAX;
+        for (uint t = tid; t < tiles; t += 256) {
+            if (!exact[t]) {
+                local_min = min(local_min, scores[t]);
+                local_max = max(local_max, scores[t]);
+            }
+        }
+        /* Low stays at the minimum when there are fewer eligible tiles than
+         * the budget, which then selects every eligible tile below. */
+        float low = -h3_sparse_reduce<true>(-local_min, scratch, simd, lane);
+        float high = h3_sparse_reduce<true>(local_max, scratch, simd, lane);
+        for (uint step = 0; step < 12; step++) {
+            const float mid = 0.5f * (low + high);
+            float above = 0.0f;
+            for (uint t = tid; t < tiles; t += 256)
+                if (!exact[t] && scores[t] > mid) above += 1.0f;
+            above = h3_sparse_reduce<false>(above, scratch, simd, lane);
+            if (above >= need) low = mid;
+            else high = mid;
+        }
+        threshold = low;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = tid; t < tiles; t += 256)
+        if (!exact[t] && scores[t] >= threshold) exact[t] = 1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!args.tail_query) {
+        float maximum = -FLT_MAX;
+        for (uint t = tid; t < tiles; t += 256)
+            if (!exact[t]) maximum = max(maximum, scores[t]);
+        maximum = h3_sparse_reduce<true>(maximum, scratch, simd, lane);
+        float sum = 0.0f;
+        for (uint t = tid; t < tiles; t += 256) {
+            const float length = h3_sparse_tile_length(args.tokens, t);
+            const float weight = exact[t] ? 0.0f : exp2(scores[t] - maximum);
+            /* The value pool is the tile's unnormalised sum, so the tail value
+             * needs the per-key weight. With log|B| mass the softmax weight of
+             * the whole block is weight * |B|; with the entropy mass the block
+             * already carries its own length, hence the divide. */
+            const float value_weight = args.key_mass ? weight / length : weight;
+            scores[t] = value_weight;
+            sum = fma(value_weight, length, sum);
+        }
+        sum = h3_sparse_reduce<false>(sum, scratch, simd, lane);
+
+        const float tail = h3_sparse_weighted_values(
+            scores, pooled_value + (uint64_t)head * tiles * h3_sparse_head, tiles,
+            halves, tid);
+        device float *out = tails + (uint64_t)row * h3_sparse_tail;
+        if (tid < h3_sparse_head) out[tid] = tail;
+        if (tid == 0) {
+            out[h3_sparse_head] = maximum;
+            out[h3_sparse_head + 1] = sum;
+        }
     }
 
     if (simd == 0) {
@@ -6330,6 +6693,126 @@ inline void h3_sparse_attention_body(
     float2 acc_reg[16];
     for (uint j = 0; j < 16; j++) acc_reg[j] = float2(0.0f);
     float m = -INFINITY, s = 0.0f;
+
+    /* Query-granularity tail (ComfyUI Spark's default). The legacy route pass
+     * writes one tail per 64-query tile from the pooled query. Here each real
+     * query scores every pooled key itself. Work stays O(tiles), not O(tokens^2),
+     * and the result is merged immediately: no [head][token][128] tail buffer. */
+    float tail_m = -INFINITY, tail_s = 0.0f;
+    float2 tail_reg[16];
+    for (uint j = 0; j < 16; j++) tail_reg[j] = float2(0.0f);
+    if constexpr (TAIL_QUERY) {
+        for (uint t = tid; t < h3_sparse_max_tiles; t += 256)
+            tail_exact[t] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint route_count = uint(counts[row]);
+        device const ushort *tail_route = routes + (uint64_t)row * tiles;
+        for (uint i = tid; i < route_count; i += 256)
+            tail_exact[uint(tail_route[i])] = 1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const bfloat *pk = (device const bfloat *)pooled_key +
+            (uint64_t)head * tiles * D;
+        device const bfloat *pv = (device const bfloat *)pooled_value +
+            (uint64_t)head * tiles * D;
+        device const float *mass = (args.reweight ? weighted_mass : key_mass) +
+            (uint64_t)head * tiles;
+        for (uint tb = 0; tb < tiles; tb += 8) {
+            /* Tail K/V were converted once by h3_sparse_tail_cast_bf16. Stage
+             * eight BF16 tiles for this query tile's tensor-core QK/PV. */
+            for (uint i = tid; i < 8 * D; i += 256) {
+                const uint t = tb + i / D;
+                tail_k[i] = t < tiles ? pk[(uint64_t)tb * D + i] : bfloat(0.0f);
+                tail_v[i] = t < tiles ? pv[(uint64_t)tb * D + i] : bfloat(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_matrix<float, 8, 8> score0 =
+                make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> score1 =
+                make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> score2 =
+                make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> score3 =
+                make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_bfloat8x8 km;
+            for (uint j = 0; j < 16; j += 4) {
+                simdgroup_load(km, tail_k, D, ulong2(j * 8, 0), true);
+                simdgroup_multiply_accumulate(score0, qmat[j], km, score0);
+                simdgroup_load(km, tail_k, D, ulong2((j + 1) * 8, 0), true);
+                simdgroup_multiply_accumulate(score1, qmat[j + 1], km, score1);
+                simdgroup_load(km, tail_k, D, ulong2((j + 2) * 8, 0), true);
+                simdgroup_multiply_accumulate(score2, qmat[j + 2], km, score2);
+                simdgroup_load(km, tail_k, D, ulong2((j + 3) * 8, 0), true);
+                simdgroup_multiply_accumulate(score3, qmat[j + 3], km, score3);
+            }
+            const auto e0 = score0.thread_elements();
+            const auto e1 = score1.thread_elements();
+            const auto e2 = score2.thread_elements();
+            const auto e3 = score3.thread_elements();
+            const uint tc0 = tb + col_base, tc1 = tc0 + 1;
+            /* The exact branch is centered by q . key_mean. Keep the pooled
+             * branch in that same score origin: adding the offset here would
+             * make the two online-softmax states incomparable at merge time. */
+            float v0 = (e0.x + e1.x + e2.x + e3.x) * scale;
+            float v1 = (e0.y + e1.y + e2.y + e3.y) * scale;
+            if (args.reweight || args.key_mass) {
+                if (tc0 < tiles) v0 += mass[tc0] * 1.4426950408889634f;
+                if (tc1 < tiles) v1 += mass[tc1] * 1.4426950408889634f;
+            }
+            if (tc0 >= tiles || tail_exact[tc0]) v0 = -INFINITY;
+            if (tc1 >= tiles || tail_exact[tc1]) v1 = -INFINITY;
+            float lm = max(v0, v1);
+            lm = max(lm, simd_shuffle_xor(lm, (ushort)1));
+            lm = max(lm, simd_shuffle_xor(lm, (ushort)8));
+            const float nm = max(tail_m, lm);
+            const float shift = nm == -INFINITY ? 0.0f : nm;
+            const float corr = tail_m == -INFINITY ? 0.0f : exp2(tail_m - shift);
+            const float p0 = exp2(v0 - shift), p1 = exp2(v1 - shift);
+            float ls = args.reweight || args.key_mass ? p0 + p1 :
+                p0 * h3_sparse_tile_length(args.tokens, tc0) +
+                p1 * h3_sparse_tile_length(args.tokens, tc1);
+            ls += simd_shuffle_xor(ls, (ushort)1);
+            ls += simd_shuffle_xor(ls, (ushort)8);
+            tail_s = tail_s * corr + ls;
+            tail_m = nm;
+            for (uint j = 0; j < 16; j++) tail_reg[j] *= corr;
+            pbuf[simd][lane_row * 8 + col_base] = bfloat(p0);
+            pbuf[simd][lane_row * 8 + col_base + 1] = bfloat(p1);
+            /* pbuf[simd] is private to this SIMD group; no cross-group barrier
+             * is needed before its own simdgroup_load. */
+            simdgroup_bfloat8x8 pm;
+            simdgroup_load(pm, pbuf[simd], 8, ulong2(0, 0), false);
+            simdgroup_bfloat8x8 vm0, vm1, vm2, vm3;
+            for (uint j = 0; j < 16; j += 4) {
+                simdgroup_load(vm0, tail_v, D, ulong2(j * 8, 0), false);
+                simdgroup_load(vm1, tail_v, D, ulong2((j + 1) * 8, 0), false);
+                simdgroup_load(vm2, tail_v, D, ulong2((j + 2) * 8, 0), false);
+                simdgroup_load(vm3, tail_v, D, ulong2((j + 3) * 8, 0), false);
+                simdgroup_matrix<float, 8, 8> t0 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_matrix<float, 8, 8> t1 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_matrix<float, 8, 8> t2 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_matrix<float, 8, 8> t3 =
+                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(t0, pm, vm0, t0);
+                simdgroup_multiply_accumulate(t1, pm, vm1, t1);
+                simdgroup_multiply_accumulate(t2, pm, vm2, t2);
+                simdgroup_multiply_accumulate(t3, pm, vm3, t3);
+                const auto te0 = t0.thread_elements();
+                const auto te1 = t1.thread_elements();
+                const auto te2 = t2.thread_elements();
+                const auto te3 = t3.thread_elements();
+                tail_reg[j].x += te0.x; tail_reg[j].y += te0.y;
+                tail_reg[j + 1].x += te1.x; tail_reg[j + 1].y += te1.y;
+                tail_reg[j + 2].x += te2.x; tail_reg[j + 2].y += te2.y;
+                tail_reg[j + 3].x += te3.x; tail_reg[j + 3].y += te3.y;
+            }
+            /* The encompassing barrier also protects tail_k/tail_v before the
+             * next batch overwrites them. */
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
 
     device const ushort *route = routes + (uint64_t)row * tiles;
     for (uint entry = 0; entry < uint(counts[row]); entry++) {

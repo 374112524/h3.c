@@ -485,17 +485,110 @@ int h3_gpu_sparse_center_keys_f32(h3_gpu *gpu, h3_gpu_tensor *pooled_key,
                                   h3_gpu_tensor *key_mean,
                                   h3_gpu_tensor *key_variance,
                                   const h3_sparse_args *args);
+int h3_gpu_sparse_tail_cast_bf16(h3_gpu *gpu,
+                                 const h3_gpu_tensor *pooled_key,
+                                 const h3_gpu_tensor *pooled_value,
+                                 const h3_gpu_tensor *key_mean,
+                                 h3_gpu_tensor *tail_key,
+                                 h3_gpu_tensor *tail_value,
+                                 const h3_sparse_args *args);
+/* Per-(head, tile) log-mass of the pooled key against the tile's own keys,
+ * written before the key centering so the summary sees uncentered keys. */
+int h3_gpu_sparse_key_mass_f32(h3_gpu *gpu, h3_gpu_tensor *key_mass,
+                               const h3_gpu_tensor *key,
+                               const h3_gpu_tensor *pooled_key,
+                               const h3_sparse_args *args);
+/* Spark global-anchor Reweight: mean target-video query, then per-tile
+ * anchor-softmax weighted K/V summaries and log-mass for the virtual tail. */
+int h3_gpu_sparse_reweight_f32(h3_gpu *gpu,
+                               const h3_gpu_tensor *query,
+                               const h3_gpu_tensor *key,
+                               const h3_gpu_tensor *value,
+                               h3_gpu_tensor *anchor,
+                               h3_gpu_tensor *weighted_key,
+                               h3_gpu_tensor *weighted_value,
+                               h3_gpu_tensor *weighted_mass,
+                               const h3_gpu_tensor *query_perm,
+                               const h3_sparse_args *args);
 int h3_gpu_sol_route_f32(h3_gpu *gpu, h3_gpu_tensor *routes,
                          h3_gpu_tensor *counts, h3_gpu_tensor *tails,
                          const h3_gpu_tensor *pooled_query,
                          const h3_gpu_tensor *pooled_key,
                          const h3_gpu_tensor *pooled_value,
                          const h3_gpu_tensor *key_variance,
+                         const h3_gpu_tensor *key_mass,
                          const h3_sparse_args *args);
+/* Spark-style fixed-budget variant of the route pass. Same buffers and output
+ * contract as h3_gpu_sol_route_f32; args->topk_ratio selects the budget. */
+int h3_gpu_topk_route_f32(h3_gpu *gpu, h3_gpu_tensor *routes,
+                          h3_gpu_tensor *counts, h3_gpu_tensor *tails,
+                          const h3_gpu_tensor *pooled_query,
+                          const h3_gpu_tensor *pooled_key,
+                          const h3_gpu_tensor *pooled_value,
+                          const h3_gpu_tensor *key_variance,
+                          const h3_gpu_tensor *key_mass,
+                          const h3_sparse_args *args);
+
+/* Spark-Attn reblock: rebuild the video token layout so each 64-token attention
+ * tile holds tokens that interact alike, then hand back permuted Q/K/V plus the
+ * per-head query permutation the attention kernel writes output through. See
+ * the kernel comments in h3_shaders.metal; the measurement is in
+ * outputs/spark_full/VERDICT.md. */
+typedef struct {
+    uint32_t tokens;
+    uint32_t heads;
+    uint32_t start;
+    uint32_t region;
+    uint32_t head_major;
+    uint32_t nodes;
+    uint32_t node_base;
+    uint32_t stride;
+    /* Tokens the tree partitions; the region's remainder keeps its position. */
+    uint32_t span;
+    float ridge;
+} h3_reblock_args;
+
+/* `tables` holds three int32 arrays of `table_stride` entries each (offsets,
+ * counts, left capacities) laid out level by level; the layout arrays say how
+ * many nodes each level has and where its entries start. Every buffer is
+ * allocated by the caller so one canvas reuses them across blocks and steps.
+ * `q_reuse_k=1` builds only the K/V tree and uses it for Q as well (Spark's
+ * shipped layout); 0 is the verified independent two-tree form. */
+int h3_gpu_reblock_build(h3_gpu *gpu, const h3_gpu_tensor *query,
+                         const h3_gpu_tensor *key,
+                         const h3_gpu_tensor *value,
+                         h3_gpu_tensor *query_out, h3_gpu_tensor *key_out,
+                         h3_gpu_tensor *value_out,
+                         h3_gpu_tensor *perm_query, h3_gpu_tensor *perm_key,
+                         h3_gpu_tensor *m2,
+                         h3_gpu_tensor *idx, h3_gpu_tensor *tmp,
+                         h3_gpu_tensor *node_v, h3_gpu_tensor *node_w,
+                         h3_gpu_tensor *node_bias, h3_gpu_tensor *node_mean,
+                         h3_gpu_tensor *projection,
+                         h3_gpu_tensor *tables, uint32_t table_stride,
+                         const uint32_t *level_nodes,
+                         const uint32_t *level_bases, uint32_t levels,
+                         uint32_t tokens, uint32_t heads, uint32_t start,
+                         uint32_t region, int head_major, int q_reuse_k,
+                         float ridge);
+
+/* Gather Q/K/V through an already-built pair of Reblock permutations. */
+int h3_gpu_reblock_gather(h3_gpu *gpu, const h3_gpu_tensor *query,
+                          const h3_gpu_tensor *key, const h3_gpu_tensor *value,
+                          h3_gpu_tensor *query_out, h3_gpu_tensor *key_out,
+                          h3_gpu_tensor *value_out,
+                          const h3_gpu_tensor *perm_query,
+                          const h3_gpu_tensor *perm_key,
+                          uint32_t tokens, uint32_t heads, int head_major,
+                          int q_reuse_k);
+
 /* The sparse attention kernel: one-pass bf16 tensor-core (simdgroup_matrix)
  * attention over the routed tiles, merged with the pooled tail. P is rounded
  * to bf16, V is read directly, and the online-softmax output lives in plain
  * registers. One threadgroup of 256 threads covers a 64-row query tile. */
+/* `query_perm` is [head][token] int32 in F32-sized storage: when the sparse
+ * pass runs on a reblocked layout, the output row for permuted token `t` is
+ * `perm[head][t]`. Pass NULL (or a zeroed args->reblock) for the plain layout. */
 int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *query,
                                  const h3_gpu_tensor *key,
@@ -504,6 +597,13 @@ int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *counts,
                                  const h3_gpu_tensor *tails,
                                  const h3_gpu_tensor *key_mean,
+                                 const h3_gpu_tensor *query_perm,
+                                 const h3_gpu_tensor *pooled_key,
+                                 const h3_gpu_tensor *pooled_value,
+                                 const h3_gpu_tensor *key_mass,
+                                 const h3_gpu_tensor *weighted_key,
+                                 const h3_gpu_tensor *weighted_value,
+                                 const h3_gpu_tensor *weighted_mass,
                                  const h3_sparse_args *args);
 
 /* Portable BF16 storage path. Arithmetic accumulates in F32 and rounds at
@@ -711,6 +811,14 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
                                  int use_slower_scalar_qkv_rms,
                                  int use_slower_uncached_int8_scales);
 int h3_gpu_sdpa_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                     const h3_gpu_tensor *query, const h3_gpu_tensor *key,
+                     const h3_gpu_tensor *value, uint32_t sequence,
+                     uint32_t heads, uint32_t head_dim, float scale);
+/* Diagnose dense attention from head-major [head,row,dimension] Q/K/V while
+ * keeping the normal row-major output. The head-major flag is consumed by
+ * this call, so callers that still need the layout must capture it first. */
+int h3_gpu_sdpa_bf16_head_major_inputs(
+                     h3_gpu *gpu, h3_gpu_tensor *output,
                      const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                      const h3_gpu_tensor *value, uint32_t sequence,
                      uint32_t heads, uint32_t head_dim, float scale);
