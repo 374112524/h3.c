@@ -447,6 +447,31 @@ typedef struct {
     /* 0: q/k/v are [token,head,dim]; 1: [head,token,dim]. Keep in sync with
      * struct h3_sparse_args in h3_shaders.metal. */
     uint32_t head_major;
+    /* 0: Sol-Attn's tau * std routing. >0: Spark-style fixed budget, the
+     * fraction of key tiles routed per (head, query tile). */
+    float topk_ratio;
+    /* 0: a tail tile carries the mass log|B| of its key count (Sol-Attn and
+     * the Spark "none" variant). 1: it carries the within-tile log-sum-exp of
+     * the pooled key against the tile's own keys, i.e. the entropy of that
+     * softmax, the Spark "bias_only" tail. */
+    uint32_t key_mass;
+    /* 1: the sequence has been reblocked, so the self/adjacent shortcut no
+     * longer means anything spatially and query rows are permuted. */
+    uint32_t reblock;
+    /* 0: one pooled-query tail per 64-query tile (legacy). 1: score the pooled
+     * tail for every real query inside the attention kernel, without expanding
+     * the tail buffer. This is Spark/ComfyUI's default query granularity. */
+    uint32_t tail_query;
+    /* 0: row-major [token,head,dim] output. 1: [head,token,dim], directly
+     * consumable by the int8 head-major attention output projection. */
+    uint32_t output_head_major;
+    /* Optional fixed Top-K block count. Zero keeps the ratio budget. */
+    uint32_t topk_blocks;
+    /* Opt-in Spark global-anchor Reweight. The virtual tail summarizes each
+     * tile around the mean target-video query instead of its plain tile mean. */
+    uint32_t reweight;
+    uint32_t video_begin;
+    uint32_t video_end;
 } h3_sparse_args;
 
 int h3_gpu_sparse_pool_bf16(h3_gpu *gpu, h3_gpu_tensor *pooled_query,

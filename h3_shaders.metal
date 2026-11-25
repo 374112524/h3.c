@@ -5442,6 +5442,31 @@ struct h3_sparse_args {
      * The int8 and M5 NAX QKV paths write head-major tensors; without this
      * flag the sparse kernels read unrelated values and produce noise. */
     uint32_t head_major;
+    /* 0 keeps Sol-Attn's tau * std threshold. Above zero selects Spark-style
+     * fixed-budget routing: ceil(topk_ratio * tiles) key tiles per row by
+     * pooled score, with the static exact tiles outside the budget. */
+    float topk_ratio;
+    /* 0: a tail tile weighs its softmax mass as log|B| per key (Sol-Attn and
+     * Spark's "none"). 1: it weighs the log-sum-exp of the pooled key against
+     * its own keys, i.e. the entropy of that within-tile softmax (Spark's
+     * "bias_only"), and the value pool stops being scaled by the tile length.
+     * Keep in sync with h3_sparse_args in h3_gpu.h. */
+    uint32_t key_mass;
+    /* 1: the sequence was reblocked, so the self/adjacent shortcut carries no
+     * spatial meaning and the query rows are permuted. */
+    uint32_t reblock;
+    /* 1 computes the pooled tail for each real query in the attention kernel.
+     * 0 retains the legacy query-tile tail. */
+    uint32_t tail_query;
+    /* Output layout: 0 row-major, 1 head-major. */
+    uint32_t output_head_major;
+    /* Fixed score-driven block budget; zero uses topk_ratio. */
+    uint32_t topk_blocks;
+    /* Opt-in global-anchor Reweight: virtual KV summaries use the mean query
+     * over [video_begin, video_end), with their own anchor-softmax log-mass. */
+    uint32_t reweight;
+    uint32_t video_begin;
+    uint32_t video_end;
 };
 
 /* Linear index into a Q/K/V tensor for one (token, head, dimension). */
@@ -5667,6 +5692,566 @@ kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
     }
 }
 
+/* ---------------------------- Spark-Attn reblock ----------------------------
+ *
+ * Reblock re-groups the video tokens so each 64-token attention tile holds
+ * tokens that interact alike, then routes and summarises those tiles. The engine
+ * measured it against dense attention on real Q/K/V (outputs/spark_full): at a
+ * 10% budget it cuts the tail error by 34% in the median, but only when BOTH
+ * sides move -- reblocking keys without queries, or queries without keys, is
+ * worse than leaving the sequence alone. So `perm` is built twice, once for the
+ * query layout and once for the key/value layout.
+ *
+ * The layout is a capacity-constrained binary tree. Every node owns a contiguous
+ * run of a per-head index array; splitting a node assigns exactly
+ * `left_leaves * 64` tokens to the left child, so every leaf is one full tile.
+ * The split direction is the node's own first principal direction in the
+ * second-moment space of the OPPOSITE side (K features use Q's second moment and
+ * vice versa), which is Spark's M2 transform: x = k L_Q, L_Q L_Q^T = M2_Q.
+ *
+ * h3.c never materialises x. A projection of x onto v is a projection of k onto
+ * L_Q v, and a matvec by X^T X is `L^T (sum z_i k_i)`, so every kernel below
+ * touches the raw bf16 keys and one 128x128 factor per head. That keeps the
+ * whole reblock pass to one extra read of K per tree level.
+ */
+
+struct h3_reblock_args {
+    uint32_t tokens;
+    uint32_t heads;
+    /* First token of the reblocked region: the tile boundary after the text and
+     * audio prefix, which stays put so the sink tiles keep their meaning. */
+    uint32_t start;
+    uint32_t region;
+    uint32_t head_major;
+    /* Active nodes per head at this level, and where their table entries begin. */
+    uint32_t nodes;
+    uint32_t node_base;
+    /* Sample stride for the node statistics: 0 means every token of the node. */
+    uint32_t stride;
+    /* Tokens the tree actually partitions: leaves * 64. The remainder of the
+     * region keeps its sequence position, so the copy-back must not touch it. */
+    uint32_t span;
+    float ridge;
+};
+
+/* M2 per head over the region, sampled: E[k k^T]. One threadgroup per head,
+ * 256 threads, an 8x8 output block a thread, one sampled token staged in
+ * threadgroup memory at a time. */
+kernel void h3_reblock_m2_f32(device const ushort *key [[buffer(0)]],
+                              device float *m2 [[buffer(1)]],
+                              constant h3_reblock_args &args [[buffer(2)]],
+                              uint head [[threadgroup_position_in_grid]],
+                              uint tid [[thread_position_in_threadgroup]]) {
+    /* Eight rows per barrier pair. The old one-row loop paid two threadgroup
+     * barriers per sampled token (2048 tokens per head at the M2 sampling
+     * rate), which dominated this kernel on small canvases. */
+    threadgroup float rows[8][h3_sparse_head];
+    const uint rb = tid / 16, cb = tid % 16;
+    float acc[64];
+    for (uint i = 0; i < 64; i++) acc[i] = 0.0f;
+    const uint count = (args.region + args.stride - 1) / args.stride;
+    for (uint base = 0; base < count; base += 8) {
+        const uint batch = min(8u, count - base);
+        for (uint i = tid; i < 8 * h3_sparse_head; i += 256) {
+            const uint k = i / h3_sparse_head, d = i % h3_sparse_head;
+            float value = 0.0f;
+            if (k < batch) {
+                const uint token = args.start + (base + k) * args.stride;
+                value = h3_sparse_load(key, h3_sparse_qkv_index(
+                    token, head, d, args.heads, args.tokens, args.head_major));
+            }
+            rows[k][d] = value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < batch; k++) {
+            float r[8], c[8];
+            for (uint i = 0; i < 8; i++) {
+                r[i] = rows[k][rb * 8 + i];
+                c[i] = rows[k][cb * 8 + i];
+            }
+            for (uint i = 0; i < 8; i++)
+                for (uint j = 0; j < 8; j++)
+                    acc[i * 8 + j] = fma(r[i], c[j], acc[i * 8 + j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *out = m2 + (uint64_t)head * h3_sparse_head * h3_sparse_head;
+    /* A second moment, so the sample count has to come out: without it the
+     * ridge and the factor are 500x the values numpy works with, which hides
+     * every scale error in the reference comparison. */
+    const float scale = 1.0f / float(max(count, 1u));
+    for (uint i = 0; i < 8; i++)
+        for (uint j = 0; j < 8; j++)
+            out[(rb * 8 + i) * h3_sparse_head + cb * 8 + j] =
+                acc[i * 8 + j] * scale;
+}
+
+/* Ridge plus in-place Cholesky: A <- L with L L^T = A + ridge * tr(A) / d * I.
+ * 128 threads, one column a thread, the sequential sweep every dense factorisation
+ * has; the per-head parallelism is across threadgroups. */
+kernel void h3_reblock_cholesky_f32(device float *m2 [[buffer(0)]],
+                                    constant h3_reblock_args &args [[buffer(1)]],
+                                    uint head [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_position_in_threadgroup]],
+                                    uint simd [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    device float *a = m2 + (uint64_t)head * h3_sparse_head * h3_sparse_head;
+    const uint d = tid;
+    float trace = a[d * h3_sparse_head + d];
+    trace = simd_sum(trace);
+    threadgroup float partial[4];
+    if (lane == 0) partial[simd] = trace;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    trace = partial[0] + partial[1] + partial[2] + partial[3];
+    const float ridge = args.ridge * trace / float(h3_sparse_head) + 1e-8f;
+    for (uint j = 0; j < h3_sparse_head; j++) {
+        if (d == j) {
+            float sum = 0.0f;
+            for (uint c = 0; c < j; c++)
+                sum = fma(a[j * h3_sparse_head + c], a[j * h3_sparse_head + c],
+                          sum);
+            a[j * h3_sparse_head + j] =
+                sqrt(max(a[j * h3_sparse_head + j] + ridge - sum, 1e-8f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d > j) {
+            float sum = 0.0f;
+            for (uint c = 0; c < j; c++)
+                sum = fma(a[d * h3_sparse_head + c], a[j * h3_sparse_head + c],
+                          sum);
+            a[d * h3_sparse_head + j] =
+                (a[d * h3_sparse_head + j] - sum) / a[j * h3_sparse_head + j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    /* The sweep only writes the lower triangle; the upper one still holds the
+     * original second moment, and `w = L v` reads whole rows, so it has to be
+     * cleared or the split directions are noise. */
+    for (uint c = d + 1; c < h3_sparse_head; c++)
+        a[d * h3_sparse_head + c] = 0.0f;
+}
+
+/* Node initialisation, once per level: the mean of the node's sampled tokens in
+ * raw-key space, the power-iteration seed v = 1/sqrt(d), and the first split
+ * direction w = L v / bias = mean . w fused in. The seed makes the first
+ * direction the node's mean-centred data direction rather than an axis; fusing
+ * the direction pass removes one dispatch per level and side. */
+kernel void h3_reblock_init_f32(device const ushort *key [[buffer(0)]],
+                                device float *node_v [[buffer(1)]],
+                                device float *node_mean [[buffer(2)]],
+                                device const int *node_offset [[buffer(3)]],
+                                device const int *node_count [[buffer(4)]],
+                                device const int *idx [[buffer(5)]],
+                                device const float *factor [[buffer(6)]],
+                                device float *node_w [[buffer(7)]],
+                                device float *node_bias [[buffer(8)]],
+                                constant h3_reblock_args &args [[buffer(9)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]]) {
+    const uint head = group % args.heads, slot = group / args.heads;
+    const int offset = node_offset[args.node_base + slot];
+    const int count = node_count[args.node_base + slot];
+    if (count <= 0 || count > int(args.region) || offset < 0 ||
+        offset + count > int(args.region)) return;
+    const uint64_t row = (uint64_t)head * args.nodes + slot;
+    node_v[row * h3_sparse_head + tid] = rsqrt(float(h3_sparse_head));
+    /* The node's members are wherever the previous level left them in `idx`,
+     * not the sequence positions [offset, offset + count): reading the latter
+     * silently summarised an unrelated token set at every level below the root. */
+    const device int *members = idx + (uint64_t)head * args.region;
+    const uint step = (uint)max(1u, args.stride);
+    float sum = 0.0f;
+    uint taken = 0;
+    for (int i = 0; i < count; i += (int)step) {
+        const uint token = uint(members[offset + i]);
+        sum += h3_sparse_load(key, h3_sparse_qkv_index(
+            args.start + token, head, tid, args.heads, args.tokens,
+            args.head_major));
+        taken++;
+    }
+    node_mean[row * h3_sparse_head + tid] = sum / float(max(taken, 1u));
+    /* Fuse the first direction pass (formerly h3_reblock_direction_f32) into
+     * init: w = L v and bias = mean . w. This removes one dispatch per level
+     * and side, which is pure fixed cost on small canvases. */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device float *l = factor + (uint64_t)head * h3_sparse_head *
+                            h3_sparse_head;
+    float w = 0.0f;
+    for (uint c = 0; c < h3_sparse_head; c++)
+        w = fma(l[tid * h3_sparse_head + c],
+                node_v[row * h3_sparse_head + c], w);
+    node_w[row * h3_sparse_head + tid] = w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float bias = node_mean[row * h3_sparse_head + tid] *
+                 node_w[row * h3_sparse_head + tid];
+    threadgroup float partial[4];
+    bias = simd_sum(bias);
+    if (tid % 32 == 0) partial[tid / 32] = bias;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0)
+        node_bias[row] = partial[0] + partial[1] + partial[2] + partial[3];
+}
+
+/* w = L v and bias = mean . w: the split direction in raw-key space, so every
+ * projection below is a dot product with the keys the engine already holds.
+ * One threadgroup a node, a channel a thread. */
+kernel void h3_reblock_direction_f32(device const float *factor [[buffer(0)]],
+                                     device const float *node_v [[buffer(1)]],
+                                     device float *node_w [[buffer(2)]],
+                                     device float *node_bias [[buffer(3)]],
+                                     device const float *node_mean [[buffer(4)]],
+                                     device const int *node_count [[buffer(5)]],
+                                     constant h3_reblock_args &args [[buffer(6)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_position_in_threadgroup]]) {
+    const uint head = group % args.heads, slot = group / args.heads;
+    const int span = node_count[args.node_base + slot];
+    if (span <= 0 || span > int(args.region)) return;
+    if (tid >= h3_sparse_head) return;
+    const uint64_t row = (uint64_t)head * args.nodes + slot;
+    const device float *l = factor + (uint64_t)head * h3_sparse_head *
+                            h3_sparse_head;
+    float w = 0.0f;
+    for (uint c = 0; c < h3_sparse_head; c++)
+        w = fma(l[tid * h3_sparse_head + c],
+                node_v[row * h3_sparse_head + c], w);
+    node_w[row * h3_sparse_head + tid] = w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float bias = node_mean[row * h3_sparse_head + tid] *
+                 node_w[row * h3_sparse_head + tid];
+    threadgroup float partial[4];
+    bias = simd_sum(bias);
+    if (tid % 32 == 0) partial[tid / 32] = bias;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0)
+        node_bias[row] = partial[0] + partial[1] + partial[2] + partial[3];
+}
+
+/* z_i = (k_i - mean) . w for every token of every node. One thread a token, the
+ * node found by a binary search over the level's offsets, which are sorted. */
+kernel void h3_reblock_project_f32(device const ushort *key [[buffer(0)]],
+                                   device const float *node_w [[buffer(1)]],
+                                   device const float *node_bias [[buffer(2)]],
+                                   device const int *node_offset [[buffer(3)]],
+                                   device const int *node_count [[buffer(4)]],
+                                   device float *projection [[buffer(5)]],
+                                   device const int *idx [[buffer(6)]],
+                                   constant h3_reblock_args &args [[buffer(7)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    const uint position = gid % args.region, head = gid / args.region;
+    if (head >= args.heads) return;
+    /* The power-iteration passes only need the sampled tokens; the final pass
+     * (stride 1) writes every position for the capacity cut. */
+    if (args.stride > 1 && (position & (args.stride - 1u)) != 0) return;
+    int low = 0, high = (int)args.nodes - 1, slot = -1;
+    while (low <= high) {
+        const int mid = (low + high) / 2;
+        const int begin = node_offset[args.node_base + mid];
+        const int end = begin + node_count[args.node_base + mid];
+        if ((int)position < begin) high = mid - 1;
+        else if ((int)position >= end) low = mid + 1;
+        else { slot = mid; break; }
+    }
+    if (slot < 0) return;
+    const uint64_t row = (uint64_t)head * args.nodes + slot;
+    /* Position `p` of the layout holds token idx[p] of the sequence. */
+    const uint token = uint(idx[(uint64_t)head * args.region + position]);
+    const uint64_t at = h3_sparse_qkv_index(args.start + token, head, 0,
+                                            args.heads, args.tokens,
+                                            args.head_major);
+    const device ushort *k = key + at;
+    float z = 0.0f;
+    for (uint c = 0; c < h3_sparse_head; c += 4) {
+        const float4 value = h3_bf16x4_to_f32(*(const device ushort4 *)(k + c));
+        const float4 w4 = *(device const float4 *)(node_w + row * h3_sparse_head + c);
+        z = fma(value.x, w4.x, z);
+        z = fma(value.y, w4.y, z);
+        z = fma(value.z, w4.z, z);
+        z = fma(value.w, w4.w, z);
+    }
+    projection[(uint64_t)head * args.tokens + args.start + position] =
+        z - node_bias[row];
+}
+
+/* One power iteration: u = sum z_i (k_i - mean), v = normalize(L^T u),
+ * w = L v, bias = mean . w. One threadgroup a node; four 128-lane subgroups
+ * walk the node's sampled tokens in parallel (tid / 128 picks the subgroup,
+ * tid % 128 the channel), then the four partial u vectors are summed. The
+ * root used to serialize thousands of rows on one subgroup. */
+kernel void h3_reblock_iterate_f32(device const ushort *key [[buffer(0)]],
+                                   device const float *factor [[buffer(1)]],
+                                   device const float *node_mean [[buffer(2)]],
+                                   device const float *projection [[buffer(3)]],
+                                   device float *node_v [[buffer(4)]],
+                                   device float *node_w [[buffer(5)]],
+                                   device float *node_bias [[buffer(6)]],
+                                   device const int *node_offset [[buffer(7)]],
+                                   device const int *node_count [[buffer(8)]],
+                                   device const int *idx [[buffer(9)]],
+                                   constant h3_reblock_args &args [[buffer(10)]],
+                                   uint group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_position_in_threadgroup]]) {
+    const uint head = group % args.heads, slot = group / args.heads;
+    const int offset = node_offset[args.node_base + slot];
+    const int count = node_count[args.node_base + slot];
+    if (count <= 0 || count > int(args.region) || offset < 0 ||
+        offset + count > int(args.region)) return;
+    const uint sub = tid / h3_sparse_head;
+    const uint dim = tid % h3_sparse_head;
+    const uint64_t row = (uint64_t)head * args.nodes + slot;
+    const device float *mean = node_mean + row * h3_sparse_head;
+    device const float *z = projection + (uint64_t)head * args.tokens +
+                            args.start + offset;
+    const device int *members = idx + (uint64_t)head * args.region;
+    /* A node's direction is estimated from at most 512 sampled tokens: the
+     * root would otherwise walk thousands of rows serially while its 128
+     * channels wait on one coalesced load each step. Deep nodes are below the
+     * budget and keep the caller's stride. The stride stays a multiple of
+     * args.stride so every z[i] read here was written by project. */
+    const uint base_step = (uint)max(1u, args.stride);
+    uint step = base_step;
+    if (count / (int)step > 512) {
+        const uint needed = (uint)count / 512u;
+        step = ((needed + base_step - 1u) / base_step) * base_step;
+    }
+    float u = 0.0f;
+    for (int i = (int)(sub * step); i < count; i += (int)(4u * step)) {
+        const float weight = z[i];
+        const uint token = uint(members[offset + i]);
+        const float value = h3_sparse_load(key, h3_sparse_qkv_index(
+            args.start + token, head, dim, args.heads, args.tokens,
+            args.head_major));
+        u = fma(weight, value - mean[dim], u);
+    }
+    threadgroup float tu_all[4][h3_sparse_head];
+    threadgroup float tu[h3_sparse_head];
+    threadgroup float tv[h3_sparse_head];
+    threadgroup float scratch[4];
+    tu_all[sub][dim] = u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < h3_sparse_head)
+        tu[tid] = tu_all[0][tid] + tu_all[1][tid] + tu_all[2][tid] +
+                  tu_all[3][tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const device float *l = factor + (uint64_t)head * h3_sparse_head *
+                            h3_sparse_head;
+    /* v = L^T u: column `dim` of the factor against the reduced u. */
+    if (tid < h3_sparse_head) {
+        float v = 0.0f;
+        for (uint c = 0; c < h3_sparse_head; c++)
+            v = fma(l[c * h3_sparse_head + tid], tu[c], v);
+        tv[tid] = v;
+        float norm = simd_sum(v * v);
+        if (tid % 32 == 0) scratch[tid / 32] = norm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < h3_sparse_head) {
+        const float norm = sqrt(scratch[0] + scratch[1] + scratch[2] +
+                                scratch[3]);
+        float v = tv[tid];
+        if (!(norm > 1e-12f)) v = rsqrt(float(h3_sparse_head));
+        else v /= norm;
+        node_v[row * h3_sparse_head + tid] = v;
+        tv[tid] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    /* w = L v, so the next projection pass only touches raw keys. */
+    if (tid < h3_sparse_head) {
+        float w = 0.0f;
+        for (uint c = 0; c < h3_sparse_head; c++)
+            w = fma(l[tid * h3_sparse_head + c], tv[c], w);
+        node_w[row * h3_sparse_head + tid] = w;
+        float bias = mean[tid] * w;
+        bias = simd_sum(bias);
+        if (tid % 32 == 0) scratch[tid / 32] = bias;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0)
+        node_bias[row] = scratch[0] + scratch[1] + scratch[2] + scratch[3];
+}
+
+/* Capacity-exact stable partition of one node: the left child takes the
+ * `left_cap` tokens with the largest projection, ties broken by position. The
+ * threshold is the `left_cap`-th largest value found by bisection (no sort), and
+ * tokens equal to it are accepted in index order until the child is full -- the
+ * video latents contain long runs of identical rows, so a strict "greater than"
+ * cut alone overflows the left child and corrupts the layout. */
+kernel void h3_reblock_partition_f32(device const float *projection [[buffer(0)]],
+                                     device const int *idx [[buffer(1)]],
+                                     device int *tmp [[buffer(2)]],
+                                     device const int *node_offset [[buffer(3)]],
+                                     device const int *node_count [[buffer(4)]],
+                                     device const int *node_left [[buffer(5)]],
+                                     constant h3_reblock_args &args [[buffer(6)]],
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_position_in_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = group % args.heads, slot = group / args.heads;
+    const int offset = node_offset[args.node_base + slot];
+    const int count = node_count[args.node_base + slot];
+    const int left_cap = node_left[args.node_base + slot];
+    threadgroup float scratch[8];
+    threadgroup uint above_scan[256], tie_scan[256];
+    /* A layout table that disagrees with the canvas would otherwise turn the
+     * chunk loop below into a multi-billion-iteration hang. */
+    if (count <= 0 || count > int(args.region) || left_cap <= 0 ||
+        left_cap >= count || offset < 0 || offset + count > int(args.region))
+        return;
+    device const float *z = projection + (uint64_t)head * args.tokens +
+                            args.start + offset;
+    device const int *source = idx + (uint64_t)head * args.region;
+    device int *target = tmp + (uint64_t)head * args.region;
+    /* Bisection for the largest value with #{z >= value} >= left_cap, i.e. the
+     * left_cap-th largest projection. The bracket must be strict on both ends:
+     * starting at the maximum leaves `high` outside the predicate whenever the
+     * top value is not repeated, and the cut then picks nothing at all. */
+    float low = -FLT_MAX, high = -FLT_MAX;
+    for (int i = (int)tid; i < count; i += 256) high = max(high, z[i]);
+    high = h3_sparse_reduce<true>(high, scratch, simd, lane) + 1.0f;
+    for (int i = (int)tid; i < count; i += 256) low = max(low, -z[i]);
+    low = -h3_sparse_reduce<true>(low, scratch, simd, lane) - 1.0f;
+    const float need = float(left_cap);
+    const float span = max(high - low, 1e-6f);
+    for (uint step = 0; step < 40; step++) {
+        const float mid = 0.5f * (low + high);
+        /* The bracket has collapsed to adjacent floats: every further probe
+         * rounds back to an endpoint, so `low` can no longer move. */
+        if (mid <= low || mid >= high) break;
+        float at_least = 0.0f;
+        for (int i = (int)tid; i < count; i += 256)
+            if (z[i] >= mid) at_least += 1.0f;
+        at_least = h3_sparse_reduce<false>(at_least, scratch, simd, lane);
+        if (at_least >= need) low = mid;
+        else high = mid;
+    }
+    const float threshold = low;
+    (void)span;
+    /* Chunked stable partition: a thread owns count/256 consecutive tokens. */
+    const uint chunk = (uint(count) + 255u) / 256u;
+    const uint begin = (uint)offset + tid * chunk;
+    uint end = begin + chunk;
+    if (end > uint(offset + count)) end = uint(offset + count);
+    uint mine_above = 0, mine_tie = 0;
+    for (uint i = begin; i < end; i++) {
+        const float value = z[i - uint(offset)];
+        if (value > threshold) mine_above++;
+        else if (value == threshold) mine_tie++;
+    }
+    threadgroup uint above_counts[256], tie_counts[256];
+    above_counts[tid] = mine_above;
+    tie_counts[tid] = mine_tie;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint running = 0;
+        for (uint i = 0; i < 256; i++) {
+            above_scan[i] = running;
+            running += above_counts[i];
+        }
+        running = 0;
+        for (uint i = 0; i < 256; i++) {
+            tie_scan[i] = running;
+            running += tie_counts[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint above_total = above_scan[255] + above_counts[255];
+    const int spare = left_cap - int(above_total);
+    uint above_seen = 0, tie_seen = 0;
+    for (uint i = begin; i < end; i++) {
+        const uint item = uint(source[i]);
+        const float value = z[i - uint(offset)];
+        const uint local = i - uint(offset);
+        bool left = false;
+        uint rank = 0;
+        if (value > threshold) {
+            rank = above_scan[tid] + above_seen;
+            left = true;
+            above_seen++;
+        } else if (value == threshold) {
+            const uint tie_rank = tie_scan[tid] + tie_seen;
+            tie_seen++;
+            if (spare > 0 && tie_rank < uint(spare)) {
+                rank = above_total + tie_rank;
+                left = true;
+            }
+        }
+        if (left) {
+            target[(uint)offset + rank] = int(item);
+        } else {
+            const uint accepted = spare > 0 ? uint(spare) : 0u;
+            const uint tied = tie_scan[tid] + tie_seen;
+            const uint lefts_before = above_scan[tid] + above_seen +
+                (tied < accepted ? tied : accepted);
+            target[(uint)offset + uint(left_cap) + local - lefts_before] =
+                int(item);
+        }
+    }
+}
+
+/* Copy the partitioned index array back, so every level reads one canonical
+ * layout instead of ping-ponging two. */
+kernel void h3_reblock_copy_idx(device int *idx [[buffer(0)]],
+                                device const int *tmp [[buffer(1)]],
+                                constant h3_reblock_args &args [[buffer(2)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint position = gid % args.region, head = gid / args.region;
+    if (head >= args.heads || position >= args.span) return;
+    idx[(uint64_t)head * args.region + position] =
+        tmp[(uint64_t)head * args.region + position];
+}
+
+/* Identity layout for one tree: idx[p] = p, the starting order every level
+ * then refines by splitting. */
+kernel void h3_reblock_reset_idx(device int *idx [[buffer(0)]],
+                                 constant h3_reblock_args &args [[buffer(1)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const uint position = gid % args.region, head = gid / args.region;
+    if (head >= args.heads) return;
+    idx[(uint64_t)head * args.region + position] = int(position);
+}
+
+/* Per-head identity permutation over the whole sequence, then the region's
+ * leaves numbered in tree order: `perm[head][start + t] = start + idx[t]`. */
+kernel void h3_reblock_perm_f32(device int *perm [[buffer(0)]],
+                                device const int *idx [[buffer(1)]],
+                                constant h3_reblock_args &args [[buffer(2)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint token = gid % args.tokens, head = gid / args.tokens;
+    if (head >= args.heads) return;
+    const uint64_t row = (uint64_t)head * args.tokens + token;
+    if (token < args.start || token >= args.start + args.region) {
+        perm[row] = int(token);
+        return;
+    }
+    perm[row] = int(args.start +
+                    uint(idx[(uint64_t)head * args.region + token - args.start]));
+}
+
+/* Gather the reblocked rows: out[token][head][:] = in[perm[head][token]][head][:].
+ * Threads are laid out one 16-byte chunk at a time so consecutive lanes read and
+ * write contiguous halves of a row. */
+kernel void h3_reblock_gather_bf16(device const ushort *source [[buffer(0)]],
+                                   device ushort *target [[buffer(1)]],
+                                   device const int *perm [[buffer(2)]],
+                                   constant h3_reblock_args &args [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    constexpr uint chunks = h3_sparse_head / 8;   /* 16 bytes a chunk */
+    const uint chunk = gid % chunks;
+    const uint rest = gid / chunks;
+    const uint token = rest % args.tokens, head = rest / args.tokens;
+    if (head >= args.heads) return;
+    const uint from = uint(perm[(uint64_t)head * args.tokens + token]);
+    /* The permuted copy keeps the source layout (head-major QKV stays
+     * head-major) so the sparse plan's recorded flag stays valid. */
+    const uint64_t dst = h3_sparse_qkv_index(token, head, chunk * 8, args.heads,
+                                             args.tokens, args.head_major);
+    const uint64_t src = h3_sparse_qkv_index(from, head, chunk * 8, args.heads,
+                                             args.tokens, args.head_major);
+    *(device ushort4 *)(target + dst) = *(device const ushort4 *)(source + src);
+    *(device ushort4 *)(target + dst + 4) = *(device const ushort4 *)(source + src + 4);
+}
+
 /* One-pass tensor-core sparse attention — the only sparse attention kernel.
  * Mirrors mmh3's mpp_sparse_attention_128 design within simdgroup_matrix: the
  * online-softmax output lives in PLAIN float2 registers (acc_reg), not in a
@@ -5679,31 +6264,33 @@ kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
  * one head; each SIMD group handles eight query rows. Q/K/V are read through a
  * head-major-aware base pointer + row stride (the int8/NAX QKV paths write
  * head-major tensors); the output stays row-major [token,head,dim]. */
-kernel void h3_sparse_attention_simdmat_bf16(
-                        device const ushort *query [[buffer(0)]],
-                        device const ushort *key [[buffer(1)]],
-                        device const ushort *value [[buffer(2)]],
-                        device ushort *output [[buffer(3)]],
-                        device const ushort *routes [[buffer(4)]],
-                        device const float *counts [[buffer(5)]],
-                        device const float *tails [[buffer(6)]],
-                        device const float *key_mean [[buffer(7)]],
-                        constant h3_sparse_args &args [[buffer(8)]],
-                        uint group [[threadgroup_position_in_grid]],
-                        uint tid [[thread_position_in_threadgroup]],
-                        uint lane [[thread_index_in_simdgroup]],
-                        uint simd [[simdgroup_index_in_threadgroup]]) {
-    threadgroup bfloat pbuf[8][64];
-    /* K and V for one 32-key batch, staged once and then read by all eight
-     * SIMD groups.
-     *
-     * A routing-ratio sweep showed the kernel is exactly linear in the routed
-     * tiles at a flat 230-245 GB/s — the memory bus, already saturated — even
-     * though it does a fraction of dense SDPA's FLOPs. The cause is the eight
-     * groups each pulling the same K and V tile from device memory on their
-     * own. Staging the tile once drops the device traffic by eight, and the
-     * per-group reads that remain hit on-chip memory instead of the bus. */
-    threadgroup bfloat kvbuf[2][32 * h3_sparse_head];
+template <bool TAIL_QUERY>
+inline void h3_sparse_attention_body(
+                        device const ushort *query,
+                        device const ushort *key,
+                        device const ushort *value,
+                        device ushort *output,
+                        device const ushort *routes,
+                        device const float *counts,
+                        device const float *tails,
+                        device const float *key_mean,
+                        device const int *query_perm,
+                        constant h3_sparse_args &args,
+                        device const ushort *pooled_key,
+                        device const ushort *pooled_value,
+                        device const float *key_mass,
+                        device const float *weighted_key,
+                        device const float *weighted_value,
+                        device const float *weighted_mass,
+                        threadgroup bfloat (*pbuf)[64],
+                        threadgroup bfloat (*kvbuf)[32 * h3_sparse_head],
+                        threadgroup uchar *tail_exact,
+                        threadgroup bfloat *tail_k,
+                        threadgroup bfloat *tail_v,
+                        uint group, uint tid, uint lane, uint simd) {
+    /* K and V for one 32-key batch are staged once by the caller and then read
+     * by all eight SIMD groups. The eight groups otherwise pull the same tile
+     * from device memory independently; staging cuts that traffic by eight. */
     constexpr uint D = h3_sparse_head;
     const uint tiles = args.tiles, heads = args.heads;
     const uint head = group / tiles, tile = group % tiles;
@@ -5881,21 +6468,105 @@ kernel void h3_sparse_attention_simdmat_bf16(
 
     device const float *tail = tails + (uint64_t)row * h3_sparse_tail;
     const uint token = qrow0 + lane_row;
-    const float merged = max(m, tail[D]);
-    const float routed = exp2(m - merged);
-    const float pooled = exp2(tail[D] - merged);
-    const float denom = s * routed + tail[D + 1] * pooled;
+    float merged, routed, pooled, denom;
+    if constexpr (TAIL_QUERY) {
+        merged = max(m, tail_m);
+        routed = m == -INFINITY ? 0.0f : exp2(m - merged);
+        pooled = tail_m == -INFINITY ? 0.0f : exp2(tail_m - merged);
+        denom = s * routed + tail_s * pooled;
+    } else {
+        merged = max(m, tail[D]);
+        routed = m == -INFINITY ? 0.0f : exp2(m - merged);
+        pooled = tail[D] == -FLT_MAX ? 0.0f : exp2(tail[D] - merged);
+        denom = s * routed + tail[D + 1] * pooled;
+    }
     if (live && token < args.tokens) {
+        /* A reblocked pass consumed permuted query rows, so the output row for
+         * permuted token `t` is the token the layout came from. */
+        const uint row_out = args.reblock
+            ? uint(query_perm[(uint64_t)head * args.tokens + token]) : token;
         for (uint j = 0; j < 16; j++) {
             const uint d0 = j * 8 + col_base;
-            const uint64_t at = ((uint64_t)token * heads + head) * D + d0;
+            const uint64_t at = args.output_head_major
+                ? ((uint64_t)head * args.tokens + row_out) * D + d0
+                : ((uint64_t)row_out * heads + head) * D + d0;
             float r0 = 0.0f, r1 = 0.0f;
             if (denom > 0.0f) {
-                r0 = (acc_reg[j].x * routed + tail[d0] * pooled) / denom;
-                r1 = (acc_reg[j].y * routed + tail[d0 + 1] * pooled) / denom;
+                if constexpr (TAIL_QUERY) {
+                    r0 = (acc_reg[j].x * routed + tail_reg[j].x * pooled) / denom;
+                    r1 = (acc_reg[j].y * routed + tail_reg[j].y * pooled) / denom;
+                } else {
+                    r0 = (acc_reg[j].x * routed + tail[d0] * pooled) / denom;
+                    r1 = (acc_reg[j].y * routed + tail[d0 + 1] * pooled) / denom;
+                }
             }
             output[at] = h3_f32_to_bf16(r0);
             output[at + 1] = h3_f32_to_bf16(r1);
         }
     }
+}
+
+/* Compile-time specialization keeps the default legacy-tail kernel free of
+ * query-tail's 16 float2 accumulators and 6 KiB threadgroup staging arrays. */
+kernel void h3_sparse_attention_simdmat_bf16(
+                        device const ushort *query [[buffer(0)]],
+                        device const ushort *key [[buffer(1)]],
+                        device const ushort *value [[buffer(2)]],
+                        device ushort *output [[buffer(3)]],
+                        device const ushort *routes [[buffer(4)]],
+                        device const float *counts [[buffer(5)]],
+                        device const float *tails [[buffer(6)]],
+                        device const float *key_mean [[buffer(7)]],
+                        device const int *query_perm [[buffer(8)]],
+                        constant h3_sparse_args &args [[buffer(9)]],
+                        device const ushort *pooled_key [[buffer(10)]],
+                        device const ushort *pooled_value [[buffer(11)]],
+                        device const float *key_mass [[buffer(12)]],
+                        device const float *weighted_key [[buffer(13)]],
+                        device const float *weighted_value [[buffer(14)]],
+                        device const float *weighted_mass [[buffer(15)]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint D = h3_sparse_head;
+    threadgroup bfloat pbuf[8][64];
+    threadgroup bfloat kvbuf[2][32 * D];
+    h3_sparse_attention_body<false>(query, key, value, output, routes, counts,
+        tails, key_mean, query_perm, args, pooled_key, pooled_value, key_mass,
+        weighted_key, weighted_value, weighted_mass, pbuf, kvbuf,
+        (threadgroup uchar *)0, (threadgroup bfloat *)0, (threadgroup bfloat *)0,
+        group, tid, lane, simd);
+}
+
+kernel void h3_sparse_attention_tail_query_bf16(
+                        device const ushort *query [[buffer(0)]],
+                        device const ushort *key [[buffer(1)]],
+                        device const ushort *value [[buffer(2)]],
+                        device ushort *output [[buffer(3)]],
+                        device const ushort *routes [[buffer(4)]],
+                        device const float *counts [[buffer(5)]],
+                        device const float *tails [[buffer(6)]],
+                        device const float *key_mean [[buffer(7)]],
+                        device const int *query_perm [[buffer(8)]],
+                        constant h3_sparse_args &args [[buffer(9)]],
+                        device const ushort *pooled_key [[buffer(10)]],
+                        device const ushort *pooled_value [[buffer(11)]],
+                        device const float *key_mass [[buffer(12)]],
+                        device const float *weighted_key [[buffer(13)]],
+                        device const float *weighted_value [[buffer(14)]],
+                        device const float *weighted_mass [[buffer(15)]],
+                        uint group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_position_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint D = h3_sparse_head;
+    threadgroup bfloat pbuf[8][64];
+    threadgroup bfloat kvbuf[2][32 * D];
+    threadgroup uchar tail_exact[h3_sparse_max_tiles];
+    threadgroup bfloat tail_k[8 * D], tail_v[8 * D];
+    h3_sparse_attention_body<true>(query, key, value, output, routes, counts,
+        tails, key_mean, query_perm, args, pooled_key, pooled_value, key_mass,
+        weighted_key, weighted_value, weighted_mass, pbuf, kvbuf,
+        tail_exact, tail_k, tail_v, group, tid, lane, simd);
 }

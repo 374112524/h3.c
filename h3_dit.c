@@ -2,6 +2,7 @@
 
 #include "h3_cache.h"
 #include "h3_dit_schedule.h"
+#include "h3_reblock.h"
 #include "h3_sparse.h"
 #include "h3_weights.h"
 
@@ -138,8 +139,17 @@ struct h3_dit {
     /* Sol-Attn: the plan over the current canvas, rebuilt when the canvas
      * changes, plus the knobs that decide when it runs. */
     h3_sparse_plan *sparse;
+    h3_reblock *reblock;
     int sparse_enabled;
     float sparse_tau;
+    /* 0 keeps Sol-Attn's tau rule; (0, 1] selects Spark-style fixed-budget
+     * Top-K routing with this fraction of key tiles. */
+    float sparse_topk;
+    int sparse_mass;
+    int reblock_enabled;
+    int sparse_tail_query;
+    uint32_t sparse_topk_blocks;
+    int sparse_output_head_major;
     int sparse_start;
     int sparse_min_tokens;
     /* Experimental block-level sparse floor: blocks below this index stay
@@ -2904,26 +2914,85 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         dit->sparse = h3_sparse_plan_new(dit->gpu, &dit->layout, HEADS,
                                          dit->sparse_tau, error, error_size);
         if (!dit->sparse) return 0;
+        h3_sparse_plan_set_topk(dit->sparse, dit->sparse_topk);
+        h3_sparse_plan_set_key_mass(dit->sparse, dit->sparse_mass);
+        h3_sparse_plan_set_reblock(dit->sparse, dit->reblock_enabled);
     }
     h3_sparse_plan *sparse = sparse_attention ? dit->sparse : NULL;
     int head_major_attention_output = int8_attention_output &&
         !dit->use_slower_row_major_attention_output &&
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
+    /* A diagnostic SDPA consumes the pending QKV layout flag. Capture it
+     * before that happens so both the dense reference and the reblock gather
+     * interpret the same Q/K/V buffer the same way. */
+    int sparse_head_major_inputs =
+        sparse_attention ? h3_gpu_head_major_attention_inputs(dit->gpu) : 0;
     if (sparse_attention) {
         int sparse_diag = getenv("H3_SPARSE_DIAG") != NULL;
+        if (sparse_diag)
+            sparse_diag =
+                sparse_at_matches(getenv("H3_SPARSE_DIAG_AT"), index, step);
         size_t diag_count = sparse_diag ? (size_t)rows * INNER : 0;
         h3_gpu_tensor *dense_reference = sparse_diag ?
             h3_gpu_tensor_new_bf16(dit->gpu, diag_count) : NULL;
         if (sparse_diag && !dense_reference) return 0;
-        if (sparse_diag)
-            OP(h3_gpu_sdpa_bf16(dit->gpu, dense_reference, dit->query,
-                                dit->key, dit->value, rows, HEADS, HEAD_DIM,
-                                1.0f / sqrtf((float)HEAD_DIM)),
-               "sparse diagnosis dense reference");
+        if (sparse_diag) {
+            if (sparse_head_major_inputs)
+                OP(h3_gpu_sdpa_bf16_head_major_inputs(
+                       dit->gpu, dense_reference, dit->query, dit->key,
+                       dit->value, rows, HEADS, HEAD_DIM,
+                       1.0f / sqrtf((float)HEAD_DIM)),
+                   "sparse diagnosis dense reference (head-major inputs)");
+            else
+                OP(h3_gpu_sdpa_bf16(dit->gpu, dense_reference, dit->query,
+                                    dit->key, dit->value, rows, HEADS,
+                                    HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+                   "sparse diagnosis dense reference");
+        }
+        /* The measured Spark layout: queries and keys each get their own
+         * capacity-constrained tree, so the tiles group tokens that interact
+         * alike. The permuted copies keep the source QKV layout. */
+        const h3_gpu_tensor *attn_query = dit->query;
+        const h3_gpu_tensor *attn_key = dit->key;
+        const h3_gpu_tensor *attn_value = dit->value;
+        const h3_gpu_tensor *query_perm = NULL;
+        if (dit->reblock_enabled) {
+            if (!dit->reblock) {
+                dit->reblock = h3_reblock_new(dit->gpu, &dit->layout, HEADS,
+                                              error, error_size);
+                if (!dit->reblock) return 0;
+            }
+            if (!h3_reblock_apply(dit->reblock, dit->query, dit->key,
+                                  dit->value, HEADS,
+                                  sparse_head_major_inputs,
+                                  error, error_size))
+                return 0;
+            attn_query = h3_reblock_query(dit->reblock);
+            attn_key = h3_reblock_key(dit->reblock);
+            attn_value = h3_reblock_value(dit->reblock);
+            query_perm = h3_reblock_perm(dit->reblock);
+            h3_sparse_plan_set_reblock(sparse, 1);
+        }
+        h3_sparse_plan_set_tail_query(
+            sparse, dit->sparse_tail_query ||
+            getenv("H3_SPARSE_TAIL_QUERY") != NULL);
+        const char *reweight = getenv("H3_SPARSE_REWEIGHT");
+        h3_sparse_plan_set_reweight(sparse, reweight && atoi(reweight) > 0);
+        h3_sparse_plan_set_topk_blocks(sparse, sparse_fixed_blocks);
+        /* The following int8 projection consumes [head,token,dim] whenever
+         * head_major_attention_output is set. Sparse attention must write that
+         * same layout automatically: leaving it row-major transposes heads and
+         * tokens at the projection boundary and collapses the rendered video.
+         * The old opt-in flag is retained for API compatibility, but correctness
+         * may not depend on a caller remembering it. Diagnostics keep row-major
+         * output so the raw sparse and dense SDPA tensors remain comparable. */
+        h3_sparse_plan_set_output_head_major(
+            sparse, head_major_attention_output && sparse_head_major_inputs &&
+            !sparse_diag);
         if (!h3_sparse_attention(sparse, dit->attention_heads,
-                                 dit->query, dit->key, dit->value, error,
-                                 error_size))
+                                 attn_query, attn_key, attn_value, query_perm,
+                                 error, error_size))
             return 0;
         if (sparse_diag) {
             /* Both results were encoded into the same command buffer, so
@@ -3603,9 +3672,99 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
     }
     dit->sparse_enabled = 1;
     dit->sparse_tau = tau;
+    dit->sparse_topk = 0.0f;
+    dit->sparse_mass = 0;
+    dit->reblock_enabled = 0;
+    dit->sparse_tail_query = 0;
+    dit->sparse_topk_blocks = 0;
+    dit->sparse_output_head_major = 0;
     dit->sparse_start = start_step;
     dit->sparse_min_tokens = min_tokens;
     /* The plans belong to one canvas: drop whatever the last run left. */
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    h3_reblock_free(dit->reblock);
+    dit->reblock = NULL;
+    return 1;
+}
+
+int h3_dit_set_sparse_topk(h3_dit *dit, float ratio, char *error,
+                           size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    if (!(ratio >= 0.0f) || ratio > 1.0f) {
+        fail(error, error_size, "sparse topk must be in [0, 1]");
+        return 0;
+    }
+    if (dit->sparse_topk == ratio) return 1;
+    dit->sparse_topk = ratio;
+    /* The routing rule is part of the plan: drop the old one so the next
+     * eligible block rebuilds it with the new budget. */
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    return 1;
+}
+
+int h3_dit_set_sparse_mass(h3_dit *dit, int entropy, char *error,
+                           size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    entropy = entropy ? 1 : 0;
+    if (dit->sparse_mass == entropy) return 1;
+    dit->sparse_mass = entropy;
+    /* The tail model is part of the plan: drop it so the next eligible block
+     * rebuilds with the new mass. */
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    return 1;
+}
+
+int h3_dit_set_sparse_reblock(h3_dit *dit, int enabled, char *error,
+                              size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    enabled = enabled ? 1 : 0;
+    if (dit->reblock_enabled == enabled) return 1;
+    dit->reblock_enabled = enabled;
+    /* The layout changes what the routing tables describe, so both the plan and
+     * the per-canvas buffers are rebuilt. */
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    h3_reblock_free(dit->reblock);
+    dit->reblock = NULL;
+    return 1;
+}
+
+int h3_dit_set_sparse_tail_query(h3_dit *dit, int enabled, char *error,
+                                 size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    enabled = enabled ? 1 : 0;
+    if (dit->sparse_tail_query == enabled) return 1;
+    dit->sparse_tail_query = enabled;
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    return 1;
+}
+
+int h3_dit_set_sparse_topk_blocks(h3_dit *dit, uint32_t blocks, char *error,
+                                  size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    if (dit->sparse_topk_blocks == blocks) return 1;
+    dit->sparse_topk_blocks = blocks;
+    h3_sparse_plan_free(dit->sparse);
+    dit->sparse = NULL;
+    return 1;
+}
+
+int h3_dit_set_sparse_output_head_major(h3_dit *dit, int enabled, char *error,
+                                        size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!dit) return 0;
+    enabled = enabled ? 1 : 0;
+    if (dit->sparse_output_head_major == enabled) return 1;
+    dit->sparse_output_head_major = enabled;
     h3_sparse_plan_free(dit->sparse);
     dit->sparse = NULL;
     return 1;
@@ -4714,10 +4873,12 @@ static void free_run_state(h3_dit *dit) {
         h3_gpu_tensor_free(dit->final_video_maps[step]);
     free(dit->row_maps); dit->row_maps = NULL;
     free(dit->reduced_row_maps); dit->reduced_row_maps = NULL;
-    /* The routing plan is sized by the sequence, so a canvas swap rebuilds it
-     * lazily on the first sparse step. */
+    /* The routing plan and Reblock buffers are sized by the sequence, so a
+     * canvas swap rebuilds them lazily on the first sparse step. */
     h3_sparse_plan_free(dit->sparse);
     dit->sparse = NULL;
+    h3_reblock_free(dit->reblock);
+    dit->reblock = NULL;
     free(dit->final_audio_maps); dit->final_audio_maps = NULL;
     free(dit->final_video_maps); dit->final_video_maps = NULL;
     free_tensor(&dit->refined_text);

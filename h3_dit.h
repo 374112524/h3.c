@@ -136,6 +136,32 @@ size_t h3_dit_video_elements(const h3_dit *dit);
 int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
                                 int start_step, int min_tokens,
                                 char *error, size_t error_size);
+/* Switch the enabled sparse attention to Spark-style fixed-budget Top-K.
+ * `ratio` in (0, 1] routes that fraction of key tiles by pooled score; zero
+ * restores Sol-Attn's tau rule. Drops the current plan so it is rebuilt. */
+int h3_dit_set_sparse_topk(h3_dit *dit, float ratio, char *error,
+                           size_t error_size);
+/* Tail log-mass model: 0 keeps log|B|, 1 switches to the within-tile entropy
+ * summary. Changing it drops the cached plan. */
+int h3_dit_set_sparse_mass(h3_dit *dit, int entropy, char *error,
+                           size_t error_size);
+/* Spark-Attn reblock: rebuild the query and key/value tile layouts every block
+ * and step from the current Q/K/V. Off by default; it is a quality lever. */
+int h3_dit_set_sparse_reblock(h3_dit *dit, int enabled, char *error,
+                              size_t error_size);
+/* Per-query pooled-key tail scoring. Off preserves the legacy pooled-query tail;
+ * enabling it was measured to lower Reblock attention reconstruction error. */
+int h3_dit_set_sparse_tail_query(h3_dit *dit, int enabled, char *error,
+                                 size_t error_size);
+/* Fixed number of score-driven key tiles per row. Zero keeps the ratio budget;
+ * positive values are clamped to the canvas tile count by the routing kernel. */
+int h3_dit_set_sparse_topk_blocks(h3_dit *dit, uint32_t blocks, char *error,
+                                  size_t error_size);
+/* Compatibility setter. Sparse attention automatically writes [head,token,dim]
+ * when the following int8 attention output projection consumes that layout;
+ * callers no longer need to opt in. Diagnostics keep row-major output. */
+int h3_dit_set_sparse_output_head_major(h3_dit *dit, int enabled, char *error,
+                                        size_t error_size);
 /* Whether the current canvas and step run sparse, and the plan behind it, for
  * a caller that wants to report the routing. NULL when dense. */
 const h3_sparse_plan *h3_dit_sparse_plan(const h3_dit *dit);

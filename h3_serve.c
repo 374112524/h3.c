@@ -281,6 +281,11 @@ static const char *serve_params(const char *body, h3_params *params,
         params->cond_aug = (float)number;
 
     char text[4096];
+    if (json_get_string(body, "sparse-mass", text, sizeof(text))) {
+        if (!strcmp(text, "entropy")) params->sparse_mass = 1;
+        else if (!strcmp(text, "tile")) params->sparse_mass = 0;
+        else return "sparse-mass must be tile or entropy";
+    }
     if (json_get_string(body, "sampler", text, sizeof(text))) {
         if (strcmp(text, "euler") && strcmp(text, "ab2") &&
             strcmp(text, "heun") && strcmp(text, "renoise"))

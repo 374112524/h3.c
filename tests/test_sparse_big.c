@@ -12,6 +12,7 @@
  */
 #include "h3_gpu.h"
 #include "h3_host.h"
+#include "h3_reblock.h"
 #include "h3_sparse.h"
 
 #include <math.h>
@@ -152,6 +153,144 @@ int main(int argc, char **argv) {
                                               sizeof(error));
     if (!plan) die(error[0] ? error : "no sparse plan");
     h3_sparse_plan_set_head_major(plan, head_major);
+    const char *reblock_env = getenv("H3_REBLOCK_TEST");
+    if (reblock_env) {
+        /* Isolated reblock check: two builds (the second reuses the buffers),
+         * a full drain, and a bijection test of both per-head layouts. */
+        char detail[512] = {0};
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        h3_reblock *reblock = h3_reblock_new(gpu, &layout, (uint32_t)heads,
+                                             detail, sizeof(detail));
+        if (!reblock) die(detail[0] ? detail : "no reblock plan");
+        if (!h3_gpu_begin(gpu)) die("reblock begin");
+        for (int rep = 0; rep < 2; rep++) {
+            const uint64_t t0 = mach_absolute_time();
+            detail[0] = 0;
+            const int applied = h3_reblock_apply(reblock, q, k, v,
+                                                 (uint32_t)heads, head_major,
+                                                 detail, sizeof(detail));
+            fprintf(stderr, "h3: reblock apply rep %d -> %d detail '%s'\n", rep,
+                    applied, detail);
+            if (!applied) die(detail[0] ? detail : "reblock failed");
+            if (!h3_gpu_submit(gpu) || !h3_gpu_begin(gpu))
+                die("reblock submit");
+            const uint64_t t1 = mach_absolute_time();
+            printf("REBLOCK %8.3f ms\n", (double)(t1 - t0) * tb.numer /
+                   tb.denom / 1e6);
+            const size_t n = (size_t)heads * layout.seq_len;
+            /* The buffer holds int32 bit patterns: read the bytes, never the
+             * numeric value. */
+            int32_t *perm = malloc(n * sizeof(*perm));
+            unsigned char *seen = calloc(layout.seq_len, 1);
+            if (!perm || !seen) die("perm buffer");
+            const h3_gpu_tensor *p = h3_reblock_perm(reblock);
+            if (!h3_gpu_tensor_read_f32(p, (float *)perm, n)) die("perm read");
+            size_t outside = 0, duplicates = 0;
+            for (int h = 0; h < heads; h++) {
+                memset(seen, 0, layout.seq_len);
+                for (size_t t = 0; t < layout.seq_len; t++) {
+                    const int from = perm[(size_t)h * layout.seq_len + t];
+                    if (from < 0 || (size_t)from >= layout.seq_len)
+                        die("reblock perm out of range");
+                    if (seen[from]++) duplicates++;
+                }
+            }
+            for (size_t t = 0; t < layout.seq_len; t++) {
+                const int from = perm[t];
+                if ((size_t)from != t) outside++;
+            }
+            if (getenv("H3_REBLOCK_DUMP")) {
+                FILE *f = fopen("/tmp/perm_head0.bin", "wb");
+                if (f) {
+                    fwrite(perm, sizeof(int32_t), layout.seq_len, f);
+                    fclose(f);
+                }
+            }
+            printf("REBLOCK head0 moved %zu tokens, duplicates %zu\n", outside,
+                   duplicates);
+            if (duplicates) die("reblock perm is not a bijection");
+            free(perm);
+            free(seen);
+        }
+        h3_reblock_free(reblock);
+        return 0;
+    }
+    const char *topk_env = getenv("H3_SPARSE_TOPK_TEST");
+    if (topk_env) {
+        char *end = NULL;
+        float ratio = strtof(topk_env, &end);
+        if (*end || !(ratio > 0.0f) || ratio > 1.0f)
+            die("H3_SPARSE_TOPK_TEST must be in (0, 1]");
+        h3_sparse_plan_set_topk(plan, ratio);
+        fprintf(stderr, "topk ratio %.3f\n", ratio);
+    }
+    h3_sparse_plan_set_tail_query(plan, getenv("H3_SPARSE_TAIL_QUERY") != NULL);
+    const char *reweight_env = getenv("H3_SPARSE_REWEIGHT_TEST");
+    h3_sparse_plan_set_reweight(plan,
+        reweight_env && atoi(reweight_env) > 0);
+    const char *mass_env = getenv("H3_SPARSE_MASS_TEST");
+    h3_sparse_plan_set_key_mass(plan,
+        mass_env && strcmp(mass_env, "entropy") == 0);
+    if (reweight_env && atoi(reweight_env) > 0)
+        fprintf(stderr, "global-anchor reweight enabled\n");
+    if (mass_env && strcmp(mass_env, "entropy") == 0)
+        fprintf(stderr, "entropy key-mass enabled\n");
+    const char *topk_blocks_env = getenv("H3_SPARSE_TOPK_BLOCKS");
+    if (topk_blocks_env)
+        h3_sparse_plan_set_topk_blocks(plan, (uint32_t)strtoul(topk_blocks_env, NULL, 10));
+    const int output_head_major = getenv("H3_SPARSE_OUTPUT_HEAD_MAJOR") != NULL;
+    h3_sparse_plan_set_output_head_major(plan, output_head_major);
+    const char *rb_bench_env = getenv("H3_REBLOCK_BENCH");
+    if (rb_bench_env) {
+        /* Production-shaped timing: rebuild the two layouts and route/attend
+         * inside one command buffer per step. The top-k ratio is read from
+         * H3_REBLOCK_SPARSE so the 10% vs 7% swap is a single-variable A/B. */
+        int reps = atoi(rb_bench_env);
+        if (reps < 1) reps = 20;
+        const char *ratio_env = getenv("H3_REBLOCK_SPARSE");
+        float ratio = ratio_env ? (float)atof(ratio_env) : 0.1f;
+        if (!(ratio > 0.0f) || ratio > 1.0f) ratio = 0.1f;
+        char detail[512] = {0};
+        h3_reblock *rb = h3_reblock_new(gpu, &layout, (uint32_t)heads,
+                                        detail, sizeof(detail));
+        if (!rb) die(detail[0] ? detail : "no reblock plan");
+        h3_sparse_plan_set_reblock(plan, 1);
+        h3_sparse_plan_set_topk(plan, ratio);
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        for (int rep = 0; rep < 3; rep++) {
+            if (!h3_gpu_begin(gpu)) die("reblock bench begin");
+            if (!h3_reblock_apply(rb, q, k, v, (uint32_t)heads, head_major,
+                                  detail, sizeof(detail)))
+                die(detail[0] ? detail : "reblock bench apply");
+            if (!h3_sparse_attention(plan, so, h3_reblock_query(rb),
+                                     h3_reblock_key(rb), h3_reblock_value(rb),
+                                     h3_reblock_perm(rb), error,
+                                     sizeof(error)))
+                die(error[0] ? error : "reblock bench attention");
+            if (!h3_gpu_submit(gpu)) die("reblock bench submit");
+        }
+        uint64_t t0 = mach_absolute_time();
+        for (int rep = 0; rep < reps; rep++) {
+            if (!h3_gpu_begin(gpu)) die("reblock bench begin");
+            if (!h3_reblock_apply(rb, q, k, v, (uint32_t)heads, head_major,
+                                  detail, sizeof(detail)))
+                die(detail[0] ? detail : "reblock bench apply");
+            if (!h3_sparse_attention(plan, so, h3_reblock_query(rb),
+                                     h3_reblock_key(rb), h3_reblock_value(rb),
+                                     h3_reblock_perm(rb), error,
+                                     sizeof(error)))
+                die(error[0] ? error : "reblock bench attention");
+            if (!h3_gpu_submit(gpu)) die("reblock bench submit");
+        }
+        uint64_t t1 = mach_absolute_time();
+        printf("REBLOCK_BENCH tokens %zu heads %d ratio %.3f: %.3f ms/step "
+               "(%d reps)\n", tokens, heads, ratio,
+               (double)(t1 - t0) * tb.numer / tb.denom / 1e6 / reps, reps);
+        h3_reblock_free(rb);
+        return 0;
+    }
     const char *stage_env = getenv("H3_ATTN_STAGE_BENCH");
     if (stage_env) {
         /* Time each stage kernel in isolation (own command buffer + submit)
@@ -251,16 +390,86 @@ int main(int argc, char **argv) {
                tokens, heads, head_major, ms, repeats);
         return 0;
     }
-    if (!h3_gpu_begin(gpu)) die("cannot begin command buffer");
-    if (!h3_sparse_attention(plan, so, q, k, v, error, sizeof(error)))
+    /* H3_REBLOCK_SPARSE=<ratio>: run the same sparse path on the Spark layout
+     * and compare it with dense attention on the original order. This is the
+     * in-vitro version of the model run, where the answer is reproducible. */
+    const char *reblock_sparse = getenv("H3_REBLOCK_SPARSE");
+    const h3_gpu_tensor *sq = q, *sk = k, *sv = v, *sperm = NULL;
+    if (reblock_sparse) {
+        char detail[512] = {0};
+        h3_reblock *rb = h3_reblock_new(gpu, &layout, (uint32_t)heads, detail,
+                                        sizeof(detail));
+        if (!rb) die(detail[0] ? detail : "no reblock plan");
+        if (!h3_gpu_begin(gpu)) die("reblock begin");
+        if (!h3_reblock_apply(rb, q, k, v, (uint32_t)heads, head_major, detail,
+                              sizeof(detail)))
+            die(detail[0] ? detail : "reblock apply");
+        /* Production encodes the gather and the attention into ONE command
+         * buffer; keep that here unless asked to split them. */
+        if (!getenv("H3_REBLOCK_SPLIT")) {
+            /* leave the buffer open: the attention is encoded next */
+        } else if (!h3_gpu_submit(gpu)) die("reblock submit");
+        h3_sparse_plan_set_reblock(plan, 1);
+        h3_sparse_plan_set_topk(plan, (float)atof(reblock_sparse));
+        sq = h3_reblock_query(rb);
+        sk = h3_reblock_key(rb);
+        sv = h3_reblock_value(rb);
+        sperm = h3_reblock_perm(rb);
+        fprintf(stderr, "reblocked sparse: ratio %s\n", reblock_sparse);
+    }
+    if (getenv("H3_REBLOCK_SPARSE") && getenv("H3_REBLOCK_SPLIT")) {
+        if (!h3_gpu_begin(gpu)) die("cannot begin command buffer");
+    } else if (!h3_gpu_begin(gpu) && !getenv("H3_REBLOCK_SPARSE")) {
+        die("cannot begin command buffer");
+    }
+    if (!h3_sparse_attention(plan, so, sq, sk, sv, sperm, error, sizeof(error)))
         die(error[0] ? error : "sparse attention failed");
     const h3_gpu_tensor *dense_q = head_major ? dq : q;
     const h3_gpu_tensor *dense_k = head_major ? dk : k;
     const h3_gpu_tensor *dense_v = head_major ? dv : v;
-    if (!h3_gpu_sdpa_bf16(gpu, do_, dense_q, dense_k, dense_v, (uint32_t)tokens,
-                          (uint32_t)heads, DIM, 1.0f / sqrtf((float)DIM)))
+    int head_major_sdpa = head_major && getenv("H3_HEAD_MAJOR_SDPA") != NULL;
+    if (head_major_sdpa) {
+        /* Exercise the production diag path: dense SDPA must read the
+         * head-major Q/K/V directly and still write row-major output. */
+        dense_q = q; dense_k = k; dense_v = v;
+        if (!h3_gpu_sdpa_bf16_head_major_inputs(
+                gpu, do_, dense_q, dense_k, dense_v, (uint32_t)tokens,
+                (uint32_t)heads, DIM, 1.0f / sqrtf((float)DIM)))
+            die("head-major dense SDPA failed");
+    } else if (!h3_gpu_sdpa_bf16(gpu, do_, dense_q, dense_k, dense_v,
+                                 (uint32_t)tokens, (uint32_t)heads, DIM,
+                                 1.0f / sqrtf((float)DIM)))
         die("dense SDPA failed");
     if (!h3_gpu_submit(gpu)) die("cannot submit");
+    const char *route_dump = getenv("SPARSE_DUMP_ROUTES");
+    if (route_dump && !h3_sparse_plan_debug_dump(plan, route_dump))
+        die("cannot dump routing buffers");
+    const char *reweight_dump = getenv("REWEIGHT_DUMP");
+    if (reweight_dump && !h3_sparse_plan_debug_reweight(plan, reweight_dump))
+        die("cannot dump reweight summaries");
+    if (reweight_dump && sperm) {
+        const size_t perm_n = (size_t)heads * tokens;
+        int32_t *perm = malloc(perm_n * sizeof(*perm));
+        if (!perm || !h3_gpu_tensor_read_f32(sperm, (float *)perm, perm_n))
+            die("cannot dump query permutation");
+        FILE *f = fopen("/tmp/h3_reweight_qkv.bin", "wb");
+        if (!f) die("cannot open reweight QKV dump");
+        uint16_t *q16 = malloc(count * sizeof(*q16));
+        uint16_t *k16 = malloc(count * sizeof(*k16));
+        uint16_t *v16 = malloc(count * sizeof(*v16));
+        if (!q16 || !k16 || !v16 ||
+            !h3_gpu_tensor_read_bf16(sq, q16, count) ||
+            !h3_gpu_tensor_read_bf16(sk, k16, count) ||
+            !h3_gpu_tensor_read_bf16(sv, v16, count))
+            die("cannot read reweighted QKV");
+        if (fwrite(perm, sizeof(*perm), perm_n, f) != perm_n ||
+            fwrite(q16, sizeof(*q16), count, f) != count ||
+            fwrite(k16, sizeof(*k16), count, f) != count ||
+            fwrite(v16, sizeof(*v16), count, f) != count)
+            die("cannot write reweighted QKV dump");
+        fclose(f);
+        free(perm); free(q16); free(k16); free(v16);
+    }
     if (!h3_gpu_tensor_read_bf16(so, sparse_out, count) ||
         !h3_gpu_tensor_read_bf16(do_, dense_out, count))
         die("cannot read outputs");

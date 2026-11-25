@@ -167,7 +167,8 @@ const h3_sparse_args *h3_sparse_plan_args(const h3_sparse_plan *plan) {
 
 int h3_sparse_attention(h3_sparse_plan *plan, h3_gpu_tensor *output,
                         const h3_gpu_tensor *query, const h3_gpu_tensor *key,
-                        const h3_gpu_tensor *value, char *error,
+                        const h3_gpu_tensor *value,
+                        const h3_gpu_tensor *query_perm, char *error,
                         size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!plan || !output || !query || !key || !value) {
@@ -181,25 +182,240 @@ int h3_sparse_attention(h3_sparse_plan *plan, h3_gpu_tensor *output,
                         "gpu_head_major=%d\n",
                 args->head_major, args->tokens, args->heads,
                 h3_gpu_head_major_attention_inputs(gpu));
-    if (!h3_gpu_sparse_pool_bf16(gpu, plan->pooled_query, plan->pooled_key,
-                                 plan->pooled_value, query, key, value,
-                                 args) ||
-        !h3_gpu_sparse_center_keys_f32(gpu, plan->pooled_key, plan->key_mean,
-                                       plan->key_variance, args) ||
-        !h3_gpu_sol_route_f32(gpu, plan->routes, plan->counts, plan->tails,
-                              plan->pooled_query, plan->pooled_key,
-                              plan->pooled_value, plan->key_variance, args) ||
-        /* The one-pass bf16 tensor-core kernel is the only sparse attention
-         * path (the slower scalar and f32 two-pass kernels were removed). It
-         * guards the tail tile (qrow0 >= tokens) and clamps short key tiles
-         * itself, so it works on any canvas, and beats dense SDPA in situ. */
-        !h3_gpu_sparse_attention_simdmat_bf16(gpu, output, query, key, value,
-                                              plan->routes, plan->counts,
-                                              plan->tails, plan->key_mean,
-                                              args)) {
-        sparse_fail(error, error_size, "sparse attention failed: %s",
-                    h3_gpu_error(gpu));
+    {
+        static int printed;
+        if (!printed && getenv("H3_SPARSE_DEBUG_ARGS")) {
+            printed = 1;
+            fprintf(stderr, "h3: sparse args tokens %u heads %u tiles %u "
+                            "head_major %u reblock %u key_mass %u topk %.3f "
+                            "tau %.2f sinks q[%u,%u) k[%u,%u)\n",
+                    plan->args.tokens, plan->args.heads, plan->args.tiles,
+                    plan->args.head_major, plan->args.reblock,
+                    plan->args.key_mass, plan->args.topk_ratio, plan->args.tau,
+                    plan->args.sink_query_begin, plan->args.sink_query_end,
+                    plan->args.sink_key_begin, plan->args.sink_key_end);
+        }
+    }
+    const char *stage = "allocate reweight";
+    int allocated = 1;
+    if (args->tail_query && (!plan->tail_key || !plan->tail_value)) {
+        const size_t summary = (size_t)args->heads * args->tiles *
+                               H3_SPARSE_HEAD;
+        plan->tail_key = h3_gpu_tensor_new_bf16(gpu, summary);
+        plan->tail_value = h3_gpu_tensor_new_bf16(gpu, summary);
+        allocated = plan->tail_key && plan->tail_value;
+    }
+    if (args->reweight && !plan->weighted_key) {
+        const size_t rows = (size_t)args->heads * args->tiles;
+        const size_t summary = rows * H3_SPARSE_HEAD;
+        plan->anchor = h3_gpu_tensor_new_f32(gpu, (size_t)args->heads *
+                                                   H3_SPARSE_HEAD);
+        plan->weighted_key = h3_gpu_tensor_new_f32(gpu, summary);
+        plan->weighted_value = h3_gpu_tensor_new_f32(gpu, summary);
+        plan->weighted_mass = h3_gpu_tensor_new_f32(gpu, rows);
+        allocated = plan->anchor && plan->weighted_key && plan->weighted_value &&
+                    plan->weighted_mass;
+    }
+    if (!allocated) {
+        sparse_fail(error, error_size, "sparse attention failed at %s: %s",
+                    stage, h3_gpu_error(gpu));
         return 0;
+    }
+    stage = "pool";
+    int ok = h3_gpu_sparse_pool_bf16(gpu, plan->pooled_query, plan->pooled_key,
+                                plan->pooled_value, query, key, value, args);
+    /* The mass summary needs the uncentered pooled key, so it runs before the
+     * centering pass rewrites it in place. */
+    if (ok && args->key_mass) {
+        stage = "key mass";
+        ok = h3_gpu_sparse_key_mass_f32(gpu, plan->key_mass, key,
+                                        plan->pooled_key, args);
+    }
+    if (ok) {
+        stage = "center";
+        ok = h3_gpu_sparse_center_keys_f32(gpu, plan->pooled_key,
+                                           plan->key_mean, plan->key_variance,
+                                           args);
+    }
+    if (ok) {
+        stage = args->topk_ratio > 0.0f || args->topk_blocks
+            ? "topk route" : "tau route";
+        ok = args->topk_ratio > 0.0f || args->topk_blocks
+            ? h3_gpu_topk_route_f32(gpu, plan->routes, plan->counts,
+                                    plan->tails, plan->pooled_query,
+                                    plan->pooled_key, plan->pooled_value,
+                                    plan->key_variance, plan->key_mass, args)
+            : h3_gpu_sol_route_f32(gpu, plan->routes, plan->counts,
+                                   plan->tails, plan->pooled_query,
+                                   plan->pooled_key, plan->pooled_value,
+                                   plan->key_variance, plan->key_mass, args);
+    }
+    if (ok && args->reweight) {
+        stage = "reweight";
+        ok = h3_gpu_sparse_reweight_f32(
+            gpu, query, key, value, plan->anchor, plan->weighted_key,
+            plan->weighted_value, plan->weighted_mass, query_perm, args);
+    }
+    if (ok && args->tail_query) {
+        stage = "tail cast";
+        ok = h3_gpu_sparse_tail_cast_bf16(
+            gpu, args->reweight ? plan->weighted_key : plan->pooled_key,
+            args->reweight ? plan->weighted_value : plan->pooled_value,
+            plan->key_mean, plan->tail_key, plan->tail_value, args);
+    }
+    /* Debug: isolate the exact branch. This must happen AFTER routing (which
+     * regenerates the tail) and BEFORE attention is encoded. Query-tail is
+     * disabled independently; otherwise neutralising only the legacy table
+     * would leave the pooled-query approximation active. */
+    h3_sparse_args attention_args = *args;
+    const char *no_tail = getenv("H3_SPARSE_NO_TAIL");
+    if (ok && no_tail && *no_tail) {
+        const size_t rows = (size_t)plan->args.heads * plan->args.tiles;
+        const size_t n = rows * (H3_SPARSE_HEAD + 2);
+        float *values = malloc(n * sizeof(*values));
+        int cleared = values && h3_gpu_submit(gpu) &&
+                      h3_gpu_tensor_read_f32(plan->tails, values, n);
+        if (cleared) {
+            for (size_t row = 0; row < rows; row++) {
+                values[row * (H3_SPARSE_HEAD + 2) + H3_SPARSE_HEAD] =
+                    -3.402823466e+38f;
+                values[row * (H3_SPARSE_HEAD + 2) + H3_SPARSE_HEAD + 1] =
+                    0.0f;
+            }
+            cleared = h3_gpu_tensor_write_f32(plan->tails, values, n) &&
+                      h3_gpu_begin(gpu);
+        }
+        free(values);
+        if (!cleared) {
+            sparse_fail(error, error_size, "sparse attention failed at no-tail: %s",
+                        h3_gpu_error(gpu));
+            return 0;
+        }
+        attention_args.tail_query = 0;
+        fprintf(stderr, "h3: sparse tail disabled for this pass\n");
+    }
+    /* The one-pass bf16 tensor-core kernel is the only sparse attention path.
+     * It guards the tail tile (qrow0 >= tokens) and clamps short key tiles
+     * itself, so it works on any canvas, and beats dense SDPA in situ. */
+    if (ok) {
+        stage = "attention";
+        ok = h3_gpu_sparse_attention_simdmat_bf16(
+            gpu, output, query, key, value, plan->routes, plan->counts,
+            plan->tails, plan->key_mean, query_perm,
+            attention_args.tail_query ? plan->tail_key : plan->pooled_key,
+            attention_args.tail_query ? plan->tail_value : plan->pooled_value,
+            plan->key_mass, plan->weighted_key, plan->weighted_value,
+            plan->weighted_mass, &attention_args);
+    }
+    if (!ok) {
+        sparse_fail(error, error_size, "sparse attention failed at %s: %s",
+                    stage, h3_gpu_error(gpu));
+        return 0;
+    }
+    /* One-shot routing dump (routes/counts/tails/pooled_key) so the tail merge
+     * can be checked against a reference on the very same pass. */
+    {
+        const char *route_dump = getenv("H3_SPARSE_DUMP_ROUTES");
+        static int routes_dumped;
+        if (route_dump && *route_dump && !routes_dumped) {
+            if (!h3_gpu_submit(gpu)) return 0;
+            const int dumped = h3_sparse_plan_debug_dump(plan, route_dump);
+            /* Same pass, same call: the tail table plus the pooled query, so a
+             * reference can tell a bad merge from a stale tail. */
+            const char *tail_dump = getenv("H3_SPARSE_DUMP_TAILS");
+            if (dumped && tail_dump && *tail_dump) {
+                const size_t rows = (size_t)plan->args.heads * plan->args.tiles;
+                const size_t tail_n = rows * (H3_SPARSE_HEAD + 2);
+                const size_t pooled_n = rows * H3_SPARSE_HEAD;
+                float *tails = malloc(tail_n * sizeof(*tails));
+                float *queries = malloc(pooled_n * sizeof(*queries));
+                float *values = malloc(pooled_n * sizeof(*values));
+                int dump_ok = tails && queries && values &&
+                    h3_gpu_tensor_read_f32(plan->tails, tails, tail_n) &&
+                    h3_gpu_tensor_read_f32(plan->pooled_query, queries,
+                                           pooled_n) &&
+                    h3_gpu_tensor_read_f32(plan->pooled_value, values,
+                                           pooled_n);
+                if (dump_ok) {
+                    char path[1024];
+                    snprintf(path, sizeof(path), "%s.tails.bin", tail_dump);
+                    FILE *f = fopen(path, "wb");
+                    dump_ok = f && fwrite(tails, sizeof(float), tail_n, f) == tail_n;
+                    if (f) fclose(f);
+                    snprintf(path, sizeof(path), "%s.q.bin", tail_dump);
+                    f = fopen(path, "wb");
+                    dump_ok = dump_ok && f &&
+                         fwrite(queries, sizeof(float), pooled_n, f) == pooled_n;
+                    if (f) fclose(f);
+                    snprintf(path, sizeof(path), "%s.v.bin", tail_dump);
+                    f = fopen(path, "wb");
+                    dump_ok = dump_ok && f &&
+                         fwrite(values, sizeof(float), pooled_n, f) == pooled_n;
+                    if (f) fclose(f);
+                    if (dump_ok)
+                        fprintf(stderr, "h3: tails dumped (%zu rows)\n", rows);
+                }
+                free(tails);
+                free(queries);
+                free(values);
+            }
+            if (!h3_gpu_begin(gpu)) return 0;
+            if (dumped) {
+                routes_dumped = 1;
+                fprintf(stderr, "h3: routes dumped to %s\n", route_dump);
+            }
+        }
+    }
+    const char *mass_dump = getenv("H3_SPARSE_DUMP_MASS");
+    static int mass_dumped;
+    if (mass_dump && *mass_dump && args->key_mass && !mass_dumped) {
+        const size_t count = (size_t)plan->args.heads * plan->args.tiles;
+        float *values = malloc(count * sizeof(*values));
+        if (!values) return 0;
+        int saved = h3_gpu_submit(gpu) &&
+                    h3_gpu_tensor_read_f32(plan->key_mass, values, count) &&
+                    h3_gpu_begin(gpu);
+        if (saved) {
+            FILE *f = fopen(mass_dump, "wb");
+            if (!f) saved = 0;
+            else {
+                saved = fwrite(values, sizeof(float), count, f) == count;
+                fclose(f);
+            }
+            if (saved) {
+                fprintf(stderr, "h3: wrote %zu key masses to %s\n", count,
+                        mass_dump);
+                mass_dumped = 1;
+            }
+        }
+        free(values);
+        if (!saved) return 0;
+    }
+    /* One-shot dump of the sparse output AFTER the kernels ran, so a harness
+     * run on the same inputs can be compared byte for byte. */
+    {
+        const char *out_dump = getenv("H3_SPARSE_DUMP_OUT");
+        static int out_dumped;
+        if (out_dump && *out_dump && !out_dumped) {
+            const size_t n = (size_t)plan->args.tokens * plan->args.heads *
+                             H3_SPARSE_HEAD;
+            uint16_t *host = malloc(n * sizeof(*host));
+            int dump_ok = host && h3_gpu_submit(gpu) &&
+                     h3_gpu_tensor_read_bf16(output, host, n) &&
+                     h3_gpu_begin(gpu);
+            if (dump_ok) {
+                FILE *f = fopen(out_dump, "wb");
+                if (f) {
+                    out_dumped =
+                        fwrite(host, sizeof(uint16_t), n, f) == n;
+                    fclose(f);
+                }
+                if (out_dumped)
+                    fprintf(stderr, "h3: sparse output dumped (%zu values)\n", n);
+            }
+            free(host);
+            if (!dump_ok) return 0;
+        }
     }
     return 1;
 }

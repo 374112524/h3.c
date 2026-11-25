@@ -44,13 +44,39 @@ const h3_sparse_args *h3_sparse_plan_args(const h3_sparse_plan *plan);
  * pending QKV layout in plan_new(); the large-canvas gate uses it to feed
  * synthetic head-major tensors and check the kernel's index remap. */
 void h3_sparse_plan_set_head_major(h3_sparse_plan *plan, int head_major);
+/* Set the Spark-style routing budget. Zero restores Sol-Attn's tau rule; a
+ * positive ratio routes ceil(ratio * tiles) score-driven key tiles per row,
+ * with the static exact tiles outside the budget. The plan is rebuilt by the
+ * caller when this changes. */
+void h3_sparse_plan_set_topk(h3_sparse_plan *plan, float ratio);
+/* Tail log-mass model. 0 is Sol-Attn's log|B| (and Spark's "none"); 1 is the
+ * within-tile entropy at the pooled key (Spark's "bias_only"), which needs the
+ * extra per-tile summary pass. The plan is rebuilt by the caller when this
+ * changes. */
+void h3_sparse_plan_set_key_mass(h3_sparse_plan *plan, int enabled);
+/* Spark/ComfyUI's default tail granularity: each real query scores the pooled
+ * keys itself. Opt-in because it adds work to the attention kernel. */
+void h3_sparse_plan_set_tail_query(h3_sparse_plan *plan, int enabled);
+/* Fixed score-driven block budget. Zero keeps ceil(topk_ratio * tiles). */
+void h3_sparse_plan_set_topk_blocks(h3_sparse_plan *plan, uint32_t blocks);
+/* Write [head,token,dim] instead of [token,head,dim]. */
+void h3_sparse_plan_set_output_head_major(h3_sparse_plan *plan, int enabled);
+/* Opt-in Spark global-anchor Reweight. This requires query-granularity tails
+ * and replaces each plain tile summary with an anchor-softmax weighted K/V
+ * summary plus its log-mass. Buffers are allocated on first use. */
+void h3_sparse_plan_set_reweight(h3_sparse_plan *plan, int enabled);
 
 /* Attention of `query`/`key`/`value` (BF16, [tokens][heads * 128]) into
  * `output` (BF16, same shape), encoded into the open command buffer. */
+/* `query_perm` is the reblocked query layout ([head][token], int32 in F32-sized
+ * storage) or NULL for the plain sequence order. It only reaches the attention
+ * kernel, which writes row `perm[head][token]` when the plan is marked reblocked. */
 int h3_sparse_attention(h3_sparse_plan *plan, h3_gpu_tensor *output,
                         const h3_gpu_tensor *query, const h3_gpu_tensor *key,
-                        const h3_gpu_tensor *value, char *error,
+                        const h3_gpu_tensor *value,
+                        const h3_gpu_tensor *query_perm, char *error,
                         size_t error_size);
+void h3_sparse_plan_set_reblock(h3_sparse_plan *plan, int enabled);
 
 /* Mean fraction of (head, query tile, key tile) triples the last routing pass
  * attended exactly, so a caller can report how sparse a run really was. */

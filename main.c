@@ -1102,6 +1102,32 @@ int main(int argc, char **argv) {
             case OPT_SPARSE_TAU:
                 params.sparse_tau = parse_positive(optarg, "sparse tau");
                 break;
+            case OPT_SPARSE_TOPK:
+                params.sparse_topk = parse_positive(optarg, "sparse topk");
+                break;
+            case OPT_SPARSE_MASS:
+                if (!strcmp(optarg, "entropy"))
+                    params.sparse_mass = 1;
+                else if (!strcmp(optarg, "tile"))
+                    params.sparse_mass = 0;
+                else {
+                    fprintf(stderr, "h3: --sparse-mass takes tile or entropy\n");
+                    return 2;
+                }
+                break;
+            case OPT_SPARSE_REBLOCK:
+                params.sparse_reblock = 1;
+                break;
+            case OPT_SPARSE_TAIL_QUERY:
+                params.sparse_tail_query = 1;
+                break;
+            case OPT_SPARSE_TOPK_BLOCKS:
+                params.sparse_topk_blocks = (uint32_t)parse_int(
+                    optarg, "sparse topk blocks");
+                break;
+            case OPT_SPARSE_OUTPUT_HEAD_MAJOR:
+                params.sparse_output_head_major = 1;
+                break;
             case OPT_NATIVE_MP4:
                 setenv("H3_NATIVE_MP4", "1", 1);
                 break;

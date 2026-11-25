@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -537,9 +538,26 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
                 @"h3_linear_int8_grouped_local_nax_r128x128"];
             /* Sol-Attn block-sparse attention (mmh3 --attention sol). */
             [names addObject:@"h3_sparse_pool_bf16"];
+            [names addObject:@"h3_sparse_tail_cast_bf16"];
             [names addObject:@"h3_sparse_center_keys_f32"];
+            [names addObject:@"h3_sparse_key_mass_f32"];
+            [names addObject:@"h3_sparse_reweight_anchor_bf16"];
+            [names addObject:@"h3_sparse_reweight_summary_f32"];
+            [names addObject:@"h3_reblock_m2_f32"];
+            [names addObject:@"h3_reblock_cholesky_f32"];
+            [names addObject:@"h3_reblock_init_f32"];
+            [names addObject:@"h3_reblock_direction_f32"];
+            [names addObject:@"h3_reblock_project_f32"];
+            [names addObject:@"h3_reblock_iterate_f32"];
+            [names addObject:@"h3_reblock_partition_f32"];
+            [names addObject:@"h3_reblock_copy_idx"];
+            [names addObject:@"h3_reblock_reset_idx"];
+            [names addObject:@"h3_reblock_perm_f32"];
+            [names addObject:@"h3_reblock_gather_bf16"];
             [names addObject:@"h3_sol_route_f32"];
+            [names addObject:@"h3_topk_route_f32"];
             [names addObject:@"h3_sparse_attention_simdmat_bf16"];
+            [names addObject:@"h3_sparse_attention_tail_query_bf16"];
             /* Latent upscaler (mmh3 draft steps). */
             [names addObject:@"h3_latent_group_norm_silu_f32"];
             [names addObject:@"h3_depthwise_conv3d_temporal_f32"];
@@ -2834,6 +2852,13 @@ int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *counts,
                                  const h3_gpu_tensor *tails,
                                  const h3_gpu_tensor *key_mean,
+                                 const h3_gpu_tensor *query_perm,
+                                 const h3_gpu_tensor *pooled_key,
+                                 const h3_gpu_tensor *pooled_value,
+                                 const h3_gpu_tensor *key_mass,
+                                 const h3_gpu_tensor *weighted_key,
+                                 const h3_gpu_tensor *weighted_value,
+                                 const h3_gpu_tensor *weighted_mass,
                                  const h3_sparse_args *args) {
     H3GPU *gpu = GPU(opaque);
     if (!args || !args->tokens || !args->heads || !args->tiles) return 0;
@@ -2855,12 +2880,39 @@ int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_elements(gpu, key_mean,
                                  (size_t)args->heads * H3_SPARSE_HEAD,
                                  @"sparse key mean") ||
+        (args->reblock && !h3_gpu_require_elements(
+             gpu, query_perm, (size_t)args->heads * args->tokens,
+             @"sparse query perm")) ||
+        (args->tail_query &&
+         (!h3_gpu_require_elements(gpu, pooled_key,
+                                   table * H3_SPARSE_HEAD, @"sparse tail key") ||
+          !h3_gpu_require_elements(gpu, pooled_value,
+                                   table * H3_SPARSE_HEAD, @"sparse tail value") ||
+          TENSOR(pooled_key).dtype != H3_GPU_BF16 ||
+          TENSOR(pooled_value).dtype != H3_GPU_BF16 ||
+          !h3_gpu_require_elements(gpu, key_mass, table, @"sparse key mass"))) ||
+        (args->reweight &&
+         (!h3_gpu_require_elements(gpu, weighted_key,
+                                   table * H3_SPARSE_HEAD, @"sparse weighted key") ||
+          !h3_gpu_require_elements(gpu, weighted_value,
+                                   table * H3_SPARSE_HEAD, @"sparse weighted value") ||
+          !h3_gpu_require_elements(gpu, weighted_mass,
+                                   table, @"sparse weighted mass"))) ||
         !h3_gpu_require_command(gpu)) return 0;
-    id<MTLComputePipelineState> pipeline =
-        h3_gpu_pipeline(gpu, @"h3_sparse_attention_simdmat_bf16");
-    if (!pipeline) return 0;
+    NSString *pipeline_name = args->tail_query
+        ? @"h3_sparse_attention_tail_query_bf16"
+        : @"h3_sparse_attention_simdmat_bf16";
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, pipeline_name);
+    if (!pipeline) {
+        h3_gpu_set_error(gpu, @"missing sparse attention pipeline %@", pipeline_name);
+        return 0;
+    }
     /* One threadgroup must field exactly eight SIMD groups. */
-    if (pipeline.maxTotalThreadsPerThreadgroup < 256) return 0;
+    if (pipeline.maxTotalThreadsPerThreadgroup < 256) {
+        h3_gpu_set_error(gpu, @"sparse attention needs 256 threads, cap is %lu",
+                         (unsigned long)pipeline.maxTotalThreadsPerThreadgroup);
+        return 0;
+    }
     h3_sparse_args parameters = *args;
     uint64_t groups = (uint64_t)args->heads * args->tiles;
     if (groups > UINT32_MAX) return 0;
@@ -2875,7 +2927,23 @@ int h3_gpu_sparse_attention_simdmat_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         [encoder setBuffer:TENSOR(counts).buffer offset:0 atIndex:5];
         [encoder setBuffer:TENSOR(tails).buffer offset:0 atIndex:6];
         [encoder setBuffer:TENSOR(key_mean).buffer offset:0 atIndex:7];
-        [encoder setBytes:&parameters length:sizeof(parameters) atIndex:8];
+        /* The permutation is only read when args->reblock is set; bind the mean
+         * as a harmless stand-in otherwise so the slot is always valid. */
+        [encoder setBuffer:TENSOR(query_perm ? query_perm : key_mean).buffer
+                    offset:0 atIndex:8];
+        [encoder setBytes:&parameters length:sizeof(parameters) atIndex:9];
+        [encoder setBuffer:TENSOR(pooled_key ? pooled_key : key_mean).buffer
+                    offset:0 atIndex:10];
+        [encoder setBuffer:TENSOR(pooled_value ? pooled_value : key_mean).buffer
+                    offset:0 atIndex:11];
+        [encoder setBuffer:TENSOR(key_mass ? key_mass : counts).buffer
+                    offset:0 atIndex:12];
+        [encoder setBuffer:TENSOR(weighted_key ? weighted_key : key_mean).buffer
+                    offset:0 atIndex:13];
+        [encoder setBuffer:TENSOR(weighted_value ? weighted_value : key_mean).buffer
+                    offset:0 atIndex:14];
+        [encoder setBuffer:TENSOR(weighted_mass ? weighted_mass : counts).buffer
+                    offset:0 atIndex:15];
         [encoder dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder endEncoding];
