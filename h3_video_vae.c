@@ -119,6 +119,54 @@ static int gpu_op(vae_context *vae, int ok, char *error, size_t error_size,
     return 0;
 }
 
+#define VAE_OP_PROFILE_SLOTS 32
+static const char *vae_op_profile_labels[VAE_OP_PROFILE_SLOTS];
+static double vae_op_profile_seconds[VAE_OP_PROFILE_SLOTS];
+static unsigned long vae_op_profile_calls[VAE_OP_PROFILE_SLOTS];
+
+static int vae_op_profile_enabled(void) {
+    return getenv("H3_VAE_OP_PROFILE") != NULL;
+}
+
+static double vae_op_profile_now(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return 0.0;
+    return (double)time.tv_sec + (double)time.tv_nsec * 1e-9;
+}
+
+static void vae_op_profile_record(const char *label, double started) {
+    if (started == 0.0 || !label) return;
+    int slot = -1;
+    for (int i = 0; i < VAE_OP_PROFILE_SLOTS; i++) {
+        if (vae_op_profile_labels[i] &&
+            !strcmp(vae_op_profile_labels[i], label)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+        for (int i = 0; i < VAE_OP_PROFILE_SLOTS; i++)
+            if (!vae_op_profile_labels[i]) {
+                vae_op_profile_labels[i] = label;
+                slot = i;
+                break;
+            }
+    if (slot >= 0) {
+        vae_op_profile_seconds[slot] += vae_op_profile_now() - started;
+        vae_op_profile_calls[slot]++;
+    }
+}
+
+static void vae_op_profile_report(void) {
+    if (!vae_op_profile_enabled()) return;
+    for (int i = 0; i < VAE_OP_PROFILE_SLOTS; i++) {
+        if (!vae_op_profile_labels[i]) continue;
+        fprintf(stderr, "h3: VAE op %-32s %8.3fs host %8lu calls\n",
+                vae_op_profile_labels[i], vae_op_profile_seconds[i],
+                vae_op_profile_calls[i]);
+    }
+}
+
 static void free_tensor(h3_gpu_tensor **tensor) {
     h3_gpu_tensor_free(*tensor);
     *tensor = NULL;
@@ -647,7 +695,11 @@ static int run_block(vae_context *vae, int index, char *error,
     vae_block *weight = &vae->blocks[index];
     uint32_t rows = vae->sequence;
 #define OP(call, label) do {                                                    \
-    if (!gpu_op(vae, (call), error, error_size, label)) return 0;               \
+    double op_profile_start = vae_op_profile_enabled() ?                       \
+        vae_op_profile_now() : 0.0;                                            \
+    int op_profile_ok = (call);                                                \
+    vae_op_profile_record(label, op_profile_start);                            \
+    if (!gpu_op(vae, op_profile_ok, error, error_size, label)) return 0;       \
 } while (0)
     if (vae->bf16) {
         OP(h3_gpu_rms_norm_bf16(vae->gpu, vae->norm, vae->hidden,
@@ -657,32 +709,47 @@ static int run_block(vae_context *vae, int index, char *error,
         OP(h3_gpu_video_qkv_rope_bf16(vae->gpu, vae->query, vae->key,
             vae->value, vae->qkv, vae->rope_cos, vae->rope_sin, rows, HEADS,
             HEAD_DIM, ROPE_HALF, 1e-5f), "video VAE QK norm/RoPE");
-        if (getenv("H3_VAE_HEAD_MAJOR_QKV"))
-            OP(h3_gpu_sdpa_bf16_head_major_inputs(vae->gpu, vae->heads,
-                vae->query, vae->key, vae->value, rows, HEADS, HEAD_DIM,
-                1.0f / sqrtf((float)HEAD_DIM)), "video VAE head-major attention");
-        else
-            OP(h3_gpu_sdpa_bf16(vae->gpu, vae->heads, vae->query, vae->key,
-                vae->value, rows, HEADS, HEAD_DIM,
-                1.0f / sqrtf((float)HEAD_DIM)), "video VAE attention");
-        OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->heads,
-            weight->out_w, weight->out_b, rows, INNER, HIDDEN),
-           "video VAE attention output");
-        OP(h3_gpu_scale_add_bf16(vae->gpu, vae->hidden, vae->hidden,
-            vae->branch, weight->scale1, rows, HIDDEN),
-           "video VAE attention residual");
+        OP(h3_gpu_sdpa_bf16(vae->gpu, vae->heads, vae->query, vae->key,
+            vae->value, rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+           "video VAE attention");
+        if (getenv("H3_VAE_TENSOR_MLP"))
+            OP(h3_gpu_video_vae_linear_residual_bf16(vae->gpu, vae->heads,
+                weight->out_w, weight->out_b, vae->hidden, weight->scale1,
+                vae->hidden, rows, INNER, HIDDEN),
+               "video VAE TensorOps attention residual");
+        else {
+            OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->heads,
+                weight->out_w, weight->out_b, rows, INNER, HIDDEN),
+               "video VAE attention output");
+            OP(h3_gpu_scale_add_bf16(vae->gpu, vae->hidden, vae->hidden,
+                vae->branch, weight->scale1, rows, HIDDEN),
+               "video VAE attention residual");
+        }
         OP(h3_gpu_rms_norm_bf16(vae->gpu, vae->norm, vae->hidden,
             weight->norm2, rows, HIDDEN, 1e-5f), "video VAE MLP norm");
-        OP(h3_gpu_linear_bf16(vae->gpu, vae->ff1, vae->norm, weight->w1,
-            weight->w1_b, rows, HIDDEN, FFN * 2), "video VAE MLP input");
-        OP(h3_gpu_swiglu_bf16(vae->gpu, vae->activated, vae->ff1, rows, FFN),
-           "video VAE SwiGLU");
-        OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->activated,
-            weight->w2, weight->w2_b, rows, FFN, HIDDEN),
-           "video VAE MLP output");
-        OP(h3_gpu_scale_add_bf16(vae->gpu, vae->hidden, vae->hidden,
-            vae->branch, weight->scale2, rows, HIDDEN),
-           "video VAE MLP residual");
+        if (getenv("H3_VAE_TENSOR_MLP"))
+            OP(h3_gpu_video_vae_fc1_swiglu_bf16(vae->gpu, vae->activated,
+                vae->norm, weight->w1, weight->w1_b, rows, HIDDEN, FFN),
+               "video VAE TensorOps FC1/SwiGLU");
+        else {
+            OP(h3_gpu_linear_bf16(vae->gpu, vae->ff1, vae->norm, weight->w1,
+                weight->w1_b, rows, HIDDEN, FFN * 2), "video VAE MLP input");
+            OP(h3_gpu_swiglu_bf16(vae->gpu, vae->activated, vae->ff1, rows, FFN),
+               "video VAE SwiGLU");
+        }
+        if (getenv("H3_VAE_TENSOR_MLP"))
+            OP(h3_gpu_video_vae_linear_residual_bf16(vae->gpu, vae->activated,
+                weight->w2, weight->w2_b, vae->hidden, weight->scale2,
+                vae->hidden, rows, FFN, HIDDEN),
+               "video VAE TensorOps MLP residual");
+        else {
+            OP(h3_gpu_linear_bf16(vae->gpu, vae->branch, vae->activated,
+                weight->w2, weight->w2_b, rows, FFN, HIDDEN),
+               "video VAE MLP output");
+            OP(h3_gpu_scale_add_bf16(vae->gpu, vae->hidden, vae->hidden,
+                vae->branch, weight->scale2, rows, HIDDEN),
+               "video VAE MLP residual");
+        }
         return 1;
     }
     OP(h3_gpu_rms_norm_f32(vae->gpu, vae->norm, vae->hidden, weight->norm1,
@@ -823,7 +890,11 @@ static int encode_resident_tile(vae_context *vae,
                                 h3_gpu_tensor *projected,
                                 char *error, size_t error_size) {
 #define OP(call, label) do {                                                    \
-    if (!gpu_op(vae, (call), error, error_size, label)) return 0;               \
+    double op_profile_start = vae_op_profile_enabled() ?                       \
+        vae_op_profile_now() : 0.0;                                            \
+    int op_profile_ok = (call);                                                \
+    vae_op_profile_record(label, op_profile_start);                            \
+    if (!gpu_op(vae, op_profile_ok, error, error_size, label)) return 0;       \
 } while (0)
 #define COPY(destination, destination_offset, source, source_offset, count) \
     (vae->bf16 ? h3_gpu_copy_bf16(vae->gpu, destination, destination_offset,  \
@@ -1641,6 +1712,7 @@ int h3_video_vae_decoder_decode(h3_video_vae_decoder *decoder,
 
 void h3_video_vae_decoder_free(h3_video_vae_decoder *decoder) {
     if (!decoder) return;
+    vae_op_profile_report();
     cleanup(&decoder->vae);
     tile_axis_free(&decoder->y_axis);
     tile_axis_free(&decoder->x_axis);

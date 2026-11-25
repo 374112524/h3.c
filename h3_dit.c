@@ -351,6 +351,84 @@ static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
     return 0;
 }
 
+#define DIT_OP_PROFILE_SLOTS 48
+static const char *dit_op_profile_labels[DIT_OP_PROFILE_SLOTS];
+static double dit_op_profile_seconds[DIT_OP_PROFILE_SLOTS];
+static double dit_op_profile_gpu_seconds[DIT_OP_PROFILE_SLOTS];
+static double dit_op_profile_wait_seconds[DIT_OP_PROFILE_SLOTS];
+static unsigned long dit_op_profile_calls[DIT_OP_PROFILE_SLOTS];
+
+static int dit_op_profile_enabled(void) {
+    return getenv("H3_DIT_OP_PROFILE") != NULL;
+}
+
+static int dit_op_gpu_profile_enabled(void) {
+    return getenv("H3_DIT_OP_GPU_PROFILE") != NULL;
+}
+
+static double dit_op_profile_now(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return 0.0;
+    return (double)time.tv_sec + (double)time.tv_nsec * 1e-9;
+}
+
+static void dit_op_profile_record(const char *label, double started) {
+    if (started == 0.0 || !label) return;
+    int slot = -1;
+    for (int i = 0; i < DIT_OP_PROFILE_SLOTS; i++) {
+        if (dit_op_profile_labels[i] &&
+            !strcmp(dit_op_profile_labels[i], label)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+        for (int i = 0; i < DIT_OP_PROFILE_SLOTS; i++)
+            if (!dit_op_profile_labels[i]) {
+                dit_op_profile_labels[i] = label;
+                slot = i;
+                break;
+            }
+    if (slot >= 0) {
+        dit_op_profile_seconds[slot] += dit_op_profile_now() - started;
+        dit_op_profile_calls[slot]++;
+    }
+}
+
+static void dit_op_profile_record_gpu(const char *label, double seconds) {
+    if (seconds <= 0.0 || !label) return;
+    for (int i = 0; i < DIT_OP_PROFILE_SLOTS; i++) {
+        if (dit_op_profile_labels[i] &&
+            !strcmp(dit_op_profile_labels[i], label)) {
+            dit_op_profile_gpu_seconds[i] += seconds;
+            return;
+        }
+    }
+}
+
+static void dit_op_profile_record_wait(const char *label, double seconds) {
+    if (seconds <= 0.0 || !label) return;
+    for (int i = 0; i < DIT_OP_PROFILE_SLOTS; i++) {
+        if (dit_op_profile_labels[i] &&
+            !strcmp(dit_op_profile_labels[i], label)) {
+            dit_op_profile_wait_seconds[i] += seconds;
+            return;
+        }
+    }
+}
+
+static void dit_op_profile_report(void) {
+    if (!dit_op_profile_enabled() && !dit_op_gpu_profile_enabled()) return;
+    for (int i = 0; i < DIT_OP_PROFILE_SLOTS; i++) {
+        if (!dit_op_profile_labels[i]) continue;
+        fprintf(stderr,
+                "h3: DiT op %-40s %8.3fs host %8.3fs gpu %8.3fs wait %8lu calls\n",
+                dit_op_profile_labels[i], dit_op_profile_seconds[i],
+                dit_op_profile_gpu_seconds[i], dit_op_profile_wait_seconds[i],
+                dit_op_profile_calls[i]);
+    }
+}
+
 static void report(h3_dit_progress progress, void *opaque, const char *phase,
                    int completed, int total) {
     if (progress) progress(phase, completed, total, opaque);
@@ -2899,7 +2977,23 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     int attention_only = dit->token_reduction_active &&
         dit->token_reduction_attention_only == 1;
 #define OP(call, label) do {                                                    \
-    if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
+    double op_profile_start = (dit_op_profile_enabled() ||                      \
+        dit_op_gpu_profile_enabled()) ? dit_op_profile_now() : 0.0;             \
+    int op_profile_ok = (call);                                                \
+    dit_op_profile_record(label, op_profile_start);                            \
+    if (!gpu_op(dit, op_profile_ok, error, error_size, label)) return 0;       \
+    if (dit_op_gpu_profile_enabled()) {                                       \
+        h3_gpu_stats profile_before, profile_after;                           \
+        double profile_wait_started = dit_op_profile_now();                  \
+        if (!h3_gpu_get_stats(dit->gpu, &profile_before) ||                   \
+            !h3_gpu_submit(dit->gpu) ||                                       \
+            !h3_gpu_get_stats(dit->gpu, &profile_after) ||                    \
+            !h3_gpu_begin(dit->gpu)) return 0;                                \
+        dit_op_profile_record_gpu(                                           \
+            label, profile_after.gpu_seconds - profile_before.gpu_seconds);  \
+        dit_op_profile_record_wait(                                          \
+            label, dit_op_profile_now() - profile_wait_started);             \
+    }                                                                         \
 } while (0)
     int broadcast_refresh = 1;
     if (dit->broadcast_attention && !dit->token_reduction_active) {
@@ -3224,11 +3318,22 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM),
             head_major_attention_output),
            "DiT pooled-key attention");
-    else if (head_major_attention_output)
-        OP(h3_gpu_sdpa_bf16_head_major_output(
-            dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
-            rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-           "DiT head-major full attention");
+    else if (head_major_attention_output) {
+        int head_batch_sdpa =
+            (HEADS == 56 && HEAD_DIM == 128 && rows >= 12288 &&
+             !getenv("H3_DISABLE_HEAD_BATCH_SDPA")) ||
+            getenv("H3_DIT_HEAD_BATCH_SDPA") != NULL;
+        if (head_batch_sdpa)
+            OP(h3_gpu_sdpa_bf16_head_batch(
+                dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
+                rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+               "DiT head-batch full attention");
+        else
+            OP(h3_gpu_sdpa_bf16_head_major_output(
+                dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
+                rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+               "DiT head-major full attention");
+    }
     else
         OP(h3_gpu_sdpa_bf16(
             dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
@@ -5105,6 +5210,7 @@ static void free_run_state(h3_dit *dit) {
 
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;
+    dit_op_profile_report();
     free(dit->ref_weights);
     dit->ref_weights = NULL;
     free_run_state(dit);

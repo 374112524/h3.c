@@ -497,6 +497,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
                 @"h3_qkv_project_split_bf16_nax_r128_morton4"];
             [names addObject:@"h3_qk_rope_bf16_nax_inplace"];
             [names addObject:@"h3_fc1_swiglu_bf16_nax_r128"];
+            [names addObject:@"h3_video_vae_fc1_swiglu_bf16_nax_r128"];
+            [names addObject:@"h3_video_vae_fc1_swiglu_bf16_nax_r128_morton4"];
+            [names addObject:@"h3_video_vae_linear_residual_bf16_nax_r128"];
+            [names addObject:@"h3_video_vae_linear_residual_bf16_nax_r128_morton4"];
             [names addObject:@"h3_fc1_swiglu_bf16_nax_r128_morton"];
             [names addObject:@"h3_fc1_swiglu_bf16_nax_r128_morton4"];
             [names addObject:@"h3_quantize_bf16_int8_rows"];
@@ -1792,7 +1796,7 @@ static int h3_gpu_sdpa(h3_gpu *opaque, h3_gpu_tensor *output,
                        int causal, int outputHeadMajor) {
     H3GPU *gpu = GPU(opaque);
     int headMajor = gpu.headMajorSDPAInputs &&
-        tensor_dtype == H3_GPU_BF16 && batch == 1 && !causal;
+        tensor_dtype == H3_GPU_BF16 && !causal;
     gpu.headMajorSDPAInputs = NO;
     size_t query_count = (size_t)batch * query_sequence * heads * head_dim;
     size_t key_count = (size_t)batch * key_sequence * heads * head_dim;
@@ -1887,6 +1891,19 @@ int h3_gpu_sdpa_bf16_head_major_inputs(
     return h3_gpu_sdpa(opaque, output, query, key, value, 1, sequence,
                        sequence, heads, head_dim, scale, H3_GPU_BF16,
                        MPSDataTypeBFloat16, 0, 0);
+}
+
+int h3_gpu_sdpa_bf16_head_batch(h3_gpu *opaque,
+                     h3_gpu_tensor *output,
+                     const h3_gpu_tensor *query,
+                     const h3_gpu_tensor *key,
+                     const h3_gpu_tensor *value, uint32_t sequence,
+                     uint32_t heads, uint32_t head_dim, float scale) {
+    H3GPU *gpu = GPU(opaque);
+    gpu.headMajorSDPAInputs = YES;
+    return h3_gpu_sdpa(opaque, output, query, key, value, heads, sequence,
+                       sequence, 1, head_dim, scale, H3_GPU_BF16,
+                       MPSDataTypeBFloat16, 0, 1);
 }
 
 int h3_gpu_sdpa_bf16_head_major_output(
@@ -2180,8 +2197,7 @@ int h3_gpu_video_qkv_rope_bf16(h3_gpu *opaque, h3_gpu_tensor *query,
         !h3_gpu_require_bf16(gpu, key, count, @"video key") ||
         !h3_gpu_require_bf16(gpu, value, count, @"video value") ||
         rope_half * 2 > head_dim) return 0;
-    qkv_args args = {sequence, heads, head_dim, rope_half,
-                     getenv("H3_VAE_HEAD_MAJOR_QKV") != NULL, epsilon};
+    qkv_args args = {sequence, heads, head_dim, rope_half, 0, epsilon};
     if (head_dim == 64 && !(heads % 4) &&
         !getenv("H3_DISABLE_COOP_VIDEO_QKV")) {
         if (!h3_gpu_require_command(gpu)) return 0;
@@ -4534,6 +4550,132 @@ int h3_gpu_mlp_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     }
     h3_gpu_stats stats = gpu.stats;
     stats.mps_linear_dispatches += 2;
+    gpu.stats = stats;
+    return 1;
+}
+
+int h3_gpu_video_vae_linear_residual_bf16(
+                                     h3_gpu *opaque,
+                                     const h3_gpu_tensor *input,
+                                     const h3_gpu_tensor *weight,
+                                     const h3_gpu_tensor *bias,
+                                     const h3_gpu_tensor *residual,
+                                     const h3_gpu_tensor *scale,
+                                     h3_gpu_tensor *output,
+                                     uint32_t rows, uint32_t input_dim,
+                                     uint32_t output_dim) {
+    H3GPU *gpu = GPU(opaque);
+    if (!gpu.tensorOpsEnabled || rows < 128 || (input_dim % 32) ||
+        (output_dim % 64) ||
+        !h3_gpu_require_bf16(gpu, input, (size_t)rows * input_dim,
+                             @"VAE residual linear input") ||
+        !h3_gpu_require_bf16(gpu, weight,
+                             (size_t)output_dim * input_dim,
+                             @"VAE residual linear weight") ||
+        !h3_gpu_require_bf16(gpu, bias, output_dim,
+                             @"VAE residual linear bias") ||
+        !h3_gpu_require_bf16(gpu, residual, (size_t)rows * output_dim,
+                             @"VAE residual") ||
+        !h3_gpu_require_bf16(gpu, scale, output_dim,
+                             @"VAE residual scale") ||
+        !h3_gpu_require_bf16(gpu, output, (size_t)rows * output_dim,
+                             @"VAE residual output") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    const uint32_t row_tiles = (rows + 127) / 128;
+    const uint32_t column_tiles = (output_dim + 63) / 64;
+    const int morton4 = !(column_tiles % 4) &&
+        !getenv("H3_DISABLE_VAE_MORTON4");
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu,
+        morton4 ? @"h3_video_vae_linear_residual_bf16_nax_r128_morton4" :
+                  @"h3_video_vae_linear_residual_bf16_nax_r128");
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) {
+        h3_gpu_set_error(gpu,
+            @"device cannot dispatch VAE TensorOps linear/residual");
+        return 0;
+    }
+    linear_args args = {rows, input_dim, output_dim, 1};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:3];
+        [encoder setBuffer:TENSOR(scale).buffer offset:0 atIndex:4];
+        [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:5];
+        [encoder setBytes:&args length:sizeof(args) atIndex:6];
+        [encoder setThreadgroupMemoryLength:128 * 64 * sizeof(uint16_t)
+                                   atIndex:0];
+        if (morton4)
+            [encoder dispatchThreadgroups:
+                MTLSizeMake((NSUInteger)row_tiles * column_tiles, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        else
+            [encoder dispatchThreadgroups:MTLSizeMake(row_tiles, column_tiles, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
+}
+
+int h3_gpu_video_vae_fc1_swiglu_bf16(h3_gpu *opaque,
+                                     h3_gpu_tensor *output,
+                                     const h3_gpu_tensor *input,
+                                     const h3_gpu_tensor *weight,
+                                     const h3_gpu_tensor *bias,
+                                     uint32_t rows, uint32_t input_dim,
+                                     uint32_t hidden_dim) {
+    H3GPU *gpu = GPU(opaque);
+    if (!gpu.tensorOpsEnabled || rows < 128 || (input_dim % 32) ||
+        (hidden_dim % 64) ||
+        !h3_gpu_require_bf16(gpu, input, (size_t)rows * input_dim,
+                             @"VAE FC1 input") ||
+        !h3_gpu_require_bf16(gpu, weight,
+                             (size_t)hidden_dim * 2 * input_dim,
+                             @"VAE FC1 weight") ||
+        !h3_gpu_require_bf16(gpu, bias, hidden_dim * 2,
+                             @"VAE FC1 bias") ||
+        !h3_gpu_require_bf16(gpu, output, (size_t)rows * hidden_dim,
+                             @"VAE FC1/SwiGLU output") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    const uint32_t row_tiles = (rows + 127) / 128;
+    const uint32_t column_tiles = (hidden_dim + 63) / 64;
+    const int morton4 = !(column_tiles % 4) &&
+        !getenv("H3_DISABLE_VAE_MORTON4");
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu,
+        morton4 ? @"h3_video_vae_fc1_swiglu_bf16_nax_r128_morton4" :
+                  @"h3_video_vae_fc1_swiglu_bf16_nax_r128");
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) {
+        h3_gpu_set_error(gpu, @"device cannot dispatch VAE TensorOps FC1/SwiGLU");
+        return 0;
+    }
+    linear_args args = {rows, input_dim, hidden_dim, 1};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        [encoder setThreadgroupMemoryLength:128 * 64 * 2 * sizeof(uint16_t)
+                                   atIndex:0];
+        if (morton4)
+            [encoder dispatchThreadgroups:
+                MTLSizeMake((NSUInteger)row_tiles * column_tiles, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        else
+            [encoder dispatchThreadgroups:MTLSizeMake(row_tiles, column_tiles, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
     gpu.stats = stats;
     return 1;
 }

@@ -702,9 +702,8 @@ kernel void h3_video_qkv_rope_bf16_coop64(
             q0 = q0 * c + q1 * s;
             k0 = k0 * c + k1 * s;
         }
-        uint output_index = args.grouped
-            ? (head * args.sequence + row) * args.head_dim + dimension
-            : (row * args.heads + head) * args.head_dim + dimension;
+        uint output_index =
+            (row * args.heads + head) * args.head_dim + dimension;
         query[output_index] = h3_f32_to_bf16(q0);
         key[output_index] = h3_f32_to_bf16(k0);
         value[output_index] = qkv[v_base + dimension];
@@ -1591,6 +1590,177 @@ kernel void h3_fc1_swiglu_bf16_nax_r128(
             output[row * args.output_dim + column] = (bfloat)activated;
         }
     }
+}
+
+/* VAE-specific FC1 + bias + SwiGLU. This avoids the unusually expensive
+ * MPSGraph encode for the 2048 -> 16384 projection and never materializes FC1. */
+inline void h3_video_vae_fc1_swiglu_body(
+                           device bfloat *input,
+                           device bfloat *weight,
+                           device bfloat *bias,
+                           device bfloat *output,
+                           constant linear_args &args,
+                           threadgroup bfloat *tiles,
+                           uint2 group, ushort tid) {
+    constexpr int ROW_TILE = 128;
+    constexpr int COLUMN_TILE = 64;
+    auto x = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        input, dextents<int32_t, 2>((int)args.input_dim, (int)args.rows));
+    auto w = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        weight,
+        dextents<int32_t, 2>((int)args.input_dim,
+                             (int)args.output_dim * 2));
+    auto mx = x.slice(0, (int)group.x * ROW_TILE);
+    auto mw_gate = w.slice(0, (int)group.y * COLUMN_TILE);
+    auto mw_up = w.slice(0, (int)args.output_dim +
+                            (int)group.y * COLUMN_TILE);
+    threadgroup bfloat *gate_tile = tiles;
+    threadgroup bfloat *up_tile = tiles + ROW_TILE * COLUMN_TILE;
+    auto tg_gate = tensor(gate_tile,
+        dextents<int32_t, 2>(COLUMN_TILE, ROW_TILE));
+    auto tg_up = tensor(up_tile,
+        dextents<int32_t, 2>(COLUMN_TILE, ROW_TILE));
+    matmul2d<matmul2d_descriptor(ROW_TILE, COLUMN_TILE, dynamic_extent,
+                                false, true, false),
+              execution_simdgroups<4>> mm;
+    {
+        auto accum = mm.template get_destination_cooperative_tensor<
+            decltype(x), decltype(w), bfloat>();
+        mm.run(mx, mw_gate, accum);
+        accum.store(tg_gate);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto accum = mm.template get_destination_cooperative_tensor<
+            decltype(x), decltype(w), bfloat>();
+        mm.run(mx, mw_up, accum);
+        accum.store(tg_up);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint row_base = group.x * ROW_TILE;
+    uint column_base = group.y * COLUMN_TILE;
+    for (uint index = tid; index < ROW_TILE * COLUMN_TILE; index += 128) {
+        uint row = row_base + index / COLUMN_TILE;
+        uint column = column_base + index % COLUMN_TILE;
+        if (row < args.rows && column < args.output_dim) {
+            /* Match the old BF16 linear -> BF16 SwiGLU boundary. */
+            bfloat gate = (bfloat)((float)gate_tile[index] +
+                                   (float)bias[column]);
+            bfloat up = (bfloat)((float)up_tile[index] +
+                                 (float)bias[args.output_dim + column]);
+            float activated = (float)gate /
+                (1.0f + exp(-(float)gate)) * (float)up;
+            output[row * args.output_dim + column] = (bfloat)activated;
+        }
+    }
+}
+
+kernel void h3_video_vae_fc1_swiglu_bf16_nax_r128(
+                           device bfloat *input [[buffer(0)]],
+                           device bfloat *weight [[buffer(1)]],
+                           device bfloat *bias [[buffer(2)]],
+                           device bfloat *output [[buffer(3)]],
+                           constant linear_args &args [[buffer(4)]],
+                           threadgroup bfloat *tiles [[threadgroup(0)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    h3_video_vae_fc1_swiglu_body(input, weight, bias, output, args, tiles,
+                                 group, tid);
+}
+
+kernel void h3_video_vae_fc1_swiglu_bf16_nax_r128_morton4(
+                           device bfloat *input [[buffer(0)]],
+                           device bfloat *weight [[buffer(1)]],
+                           device bfloat *bias [[buffer(2)]],
+                           device bfloat *output [[buffer(3)]],
+                           constant linear_args &args [[buffer(4)]],
+                           threadgroup bfloat *tiles [[threadgroup(0)]],
+                           uint code [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    uint row_tiles = (args.rows + 127) / 128;
+    uint2 group = h3_morton_decode_compact4(code, row_tiles);
+    h3_video_vae_fc1_swiglu_body(input, weight, bias, output, args, tiles,
+                                 group, tid);
+}
+
+/* VAE FC2/attention-output projection with bias and scaled residual fused into
+ * the epilogue. The BF16 branch tensor is never materialized in device memory. */
+inline void h3_video_vae_linear_residual_body(
+                           device bfloat *input,
+                           device bfloat *weight,
+                           device bfloat *bias,
+                           device bfloat *residual,
+                           device bfloat *scale,
+                           device bfloat *output,
+                           constant linear_args &args,
+                           threadgroup bfloat *tile,
+                           uint2 group, ushort tid) {
+    constexpr int ROW_TILE = 128;
+    constexpr int COLUMN_TILE = 64;
+    auto x = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        input, dextents<int32_t, 2>((int)args.input_dim, (int)args.rows));
+    auto w = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        weight,
+        dextents<int32_t, 2>((int)args.input_dim, (int)args.output_dim));
+    auto mx = x.slice(0, (int)group.x * ROW_TILE);
+    auto mw = w.slice(0, (int)group.y * COLUMN_TILE);
+    auto tg = tensor(tile, dextents<int32_t, 2>(COLUMN_TILE, ROW_TILE));
+    matmul2d<matmul2d_descriptor(ROW_TILE, COLUMN_TILE, dynamic_extent,
+                                false, true, false),
+              execution_simdgroups<4>> mm;
+    {
+        auto accum = mm.template get_destination_cooperative_tensor<
+            decltype(x), decltype(w), bfloat>();
+        mm.run(mx, mw, accum);
+        accum.store(tg);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint row_base = group.x * ROW_TILE;
+    uint column_base = group.y * COLUMN_TILE;
+    for (uint index = tid; index < ROW_TILE * COLUMN_TILE; index += 128) {
+        uint row = row_base + index / COLUMN_TILE;
+        uint column = column_base + index % COLUMN_TILE;
+        if (row < args.rows && column < args.output_dim) {
+            bfloat branch = (bfloat)((float)tile[index] +
+                                     (float)bias[column]);
+            uint out_index = row * args.output_dim + column;
+            float value = (float)residual[out_index] +
+                (float)branch * (float)scale[column];
+            output[out_index] = (bfloat)value;
+        }
+    }
+}
+
+kernel void h3_video_vae_linear_residual_bf16_nax_r128(
+                           device bfloat *input [[buffer(0)]],
+                           device bfloat *weight [[buffer(1)]],
+                           device bfloat *bias [[buffer(2)]],
+                           device bfloat *residual [[buffer(3)]],
+                           device bfloat *scale [[buffer(4)]],
+                           device bfloat *output [[buffer(5)]],
+                           constant linear_args &args [[buffer(6)]],
+                           threadgroup bfloat *tile [[threadgroup(0)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    h3_video_vae_linear_residual_body(input, weight, bias, residual, scale,
+                                      output, args, tile, group, tid);
+}
+
+kernel void h3_video_vae_linear_residual_bf16_nax_r128_morton4(
+                           device bfloat *input [[buffer(0)]],
+                           device bfloat *weight [[buffer(1)]],
+                           device bfloat *bias [[buffer(2)]],
+                           device bfloat *residual [[buffer(3)]],
+                           device bfloat *scale [[buffer(4)]],
+                           device bfloat *output [[buffer(5)]],
+                           constant linear_args &args [[buffer(6)]],
+                           threadgroup bfloat *tile [[threadgroup(0)]],
+                           uint code [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    uint row_tiles = (args.rows + 127) / 128;
+    uint2 group = h3_morton_decode_compact4(code, row_tiles);
+    h3_video_vae_linear_residual_body(input, weight, bias, residual, scale,
+                                      output, args, tile, group, tid);
 }
 
 kernel void h3_fc1_swiglu_bf16_nax_r128_morton(

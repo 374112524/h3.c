@@ -1002,6 +1002,17 @@ reference path, which is bit-identical to earlier releases; the mode is fixed
 for the life of the process, so it cannot be toggled
 from the interactive `!` commands after the video decoder exists.
 
+`H3_VAE_TENSOR_MLP=1` enables an opt-in M5 TensorOps VAE path: FC1 bias and
+SwiGLU are fused without materializing the 16,384-wide FC1 tensor, and the
+attention-output/FC2 projections fuse their bias and scaled-residual epilogue.
+Morton4 tile scheduling is used for both fused kernels. On the 1344x768 / 56-frame
+resident decoder this reduced wall time from 71-77 s to about 65 s on both the
+base and Singularity checkpoints. The path is not bit-identical: a small-canvas
+raw-RGB A/B measured 45.23 dB (abs-max 0.0316 on 0-1 pixels), and the base 512x512
+end-to-end anchor measured 57.41 dB / MAD 0.117 with an identical DiT latent.
+`H3_DISABLE_VAE_MORTON4=1` restores grid-order dispatch for diagnosis, and
+`H3_VAE_OP_PROFILE=1` reports per-operator host encode time.
+
 ### Weight residency and streamed prompt encoding
 
 On M5-class GPUs, persistent transformer weights are mapped directly from their
@@ -1114,6 +1125,17 @@ forward by about 2% in balanced runs. Still larger sequences stay on MPSGraph.
 `H3_NAX=0` disables TensorOps for exact A/B diagnosis. The selection is guarded
 at runtime and falls back to the unchanged portable library if compilation is
 unavailable.
+
+For production-shaped dense attention (56 heads, head_dim 128, at least 12,288
+tokens), MPSGraph SDPA now interprets the existing head-major buffer as
+`[56,1,sequence,128]` instead of `[1,56,sequence,128]`. The memory and mathematics
+are unchanged and outputs stayed byte-identical; balanced base-model runs averaged
+68.43 s versus 70.06 s per 50-block forward (about 2.3%). Other shapes keep the
+original scheduling. `H3_DISABLE_HEAD_BATCH_SDPA=1` restores it, while
+`H3_DIT_HEAD_BATCH_SDPA=1` forces the experiment on other shapes.
+`H3_DIT_OP_PROFILE=1` reports host encode time per DiT operator;
+`H3_DIT_OP_GPU_PROFILE=1` additionally submits after each operator and reports
+isolated GPU/wait time (diagnostic only, not a performance configuration).
 
 `H3_NAX=1` forces the broader native BF16 linear path. It passes the complete
 50-block MLX fixture, but remains opt-in: exact-shape microbenchmarks favor its

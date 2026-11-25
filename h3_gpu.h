@@ -613,6 +613,25 @@ int h3_gpu_linear_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *weight,
                        const h3_gpu_tensor *bias, uint32_t rows,
                        uint32_t input_dim, uint32_t output_dim);
+/* VAE TensorOps projection + bias + scaled residual epilogue. */
+int h3_gpu_video_vae_linear_residual_bf16(
+                                     h3_gpu *gpu,
+                                     const h3_gpu_tensor *input,
+                                     const h3_gpu_tensor *weight,
+                                     const h3_gpu_tensor *bias,
+                                     const h3_gpu_tensor *residual,
+                                     const h3_gpu_tensor *scale,
+                                     h3_gpu_tensor *output,
+                                     uint32_t rows, uint32_t input_dim,
+                                     uint32_t output_dim);
+/* VAE TensorOps FC1 + bias + SwiGLU, without materializing the FC1 tensor. */
+int h3_gpu_video_vae_fc1_swiglu_bf16(h3_gpu *gpu,
+                                     h3_gpu_tensor *output,
+                                     const h3_gpu_tensor *input,
+                                     const h3_gpu_tensor *weight,
+                                     const h3_gpu_tensor *bias,
+                                     uint32_t rows, uint32_t input_dim,
+                                     uint32_t hidden_dim);
 int h3_gpu_mlp_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                     const h3_gpu_tensor *input,
                     const h3_gpu_tensor *fc1_weight,
@@ -824,6 +843,13 @@ int h3_gpu_sdpa_bf16_head_major_inputs(
                      uint32_t heads, uint32_t head_dim, float scale);
 /* Preserve SDPA's native [head,row,dimension] output for an immediately
  * following layout-aware projection. */
+/* Head-major memory interpreted as [heads,1,sequence,dim] for MPSGraph
+ * scheduling experiments; output remains [head,sequence,dim]. */
+int h3_gpu_sdpa_bf16_head_batch(h3_gpu *gpu, h3_gpu_tensor *output,
+                     const h3_gpu_tensor *query,
+                     const h3_gpu_tensor *key,
+                     const h3_gpu_tensor *value, uint32_t sequence,
+                     uint32_t heads, uint32_t head_dim, float scale);
 int h3_gpu_sdpa_bf16_head_major_output(
                      h3_gpu *gpu, h3_gpu_tensor *output,
                      const h3_gpu_tensor *query, const h3_gpu_tensor *key,
