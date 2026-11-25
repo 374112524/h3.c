@@ -109,16 +109,36 @@ static void usage(const char *program) {
         "      --zoom N           Terminal image zoom (default: 2 for Retina)\n"
         "      --profile          Print per-phase Metal timing and allocation data\n"
         "      --info             Inspect model/device without mapping weights\n"
-        "      --draft-steps N    Run the first N steps on a half-size canvas,\n"
+        "      --draft-steps N    Run the first N steps on a draft canvas,\n"
         "                         enlarge the latent with --latent-upscaler and\n"
         "                         finish at full size in the same run (one pass)\n"
-        "      --latent-upscaler PATH  Latent upscaler safetensors (draft steps)\n"
+        "      --latent-upscaler PATH  Latent upscaler safetensors (draft steps);\n"
+        "                         2D checkpoint also supports fractional lift\n"
+        "      --draft-width W --draft-height H\n"
+        "                         Draft canvas in pixels (multiple of 32);\n"
+        "                         omit for the default half-size canvas (2x lift)\n"
+        "      --draft-sharpness N  2D resizer tier 1..6 (default: 1);\n"
+        "                         1 is softest/most faithful, 6 is sharpest\n"
         "      --attention NAME   DiT self-attention: dense (default) or sol\n"
         "      --sparse-start N   Start sparse attention at denoise step N\n"
         "                         (0-based); first N steps stay dense (default: 0)\n"
         "      --sparse-tau N     Sol-Attn routing threshold in standard\n"
         "                         deviations of the pooled scores, 0.5..4\n"
         "                         (default: 1.3; higher is sparser)\n"
+        "      --sparse-topk R    Spark-style fixed-budget Top-K routing:\n"
+        "                         fraction of key tiles routed per row, 0..1\n"
+        "                         (0 disables, 0.1 is the Spark default)\n"
+        "      --sparse-mass M    Tail log-mass for unrouted tiles: tile\n"
+        "                         (log|B|, default) or entropy (within-tile\n"
+        "                         log-sum-exp at the pooled key)\n"
+        "      --sparse-reblock   Rebuild the query and key/value tile layouts\n"
+        "                         every block and step (Spark quality layout)\n"
+        "      --sparse-tail-query  Score the pooled tail for every real query;\n"
+        "                         lowers Reblock attention error, adds work\n"
+        "      --sparse-topk-blocks N  Fixed score-driven tile budget per row;\n"
+        "                         0 keeps --sparse-topk's ratio budget\n"
+        "      --sparse-output-head-major  Compatibility flag; sparse output now\n"
+        "                         automatically matches the int8 projection layout\n"
         "      --native-mp4       Encode MP4 with VideoToolbox instead of ffmpeg\n"
         "Serve mode:\n"
         "  %s serve -d MODEL_DIR [--port N] [--idle-unload SECONDS]\n"
@@ -619,8 +639,11 @@ int main(int argc, char **argv) {
            OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM, OPT_STILL,
            OPT_SUPERRES, OPT_SUPERRES_OUTPUT, OPT_SUPERRES_CRF,
            OPT_SUPERRES_PIX_FMT, OPT_SUPERRES_FINAL,
-           OPT_DRAFT_STEPS, OPT_LATENT_UPSCALER, OPT_ATTENTION,
-           OPT_SPARSE_START, OPT_SPARSE_TAU, OPT_NATIVE_MP4,
+           OPT_DRAFT_STEPS, OPT_LATENT_UPSCALER, OPT_DRAFT_WIDTH, OPT_DRAFT_HEIGHT,
+           OPT_DRAFT_SHARPNESS, OPT_ATTENTION,
+           OPT_SPARSE_START, OPT_SPARSE_TAU, OPT_SPARSE_TOPK, OPT_SPARSE_MASS,
+           OPT_SPARSE_REBLOCK, OPT_SPARSE_TAIL_QUERY, OPT_SPARSE_TOPK_BLOCKS,
+           OPT_SPARSE_OUTPUT_HEAD_MAJOR, OPT_NATIVE_MP4,
            OPT_PORT, OPT_IDLE_UNLOAD,
            OPT_PROFILE, OPT_INFO };
     static const struct option options[] = {
@@ -700,9 +723,19 @@ int main(int argc, char **argv) {
         {"zoom", required_argument, NULL, OPT_ZOOM},
         {"draft-steps", required_argument, NULL, OPT_DRAFT_STEPS},
         {"latent-upscaler", required_argument, NULL, OPT_LATENT_UPSCALER},
+        {"draft-width", required_argument, NULL, OPT_DRAFT_WIDTH},
+        {"draft-height", required_argument, NULL, OPT_DRAFT_HEIGHT},
+        {"draft-sharpness", required_argument, NULL, OPT_DRAFT_SHARPNESS},
         {"attention", required_argument, NULL, OPT_ATTENTION},
         {"sparse-start", required_argument, NULL, OPT_SPARSE_START},
         {"sparse-tau", required_argument, NULL, OPT_SPARSE_TAU},
+        {"sparse-topk", required_argument, NULL, OPT_SPARSE_TOPK},
+        {"sparse-mass", required_argument, NULL, OPT_SPARSE_MASS},
+        {"sparse-reblock", no_argument, NULL, OPT_SPARSE_REBLOCK},
+        {"sparse-tail-query", no_argument, NULL, OPT_SPARSE_TAIL_QUERY},
+        {"sparse-topk-blocks", required_argument, NULL, OPT_SPARSE_TOPK_BLOCKS},
+        {"sparse-output-head-major", no_argument, NULL,
+         OPT_SPARSE_OUTPUT_HEAD_MAJOR},
         {"native-mp4", no_argument, NULL, OPT_NATIVE_MP4},
         {"port", required_argument, NULL, OPT_PORT},
         {"idle-unload", required_argument, NULL, OPT_IDLE_UNLOAD},
@@ -1043,6 +1076,15 @@ int main(int argc, char **argv) {
                 break;
             case OPT_LATENT_UPSCALER:
                 params.latent_upscaler_path = optarg;
+                break;
+            case OPT_DRAFT_WIDTH:
+                params.draft_width = parse_int(optarg, "draft width");
+                break;
+            case OPT_DRAFT_HEIGHT:
+                params.draft_height = parse_int(optarg, "draft height");
+                break;
+            case OPT_DRAFT_SHARPNESS:
+                params.draft_sharpness = parse_int(optarg, "draft sharpness");
                 break;
             case OPT_ATTENTION:
                 if (!strcmp(optarg, "dense")) {

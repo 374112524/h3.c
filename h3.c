@@ -7,6 +7,7 @@
 #include "h3_mux.h"
 #include "h3_superres.h"
 #include "h3_upscaler.h"
+#include "h3_upscaler2d.h"
 #include "h3_metal.h"
 #include "h3_multimodal.h"
 #include "h3_safetensors.h"
@@ -1006,8 +1007,8 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         return 0;
     }
     if (params->draft_steps) {
-        /* The draft canvas is half in each direction, so both the output and
-         * the internal render canvas must halve onto the 32-pixel grid. */
+        /* Explicit draft canvases stay on the 32-pixel latent grid; the
+         * historical default halves both axes and needs a 64-pixel canvas. */
         int canvas_w = params->render_width ? params->render_width
                                             : params->width;
         int canvas_h = params->render_height ? params->render_height
@@ -1017,11 +1018,31 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
                 "draft steps must be fewer than the denoising steps");
             return 0;
         }
-        if (canvas_w % 64 || canvas_h % 64) {
-            h3_set_error(ctx,
-                "draft steps need width and height multiples of 64 so the "
-                "half-size canvas stays on the 32-pixel grid");
-            return 0;
+        {
+            char canvas_error[256] = {0};
+            int dw = 0, dh = 0;
+            if (!h3_draft_canvas(canvas_w, canvas_h, params->draft_width,
+                                 params->draft_height, &dw, &dh,
+                                 canvas_error, sizeof(canvas_error))) {
+                h3_set_error(ctx, "%s", canvas_error);
+                return 0;
+            }
+            if (params->draft_sharpness < 1 || params->draft_sharpness > 6) {
+                h3_set_error(ctx, "draft sharpness must be in [1, 6]");
+                return 0;
+            }
+            /* The 3D conv v1 upscaler only grows exactly 2x in each axis.
+             * A fractional lift needs the 2D resizer checkpoint. */
+            if (params->latent_upscaler_path &&
+                *params->latent_upscaler_path &&
+                !h3_upscaler2d_is_2d(params->latent_upscaler_path) &&
+                (dw * 2 != canvas_w || dh * 2 != canvas_h)) {
+                h3_set_error(ctx,
+                    "the 3D latent upscaler only supports an exact 2x draft "
+                    "canvas; use the 2D resizer checkpoint for a fractional "
+                    "lift (or omit --draft-width/--draft-height)");
+                return 0;
+            }
         }
         /* mmh3 grows a draft bilinearly when no upscaler is named; a checkpoint
          * buys the sharper enlargement, not the ability, so it is optional. */
@@ -1510,10 +1531,12 @@ static void h3_bilinear_plane_2x(const float *source, float *target, int height,
  * `video` holds the enlarged canvas: the draft only uses its first
  * draft_video_count elements. */
 static int h3_run_draft_steps(h3_dit *dit, h3_upscaler *upscaler,
+                              h3_upscaler2d *upscaler2d,
                               float *video, float *audio,
                               size_t draft_video_count,
-                              size_t full_video_count, int draft_latent_h,
-                              int draft_latent_w,
+                              size_t full_video_count,                               int draft_latent_h,
+                              int draft_latent_w, int full_latent_h,
+                              int full_latent_w, int draft_sharpness,
                               const h3_sigma_schedule *sigmas, int draft_steps,
                               int latent_frames, h3_rng *noise_rng,
                               h3_generation_progress *progress,
@@ -1550,7 +1573,20 @@ static int h3_run_draft_steps(h3_dit *dit, h3_upscaler *upscaler,
              * matters: `x - sigma * v` is noise, not the latent. */
             for (size_t i = 0; i < draft_video_count; i++)
                 video[i] += sigma * video_velocity[i];
-            if (upscaler) {
+            if (upscaler2d) {
+                /* 2D resizer: arbitrary target grid (fractional lifts allowed). */
+                if (!h3_upscaler2d_forward_gpu(
+                        upscaler2d, video, latent_frames, draft_latent_h,
+                        draft_latent_w, full_latent_h, full_latent_w,
+                        draft_sharpness, enlarged, error, error_size)) {
+                    if (!error || !*error)
+                        h3_set_error(progress->ctx, "2D latent upscaler failed");
+                    ok = 0;
+                    break;
+                }
+            } else if (upscaler) {
+                /* 3D conv v1: fixed exact 2x. Running it at a non-2x canvas is
+                 * rejected during validation. */
                 if (!h3_upscaler_forward_gpu(
                         upscaler, video, latent_frames, draft_latent_h,
                         draft_latent_w, enlarged, error, error_size)) {
@@ -1560,11 +1596,11 @@ static int h3_run_draft_steps(h3_dit *dit, h3_upscaler *upscaler,
                     break;
                 }
             } else {
-                /* No upscaler: the bilinear enlargement mmh3 falls back on. */
+                /* No upscaler: bilinear enlargement to the delivery grid. */
                 size_t draft_plane = (size_t)latent_frames * draft_latent_h *
                                      draft_latent_w;
-                size_t out_h = (size_t)draft_latent_h * 2;
-                size_t out_w = (size_t)draft_latent_w * 2;
+                size_t out_h = (size_t)full_latent_h;
+                size_t out_w = (size_t)full_latent_w;
                 size_t full_plane = (size_t)latent_frames * out_h * out_w;
                 for (int c = 0; c < H3_UPSCALER_CHANNELS; c++)
                     for (int t = 0; t < latent_frames; t++)
@@ -1584,8 +1620,8 @@ static int h3_run_draft_steps(h3_dit *dit, h3_upscaler *upscaler,
                 double linear_sum = 0, difference = 0;
                 size_t plane = (size_t)latent_frames * draft_latent_h *
                                draft_latent_w;
-                size_t out_h = (size_t)draft_latent_h * 2;
-                size_t out_w = (size_t)draft_latent_w * 2;
+                size_t out_h = (size_t)full_latent_h;
+                size_t out_w = (size_t)full_latent_w;
                 size_t out_plane = (size_t)latent_frames * out_h * out_w;
                 for (size_t i = 0; i < draft_video_count; i++) {
                     in_sum += video[i];
@@ -1600,8 +1636,10 @@ static int h3_run_draft_steps(h3_dit *dit, h3_upscaler *upscaler,
                         for (size_t y = 0; y < out_h; y++)
                             for (size_t x = 0; x < out_w; x++) {
                                 /* Nearest neighbour: only for the magnitude
-                                 * check, not a resampler. */
-                                size_t sy = y / 2, sx = x / 2;
+                                 * check, not a resampler. Scales with the
+                                 * actual draft->full ratio. */
+                                size_t sy = y * (size_t)draft_latent_h / out_h;
+                                size_t sx = x * (size_t)draft_latent_w / out_w;
                                 double source = video[c * plane +
                                     ((size_t)t * draft_latent_h + sy) *
                                     draft_latent_w + sx];
@@ -1916,6 +1954,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     memset(&draft_layout, 0, sizeof(draft_layout));
     int have_draft = 0;
     h3_upscaler *upscaler = NULL;
+    h3_upscaler2d *upscaler2d = NULL;
     h3_gpu *upscaler_gpu = NULL;
     h3_dit *dit = NULL;
     h3_video_vae_decoder *preview_decoder = NULL;
@@ -2685,17 +2724,26 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                         "%s\n", getenv("H3_AUDIO_FROZEN") ?
                 " (explicit)" : " (two-pass default)");
     }
-    /* Single-pass draft steps: the transformer loads on the half canvas with
-     * the draft's slice of the schedule, and both are swapped mid-run. */
+    /* Single-pass draft steps: the transformer loads on the configured draft
+     * canvas with the draft's slice of the schedule, then swaps mid-run. */
     h3_sigma_schedule draft_sigmas;
     h3_sigma_schedule tail_sigmas;
     memset(&draft_sigmas, 0, sizeof(draft_sigmas));
     memset(&tail_sigmas, 0, sizeof(tail_sigmas));
     have_draft = params->draft_steps > 0;
+    int draft_w = 0, draft_h = 0;
     if (have_draft) {
+        int canvas_w = params->render_width ? params->render_width : params->width;
+        int canvas_h = params->render_height ? params->render_height : params->height;
+        if (!h3_draft_canvas(canvas_w, canvas_h, params->draft_width,
+                             params->draft_height, &draft_w, &draft_h,
+                             detail, sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
         h3_layout_spec draft_spec = spec;
-        draft_spec.latent_h = spec.latent_h / 2;
-        draft_spec.latent_w = spec.latent_w / 2;
+        h3_latent_canvas(draft_w, draft_h, &draft_spec.latent_w,
+                         &draft_spec.latent_h);
         if (!h3_layout_build(&draft_spec, &draft_layout, detail,
                              sizeof(detail))) {
             h3_set_error(ctx, "%s", detail);
@@ -2897,9 +2945,14 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     size_t video_count = h3_dit_video_elements(dit);
     size_t audio_count = h3_dit_audio_elements(dit);
-    /* The draft canvas holds a quarter of the tokens, so its latent buffer is
-     * the first quarter of the full one. */
-    size_t full_video_count = have_draft ? video_count * 4 : video_count;
+    /* The draft latent lives at the front of the full-canvas buffer. With an
+     * explicit draft canvas the ratio need not be exactly 2x, so derive the
+     * full count from the delivery latent grid instead of video_count * 4. */
+    size_t full_video_count = video_count;
+    if (have_draft) {
+        full_video_count = (size_t)temporal.video_t * (size_t)latent_h *
+                           (size_t)latent_w * 24;
+    }
     video = malloc(full_video_count * sizeof(*video));
     audio = malloc(audio_count * sizeof(*audio));
     if (!video || !audio) {
@@ -2933,26 +2986,50 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                 goto cleanup;
             }
             h3_stage_mark(&stage_clock, "upscaler context");
-            upscaler = h3_upscaler_load(params->latent_upscaler_path, detail,
-                                        sizeof(detail));
-            if (!upscaler) {
-                h3_set_error(ctx, "%s", detail);
-                goto cleanup;
-            }
-            h3_stage_mark(&stage_clock, "upscaler read");
-            if (!h3_upscaler_set_gpu(upscaler, upscaler_gpu, detail,
-                                     sizeof(detail))) {
-                h3_set_error(ctx, "%s",
-                             detail[0] ? detail : "cannot prepare the upscaler");
-                goto cleanup;
+            if (h3_upscaler2d_is_2d(params->latent_upscaler_path)) {
+                char description[256] = {0};
+                upscaler2d = h3_upscaler2d_load(params->latent_upscaler_path,
+                                                detail, sizeof(detail));
+                if (!upscaler2d) {
+                    h3_set_error(ctx, "%s", detail);
+                    goto cleanup;
+                }
+                h3_upscaler2d_describe(upscaler2d, description,
+                                       sizeof(description));
+                fprintf(stderr, "h3: %s\n", description);
+                h3_stage_mark(&stage_clock, "upscaler read");
+                if (!h3_upscaler2d_set_gpu(upscaler2d, upscaler_gpu, detail,
+                                           sizeof(detail))) {
+                    h3_set_error(ctx, "%s",
+                                 detail[0] ? detail : "cannot prepare the 2D upscaler");
+                    goto cleanup;
+                }
+            } else {
+                upscaler = h3_upscaler_load(params->latent_upscaler_path,
+                                            detail, sizeof(detail));
+                if (!upscaler) {
+                    h3_set_error(ctx, "%s", detail);
+                    goto cleanup;
+                }
+                h3_stage_mark(&stage_clock, "upscaler read");
+                if (!h3_upscaler_set_gpu(upscaler, upscaler_gpu, detail,
+                                         sizeof(detail))) {
+                    h3_set_error(ctx, "%s",
+                                 detail[0] ? detail : "cannot prepare the upscaler");
+                    goto cleanup;
+                }
             }
         } else {
             fprintf(stderr, "h3: no --latent-upscaler, enlarging the draft "
                             "bilinearly\n");
         }
         h3_stage_mark(&stage_clock, "upscaler ready");
-        if (!h3_run_draft_steps(dit, upscaler, video, audio, video_count,
-                                full_video_count, latent_h / 2, latent_w / 2,
+        if (!h3_run_draft_steps(dit, upscaler, upscaler2d,
+                                video, audio, video_count,
+                                full_video_count,
+                                (draft_w ? draft_h / 16 : latent_h / 2),
+                                (draft_w ? draft_w / 16 : latent_w / 2),
+                                latent_h, latent_w, params->draft_sharpness,
                                 &draft_sigmas, params->draft_steps,
                                 temporal.video_t, &video_rng, &progress, detail,
                                 sizeof(detail))) {
@@ -2962,6 +3039,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_stage_mark(&stage_clock, "draft steps");
         h3_upscaler_free(upscaler);
         upscaler = NULL;
+        h3_upscaler2d_free(upscaler2d);
+        upscaler2d = NULL;
         h3_gpu_free(upscaler_gpu);
         upscaler_gpu = NULL;
         if (!h3_dit_reprepare_layout(dit, &layout, &tail_sigmas,
@@ -2974,8 +3053,10 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         video_count = h3_dit_video_elements(dit);
         audio_count = h3_dit_audio_elements(dit);
         fprintf(stderr,
-                "h3: %d draft steps at %dx%d, %d steps at %dx%d\n",
-                params->draft_steps, latent_w / 2, latent_h / 2,
+                "h3: %d draft steps at %dlatentx%d, %d steps at %dlatentx%d\n",
+                params->draft_steps,
+                (draft_w ? draft_w / 16 : latent_w / 2),
+                (draft_h ? draft_h / 16 : latent_h / 2),
                 tail_sigmas.steps, latent_w, latent_h);
     }
     if (!h3_dit_denoise_euler_preview(

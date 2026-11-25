@@ -211,6 +211,30 @@ typedef struct {
      * zero selects it. The method is training-free, so this is the only knob
      * it has. */
     float sparse_tau;
+    /* 0 keeps Sol-Attn; (0, 1] selects Spark-style fixed-budget Top-K routing
+     * with this attention-density budget (0.1 is the Spark default). */
+    float sparse_topk;
+    /* 0: tail mass log|B|; 1: within-tile entropy at the pooled key. */
+    int sparse_mass;
+    /* 1: rebuild the tile layout per block/step with Spark-Attn reblock. */
+    int sparse_reblock;
+    /* Draft-steps canvas override. Zero means the historical default (half
+     * the width and height of the delivery canvas, i.e. an exact 2x lift).
+     * Non-zero gives the draft canvas in pixels (multiple of 32), enabling a
+     * fractional lift such as 544x960 -> 768x1344 with the 2D resizer. */
+    int draft_width;
+    int draft_height;
+    /* Sharpness tier for the in-engine 2D resizer, 1..6: 1 is most faithful
+     * to the source latent, 6 is sharpest. Ignored by the 3D path. */
+    int draft_sharpness;
+    /* Sparse-tail refinements. All default off so existing runs stay unchanged.
+     * Query-tail is Spark/ComfyUI's per-query pooled-key approximation. Fixed
+     * blocks override the ratio budget; zero keeps ceil(sparse_topk * tiles).
+     * Head-major output is used only when the surrounding int8 projection also
+     * consumes head-major activations. */
+    int sparse_tail_query;
+    uint32_t sparse_topk_blocks;
+    int sparse_output_head_major;
 } h3_params;
 
 #define H3_PARAMS_DEFAULT { \
@@ -218,7 +242,8 @@ typedef struct {
     UINT64_C(42), NULL, NULL, 1.0f, 0, 0.0f, NULL, NULL, NULL, 0, \
     H3_REFERENCE_IMAGE_MATCH, 1.0f, 0.999f, \
     1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, \
-    H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0.0f \
+    H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0.0f, \
+    0, 0, 0, 0, 0, 1, 0, 0, 0 \
 }
 
 typedef struct {

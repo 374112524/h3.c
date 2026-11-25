@@ -482,6 +482,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_geglu_f32", @"h3_clip_f32",
             @"h3_vae_encoder_pad_f32",
             @"h3_vae_encoder_group_norm_silu_f32",
+            @"h3_up2d_group_norm_f32", @"h3_up2d_modulate_f32", @"h3_up2d_resize_f32",
             @"h3_lora_merge_bf16",
             @"h3_weight_bf16_round_f32", @"h3_weight_int8_round_f32",
             @"h3_mean_abs_f32", @"h3_mean_abs_bf16", @"h3_heun_correct_f32",
@@ -1156,6 +1157,7 @@ typedef struct { uint32_t outer, inner; } weight_norm_args;
 typedef struct { uint32_t outer, inner; } weight_int8_round_args;
 typedef struct { uint32_t elements; float left_scale, right_scale; }
     add_scaled_args;
+typedef struct { uint32_t channels; } up2d_modulate_args;
 typedef struct { uint32_t batch, length, channels; } audio_activation_args;
 typedef struct { uint32_t batch, length, heads, head_dim; } audio_qkv_args;
 typedef struct {
@@ -2642,6 +2644,59 @@ int h3_gpu_resize_bilinear2x_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
+int h3_gpu_resize_bilinear_ex_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input, uint32_t depth,
+                      uint32_t height, uint32_t width,
+                      uint32_t out_height, uint32_t out_width,
+                      uint32_t channels) {
+    H3GPU *gpu = GPU(opaque);
+    if (!depth || !height || !width || !out_height || !out_width || !channels)
+        return 0;
+    size_t input_count = (size_t)depth * height * width * channels;
+    size_t output_count = (size_t)depth * out_height * out_width * channels;
+    if (!h3_gpu_require_elements(gpu, input, input_count,
+                                 @"up2d resize input") ||
+        TENSOR(input).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, output, output_count,
+                                 @"up2d resize output") ||
+        TENSOR(output).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    latent_resize_args args = {
+        depth, height, width, out_height, out_width, channels
+    };
+    uint64_t rows = (uint64_t)depth * out_height * out_width * channels;
+    if (rows > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_1d(gpu, @"h3_up2d_resize_f32",
+                              (uint32_t)rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
+}
+
+int h3_gpu_modulate_silu_f32(h3_gpu *opaque, h3_gpu_tensor *data,
+                      const h3_gpu_tensor *scale, const h3_gpu_tensor *shift,
+                      uint32_t elements, uint32_t channels) {
+    H3GPU *gpu = GPU(opaque);
+    if (!elements || !channels) return 0;
+    if (!h3_gpu_require_elements(gpu, data, elements, @"up2d modulate data") ||
+        TENSOR(data).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, scale, channels, @"up2d modulate scale") ||
+        TENSOR(scale).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, shift, channels, @"up2d modulate shift") ||
+        TENSOR(shift).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_command(gpu)) return 0;
+    up2d_modulate_args args = {channels};
+    return h3_gpu_dispatch_1d(gpu, @"h3_up2d_modulate_f32", elements,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(data).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(scale).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(shift).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        });
+}
+
 /* Sol-Attn: the pooled tile statistics, the key centering, the routing and the
  * attention over the routed tiles. See h3_sparse.h for the algorithm. */
 int h3_gpu_sparse_pool_bf16(h3_gpu *opaque, h3_gpu_tensor *pooled_query,
@@ -3185,6 +3240,41 @@ int h3_gpu_vae_encoder_group_norm_silu_f32(
     if (rows > UINT32_MAX) return 0;
     return h3_gpu_dispatch_rows(
         gpu, @"h3_vae_encoder_group_norm_silu_f32", (uint32_t)rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+int h3_gpu_up2d_group_norm_f32(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t frames,
+                      uint32_t height, uint32_t width,
+                      uint32_t channels, uint32_t groups, float epsilon) {
+    H3GPU *gpu = GPU(opaque);
+    size_t count = (size_t)frames * height * width * channels;
+    if (!frames || !height || !width || !channels || !groups ||
+        channels % groups || !(epsilon > 0.0f) ||
+        !h3_gpu_require_elements(gpu, input, count, @"up2d norm input") ||
+        TENSOR(input).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, weight, channels, @"up2d norm weight") ||
+        TENSOR(weight).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, bias, channels, @"up2d norm bias") ||
+        TENSOR(bias).dtype != H3_GPU_F32 ||
+        !h3_gpu_require_elements(gpu, output, count, @"up2d norm output") ||
+        TENSOR(output).dtype != H3_GPU_F32) return 0;
+    vae_encoder_norm_args args = {
+        1, frames, height, width, channels, groups, epsilon
+    };
+    uint64_t rows = (uint64_t)frames * groups;
+    if (rows > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_rows(
+        gpu, @"h3_up2d_group_norm_f32", (uint32_t)rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];

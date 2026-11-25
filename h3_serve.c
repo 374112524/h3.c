@@ -252,10 +252,27 @@ static const char *serve_params(const char *body, h3_params *params,
         params->core_reuse = number < 0 ? 0 : (unsigned)number;
     if (json_get_number(body, "draft-steps", &number))
         params->draft_steps = number < 0 ? 0 : (int)number;
+    if (json_get_number(body, "draft-width", &number))
+        params->draft_width = number < 0 ? 0 : (int)number;
+    if (json_get_number(body, "draft-height", &number))
+        params->draft_height = number < 0 ? 0 : (int)number;
+    if (json_get_number(body, "draft-sharpness", &number))
+        params->draft_sharpness = number < 0 ? 0 : (int)number;
     if (json_get_number(body, "sparse-start", &number))
         params->sparse_start = (int)number;
     if (json_get_number(body, "sparse-tau", &number))
         params->sparse_tau = (float)number;
+    if (json_get_number(body, "sparse-topk", &number))
+        params->sparse_topk = (float)number;
+    if (json_get_number(body, "sparse-topk-blocks", &number) && number >= 0 &&
+        number <= (double)UINT32_MAX)
+        params->sparse_topk_blocks = (uint32_t)number;
+    if (json_get_bool(body, "sparse-tail-query", &flag))
+        params->sparse_tail_query = flag ? 1 : 0;
+    if (json_get_bool(body, "sparse-output-head-major", &flag))
+        params->sparse_output_head_major = flag ? 1 : 0;
+    if (json_get_bool(body, "sparse-reblock", &flag))
+        params->sparse_reblock = flag ? 1 : 0;
     if (json_get_number(body, "lora-scale", &number))
         params->lora_scale = (float)number;
     if (json_get_number(body, "ref-strength", &number))

@@ -394,6 +394,22 @@ int h3_gpu_resize_bilinear2x_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input, uint32_t batch,
                       uint32_t depth, uint32_t height, uint32_t width,
                       uint32_t channels);
+/* Arbitrary-target bilinear resize (align_corners=false) for the 2D resizer. */
+int h3_gpu_resize_bilinear_ex_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input, uint32_t depth,
+                      uint32_t height, uint32_t width,
+                      uint32_t out_height, uint32_t out_width,
+                      uint32_t channels);
+/* 2D resizer ResBlockEmb modulation: data = SiLU(data*(1+scale)+shift). */
+int h3_gpu_modulate_silu_f32(h3_gpu *gpu, h3_gpu_tensor *data,
+                      const h3_gpu_tensor *scale, const h3_gpu_tensor *shift,
+                      uint32_t elements, uint32_t channels);
+/* 2D resizer per-frame GroupNorm without SiLU (ResBlockEmb out_norm). */
+int h3_gpu_up2d_group_norm_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
+                      uint32_t frames, uint32_t height, uint32_t width,
+                      uint32_t channels, uint32_t groups, float epsilon);
 int h3_gpu_vae_encoder_group_norm_silu_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,

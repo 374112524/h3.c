@@ -5271,6 +5271,127 @@ kernel void h3_upscaler_resize_f32(
     output[index] = upper * (1.0f - down) + lower * down;
 }
 
+/* 2D latent resizer: arbitrary-ratio per-frame bilinear resize, align_corners
+ * = false, edges clamped, channels-last. Unlike h3_latent_resize_bilinear2x_f32
+ * this computes the source coordinate from the actual in/out ratio. */
+kernel void h3_up2d_resize_f32(
+                        device const float *input [[buffer(0)]],
+                        device float *output [[buffer(1)]],
+                        constant latent_resize_args &args [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint channels = args.channels;
+    uint64_t out_plane = (uint64_t)args.out_height * args.out_width;
+    uint64_t total = (uint64_t)args.depth * out_plane * channels;
+    if (gid >= total) return;
+    uint channel = gid % channels;
+    uint64_t pixel = gid / channels;
+    uint frame = pixel / out_plane;
+    uint spatial = pixel % out_plane;
+    uint row = spatial / args.out_width;
+    uint column = spatial % args.out_width;
+    float source_y = (float(row) + 0.5f) * float(args.height) /
+                     float(args.out_height) - 0.5f;
+    float source_x = (float(column) + 0.5f) * float(args.width) /
+                     float(args.out_width) - 0.5f;
+    if (source_y < 0.0f) source_y = 0.0f;
+    if (source_x < 0.0f) source_x = 0.0f;
+    int y0 = int(source_y), x0 = int(source_x);
+    int y1 = y0 + 1, x1 = x0 + 1;
+    y0 = clamp(y0, 0, int(args.height) - 1);
+    y1 = clamp(y1, 0, int(args.height) - 1);
+    x0 = clamp(x0, 0, int(args.width) - 1);
+    x1 = clamp(x1, 0, int(args.width) - 1);
+    float wy = source_y - float(y0);
+    float wx = source_x - float(x0);
+    uint64_t plane = (uint64_t)args.height * args.width;
+    uint64_t base = (uint64_t)frame * plane * channels;
+    float top = input[base + ((uint64_t)y0 * args.width + x0) * channels + channel] *
+                    (1.0f - wx) +
+                input[base + ((uint64_t)y0 * args.width + x1) * channels + channel] * wx;
+    float bottom = input[base + ((uint64_t)y1 * args.width + x0) * channels + channel] *
+                       (1.0f - wx) +
+                   input[base + ((uint64_t)y1 * args.width + x1) * channels + channel] * wx;
+    output[gid] = top * (1.0f - wy) + bottom * wy;
+}
+
+/* 2D latent resizer: per-frame GroupNorm WITHOUT SiLU (ResBlockEmb out_norm).
+ * Identical reduction layout to h3_vae_encoder_group_norm_silu_f32, but leaves
+ * the affine result unactivated; the following modulate kernel applies SiLU. */
+kernel void h3_up2d_group_norm_f32(
+                            device const float *input [[buffer(0)]],
+                            device const float *weight [[buffer(1)]],
+                            device const float *bias [[buffer(2)]],
+                            device float *output [[buffer(3)]],
+                            constant vae_encoder_norm_args &args [[buffer(4)]],
+                            uint3 group [[threadgroup_position_in_grid]],
+                            uint3 thread_position [[thread_position_in_threadgroup]],
+                            uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint rows = args.batch * args.depth * args.groups;
+    if (row >= rows) return;
+    uint channels_per_group = args.channels / args.groups;
+    uint group_index = row % args.groups;
+    uint temporal_plane = row / args.groups;
+    uint elements = args.height * args.width * channels_per_group;
+    threadgroup float reductions[256];
+    float local = 0.0f;
+    for (uint index = tid; index < elements; index += threadgroup_size.x) {
+        uint spatial = index / channels_per_group;
+        uint channel = group_index * channels_per_group + index % channels_per_group;
+        size_t source = ((size_t)temporal_plane * args.height * args.width +
+                         spatial) * args.channels + channel;
+        local += input[source];
+    }
+    reductions[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threadgroup_size.x / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mean = reductions[0] / float(elements);
+    local = 0.0f;
+    for (uint index = tid; index < elements; index += threadgroup_size.x) {
+        uint spatial = index / channels_per_group;
+        uint channel = group_index * channels_per_group + index % channels_per_group;
+        size_t source = ((size_t)temporal_plane * args.height * args.width +
+                         spatial) * args.channels + channel;
+        float centered = input[source] - mean;
+        local = fma(centered, centered, local);
+    }
+    reductions[tid] = local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threadgroup_size.x / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(elements) + args.epsilon);
+    for (uint index = tid; index < elements; index += threadgroup_size.x) {
+        uint spatial = index / channels_per_group;
+        uint channel = group_index * channels_per_group + index % channels_per_group;
+        size_t dest = ((size_t)temporal_plane * args.height * args.width +
+                       spatial) * args.channels + channel;
+        output[dest] = (input[dest] - mean) * inverse * weight[channel] + bias[channel];
+    }
+}
+
+/* 2D latent resizer: per-element h = SiLU(h * (1 + scale[c]) + shift[c]).
+ * Channels-last [frame*height*width][channels]; scale/shift are [channels].
+ * This is the ResBlockEmb out_norm modulation followed by the out_layers SiLU. */
+struct up2d_modulate_args {
+    uint channels;
+};
+kernel void h3_up2d_modulate_f32(
+                            device float *data [[buffer(0)]],
+                            device const float *scale [[buffer(1)]],
+                            device const float *shift [[buffer(2)]],
+                            constant up2d_modulate_args &args [[buffer(3)]],
+                            uint index [[thread_position_in_grid]]) {
+    uint channel = index % args.channels;
+    float value = data[index] * (1.0f + scale[channel]) + shift[channel];
+    data[index] = value / (1.0f + exp(-value));
+}
+
 /* Sol-Attn, the training-free block-sparse attention mmh3 runs when a
  * sequence is long (arXiv 2607.24027), over the DiT's heads of 128.
  *

@@ -73,6 +73,17 @@ static void test_schedule(void) {
     h3_params defaults = H3_PARAMS_DEFAULT;
     CHECK(defaults.steps == 20);
     CHECK(defaults.use_reference_rope == 0);
+    CHECK(defaults.sparse_attention == 0);
+    CHECK(defaults.sparse_tail_query == 0);
+    CHECK(defaults.sparse_topk_blocks == 0);
+    CHECK(defaults.sparse_output_head_major == 0);
+    CHECK(defaults.draft_steps == 0);
+    CHECK(defaults.latent_upscaler_path == NULL);
+    CHECK(defaults.draft_width == 0);
+    CHECK(defaults.draft_height == 0);
+    CHECK(defaults.draft_sharpness == 1);
+    CHECK(defaults.sparse_tau == 0.0f);
+    CHECK(defaults.sparse_topk == 0.0f);
 
     h3_sigma_schedule schedule;
     CHECK(h3_schedule_build(20, &schedule));

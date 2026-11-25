@@ -10,7 +10,7 @@ FRAMEWORKS := -framework Foundation -framework Metal \
 LDLIBS := $(FRAMEWORKS) -licucore -lm -lz
 
 LIB_C := h3.c h3_host.c h3_safetensors.c h3_weights.c h3_cache.c \
-	h3_latent_io.c h3_upscaler.c h3_sparse.c h3_text_encoder.c \
+	h3_latent_io.c h3_upscaler.c h3_upscaler2d.c h3_sparse.c h3_reblock.c h3_text_encoder.c \
 	h3_dit_schedule.c h3_dit.c h3_lora.c
 
 LIB_C += h3_video_vae.c h3_video_encoder.c h3_audio_vae.c h3_ffmpeg.c \
@@ -50,7 +50,16 @@ h3_tests: tests/test_h3.o $(LIB_OBJ)
 h3_upscaler_test: tests/test_upscaler.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
+h3_upscaler2d_test: tests/test_upscaler2d.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
 h3_sparse_test: tests/test_sparse.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+h3_route_test: tests/test_route.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+h3_reblock_test: tests/test_reblock.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
 h3_sparse_big_test: tests/test_sparse_big.o $(LIB_OBJ)

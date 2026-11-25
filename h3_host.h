@@ -104,6 +104,12 @@ int h3_video_latent_t(int frame_count);
 int h3_video_encoder_latent_t(int frame_count);
 h3_temporal_shape h3_temporal(int requested_frames);
 void h3_latent_canvas(int width, int height, int *latent_w, int *latent_h);
+/* Resolve the draft-steps canvas in pixels. `draft_w/h == 0` selects the
+ * historical half-size canvas (exact 2x lift). Non-zero values are used as-is
+ * after validation (multiple of 32, strictly inside the delivery canvas).
+ * Returns 1 on success, 0 with a printable reason otherwise. */
+int h3_draft_canvas(int full_w, int full_h, int draft_w, int draft_h,
+                    int *out_w, int *out_h, char *error, size_t error_size);
 int h3_adapt_canvas(int width, int height, int *adapted_w, int *adapted_h);
 /* Ref2VA image sizing is down-only and aspect preserving. max_short_edge=0
  * matches the output pixel area; a positive value selects a short-edge cap. */

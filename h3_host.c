@@ -52,6 +52,47 @@ void h3_latent_canvas(int width, int height, int *latent_w, int *latent_h) {
     if (latent_h) *latent_h = height / H3_VAE_SPATIAL_RATIO;
 }
 
+int h3_draft_canvas(int full_w, int full_h, int draft_w, int draft_h,
+                    int *out_w, int *out_h, char *error, size_t error_size) {
+    if (draft_w == 0 && draft_h == 0) {
+        /* Historical default: half in each axis, exact 2x lift. Requires the
+         * delivery canvas to be a multiple of 64 (half stays on 32 grid). */
+        if (full_w % 64 || full_h % 64) {
+            if (error && error_size)
+                snprintf(error, error_size,
+                         "draft steps need width and height multiples of 64 "
+                         "for the default half-size canvas");
+            return 0;
+        }
+        if (out_w) *out_w = full_w / 2;
+        if (out_h) *out_h = full_h / 2;
+        return 1;
+    }
+    if (draft_w <= 0 || draft_h <= 0) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "--draft-width and --draft-height must be given together");
+        return 0;
+    }
+    if (draft_w % 32 || draft_h % 32) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "draft canvas %dx%d must be multiples of 32",
+                     draft_w, draft_h);
+        return 0;
+    }
+    if (draft_w >= full_w || draft_h >= full_h) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "draft canvas %dx%d must be smaller than delivery %dx%d",
+                     draft_w, draft_h, full_w, full_h);
+        return 0;
+    }
+    if (out_w) *out_w = draft_w;
+    if (out_h) *out_h = draft_h;
+    return 1;
+}
+
 int h3_adapt_canvas(int width, int height, int *adapted_w, int *adapted_h) {
     if (width <= 0 || height <= 0 || !adapted_w || !adapted_h) return 0;
     double ratio = (double)width / (double)height;

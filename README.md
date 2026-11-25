@@ -1428,10 +1428,12 @@ between pass 1 and the tail. At exact 2x the two networks deliver equivalently
 97.5, lift 2.7s vs 8.7s), and the 2D net is the community-validated direction
 for fractional lifts (its author's 36-scale bench: ~80% MSE reduction vs
 trilinear below 1.5x where the 3D net manages 28%). The 3D checkpoint remains
-reachable via `H3_LIFT_SCRIPT` and is still what the engine's single-pass
-`--draft-steps` handoff runs internally; fractional output of either network
-needs its own quality gate before production use, because non-2x ratios on the
-3D net fail quality probabilistically.
+reachable via `H3_LIFT_SCRIPT`. The single-pass `--draft-steps` handoff now also
+accepts that 2D checkpoint through `--latent-upscaler`; use it for any draft
+canvas that is not exactly half of the delivery canvas. The 3D checkpoint stays
+accepted only for an exact 2x lift. The in-engine 2D CPU and Metal paths are
+numerically aligned with the author's Python node, but an end-to-end video A/B
+of the one-pass fractional handoff has not been recorded yet.
 
 Two tail steps are enough at sigma 0.923 even though one step from sigma 0.333
 smears: the model's velocity is well conditioned for a large jump in the
@@ -1475,13 +1477,19 @@ Four ideas ported from the mmh3 reference implementation (see
 the original evaluation). Each is independent and off by default.
 
 **Draft steps** (`--draft-steps N`, one pass): the first N denoise steps run on
-a half-size canvas, a latent upscaler enlarges the latent 2x, and the remaining
-steps finish at full size in the same run — no second sampling pass, no
-`--dump-latent`/`--init-latent` round trip. The step estimate becomes the
-upscaled latent: `x0 = x + sigma * v` at the last draft step, enlarged, then
-re-noised to the next sigma on the full canvas. Give `--latent-upscaler PATH`
-the released 3D-conv upscaler safetensors; without it the route falls back to
-bilinear enlargement, which leaves a soft residual visible as ghosting. The
+a draft canvas, a latent upscaler enlarges the latent to the delivery grid, and
+the remaining steps finish at full size in the same run — no second sampling
+pass, no `--dump-latent`/`--init-latent` round trip. By default the draft canvas
+is half of the delivery canvas; pass `--draft-width W --draft-height H` (both
+multiples of 32, both strictly smaller than delivery) for a fractional lift.
+With the 2D checkpoint, `--draft-sharpness N` selects tiers 1..6 (default 1,
+softest/most faithful; 6 sharpest); it is ignored by the 3D path.
+The step estimate becomes the upscaled latent: `x0 = x + sigma * v` at the last
+draft step, enlarged, then re-noised to the next sigma on the full canvas. Give
+`--latent-upscaler PATH` the 2D-conv checkpoint for a fractional lift, or the
+released 3D-conv checkpoint for the exact 2x default; without it the route falls
+back to bilinear enlargement, which leaves a soft residual visible as ghosting.
+The
 schedule runs once: the tail reads rows of the same precomputed AdaLN table
 through a slice view, so the full canvas costs only a re-layout, and the
 convolutions run fp16 on the tensor cores (`H3_CONV3D_F32=1` restores fp32).
