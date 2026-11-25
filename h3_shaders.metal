@@ -1602,8 +1602,8 @@ inline void h3_video_vae_fc1_swiglu_body(
                            constant linear_args &args,
                            threadgroup bfloat *tiles,
                            uint2 group, ushort tid) {
-    constexpr int ROW_TILE = 128;
-    constexpr int COLUMN_TILE = 64;
+    constexpr int ROW_TILE = 64;
+    constexpr int COLUMN_TILE = 128;
     auto x = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
         input, dextents<int32_t, 2>((int)args.input_dim, (int)args.rows));
     auto w = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
@@ -1677,7 +1677,7 @@ kernel void h3_video_vae_fc1_swiglu_bf16_nax_r128_morton4(
                            threadgroup bfloat *tiles [[threadgroup(0)]],
                            uint code [[threadgroup_position_in_grid]],
                            ushort tid [[thread_index_in_threadgroup]]) {
-    uint row_tiles = (args.rows + 127) / 128;
+    uint row_tiles = (args.rows + 63) / 64;
     uint2 group = h3_morton_decode_compact4(code, row_tiles);
     h3_video_vae_fc1_swiglu_body(input, weight, bias, output, args, tiles,
                                  group, tid);
@@ -1695,8 +1695,8 @@ inline void h3_video_vae_linear_residual_body(
                            constant linear_args &args,
                            threadgroup bfloat *tile,
                            uint2 group, ushort tid) {
-    constexpr int ROW_TILE = 128;
-    constexpr int COLUMN_TILE = 64;
+    constexpr int ROW_TILE = 64;
+    constexpr int COLUMN_TILE = 128;
     auto x = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
         input, dextents<int32_t, 2>((int)args.input_dim, (int)args.rows));
     auto w = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
@@ -1757,7 +1757,7 @@ kernel void h3_video_vae_linear_residual_bf16_nax_r128_morton4(
                            threadgroup bfloat *tile [[threadgroup(0)]],
                            uint code [[threadgroup_position_in_grid]],
                            ushort tid [[thread_index_in_threadgroup]]) {
-    uint row_tiles = (args.rows + 127) / 128;
+    uint row_tiles = (args.rows + 63) / 64;
     uint2 group = h3_morton_decode_compact4(code, row_tiles);
     h3_video_vae_linear_residual_body(input, weight, bias, residual, scale,
                                       output, args, tile, group, tid);

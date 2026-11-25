@@ -122,10 +122,15 @@ static int gpu_op(vae_context *vae, int ok, char *error, size_t error_size,
 #define VAE_OP_PROFILE_SLOTS 32
 static const char *vae_op_profile_labels[VAE_OP_PROFILE_SLOTS];
 static double vae_op_profile_seconds[VAE_OP_PROFILE_SLOTS];
+static double vae_op_profile_wait_seconds[VAE_OP_PROFILE_SLOTS];
 static unsigned long vae_op_profile_calls[VAE_OP_PROFILE_SLOTS];
 
 static int vae_op_profile_enabled(void) {
     return getenv("H3_VAE_OP_PROFILE") != NULL;
+}
+
+static int vae_op_gpu_profile_enabled(void) {
+    return getenv("H3_VAE_OP_GPU_PROFILE") != NULL;
 }
 
 static double vae_op_profile_now(void) {
@@ -157,13 +162,25 @@ static void vae_op_profile_record(const char *label, double started) {
     }
 }
 
+static void vae_op_profile_record_wait(const char *label, double seconds) {
+    if (seconds <= 0.0 || !label) return;
+    for (int i = 0; i < VAE_OP_PROFILE_SLOTS; i++) {
+        if (vae_op_profile_labels[i] &&
+            !strcmp(vae_op_profile_labels[i], label)) {
+            vae_op_profile_wait_seconds[i] += seconds;
+            return;
+        }
+    }
+}
+
 static void vae_op_profile_report(void) {
-    if (!vae_op_profile_enabled()) return;
+    if (!vae_op_profile_enabled() && !vae_op_gpu_profile_enabled()) return;
     for (int i = 0; i < VAE_OP_PROFILE_SLOTS; i++) {
         if (!vae_op_profile_labels[i]) continue;
-        fprintf(stderr, "h3: VAE op %-32s %8.3fs host %8lu calls\n",
+        fprintf(stderr,
+                "h3: VAE op %-32s %8.3fs host %8.3fs wait %8lu calls\n",
                 vae_op_profile_labels[i], vae_op_profile_seconds[i],
-                vae_op_profile_calls[i]);
+                vae_op_profile_wait_seconds[i], vae_op_profile_calls[i]);
     }
 }
 
@@ -695,11 +712,17 @@ static int run_block(vae_context *vae, int index, char *error,
     vae_block *weight = &vae->blocks[index];
     uint32_t rows = vae->sequence;
 #define OP(call, label) do {                                                    \
-    double op_profile_start = vae_op_profile_enabled() ?                       \
-        vae_op_profile_now() : 0.0;                                            \
+    double op_profile_start = (vae_op_profile_enabled() ||                      \
+        vae_op_gpu_profile_enabled()) ? vae_op_profile_now() : 0.0;             \
     int op_profile_ok = (call);                                                \
     vae_op_profile_record(label, op_profile_start);                            \
     if (!gpu_op(vae, op_profile_ok, error, error_size, label)) return 0;       \
+    if (vae_op_gpu_profile_enabled()) {                                        \
+        double op_wait_started = vae_op_profile_now();                        \
+        if (!h3_gpu_submit(vae->gpu) || !h3_gpu_begin(vae->gpu)) return 0;     \
+        vae_op_profile_record_wait(                                           \
+            label, vae_op_profile_now() - op_wait_started);                   \
+    }                                                                         \
 } while (0)
     if (vae->bf16) {
         OP(h3_gpu_rms_norm_bf16(vae->gpu, vae->norm, vae->hidden,
@@ -890,11 +913,17 @@ static int encode_resident_tile(vae_context *vae,
                                 h3_gpu_tensor *projected,
                                 char *error, size_t error_size) {
 #define OP(call, label) do {                                                    \
-    double op_profile_start = vae_op_profile_enabled() ?                       \
-        vae_op_profile_now() : 0.0;                                            \
+    double op_profile_start = (vae_op_profile_enabled() ||                      \
+        vae_op_gpu_profile_enabled()) ? vae_op_profile_now() : 0.0;             \
     int op_profile_ok = (call);                                                \
     vae_op_profile_record(label, op_profile_start);                            \
     if (!gpu_op(vae, op_profile_ok, error, error_size, label)) return 0;       \
+    if (vae_op_gpu_profile_enabled()) {                                        \
+        double op_wait_started = vae_op_profile_now();                        \
+        if (!h3_gpu_submit(vae->gpu) || !h3_gpu_begin(vae->gpu)) return 0;     \
+        vae_op_profile_record_wait(                                           \
+            label, vae_op_profile_now() - op_wait_started);                   \
+    }                                                                         \
 } while (0)
 #define COPY(destination, destination_offset, source, source_offset, count) \
     (vae->bf16 ? h3_gpu_copy_bf16(vae->gpu, destination, destination_offset,  \

@@ -4581,8 +4581,8 @@ int h3_gpu_video_vae_linear_residual_bf16(
         !h3_gpu_require_bf16(gpu, output, (size_t)rows * output_dim,
                              @"VAE residual output") ||
         !h3_gpu_require_command(gpu)) return 0;
-    const uint32_t row_tiles = (rows + 127) / 128;
-    const uint32_t column_tiles = (output_dim + 63) / 64;
+    const uint32_t row_tiles = (rows + 63) / 64;
+    const uint32_t column_tiles = (output_dim + 127) / 128;
     const int morton4 = !(column_tiles % 4) &&
         !getenv("H3_DISABLE_VAE_MORTON4");
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu,
@@ -4642,8 +4642,8 @@ int h3_gpu_video_vae_fc1_swiglu_bf16(h3_gpu *opaque,
         !h3_gpu_require_bf16(gpu, output, (size_t)rows * hidden_dim,
                              @"VAE FC1/SwiGLU output") ||
         !h3_gpu_require_command(gpu)) return 0;
-    const uint32_t row_tiles = (rows + 127) / 128;
-    const uint32_t column_tiles = (hidden_dim + 63) / 64;
+    const uint32_t row_tiles = (rows + 63) / 64;
+    const uint32_t column_tiles = (hidden_dim + 127) / 128;
     const int morton4 = !(column_tiles % 4) &&
         !getenv("H3_DISABLE_VAE_MORTON4");
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu,
