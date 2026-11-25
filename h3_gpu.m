@@ -347,7 +347,10 @@ static int h3_gpu_dispatch_rows(H3GPU *gpu, NSString *name, uint32_t rows,
                                 void (^bindings)(id<MTLComputeCommandEncoder>)) {
     if (!h3_gpu_require_command(gpu)) return 0;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
-    if (!pipeline) return 0;
+    if (!pipeline) {
+        h3_gpu_set_error(gpu, @"missing pipeline %@", name);
+        return 0;
+    }
     NSUInteger maximum = MIN((NSUInteger)256,
                              pipeline.maxTotalThreadsPerThreadgroup);
     NSUInteger threads = 1;
