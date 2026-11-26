@@ -737,6 +737,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
         getenv("H3_BENCH_INT8_GROUP_LOCAL128_AB") != NULL;
     int fc1local_ab = getenv("H3_BENCH_INT8_FC1_LOCAL_AB") != NULL;
     int fc2local256_ab = getenv("H3_BENCH_INT8_GROUP_LOCAL256_AB") != NULL;
+    int rowfc2n256_ab = getenv("H3_BENCH_INT8_ROW_FC2_N256_AB") != NULL;
     int fc1full_ab = getenv("H3_BENCH_INT8_FC1_FULL_K_AB") != NULL;
     int fc1known_ab = getenv("H3_BENCH_INT8_FC1_KNOWN_AB") != NULL;
     int group_quant128_ab =
@@ -746,7 +747,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     int group_quant128_cache_ab =
         getenv("H3_BENCH_INT8_GROUP_QUANT128_CACHE_AB") != NULL;
     int int8_ab = quant_ab || local_ab || local128_ab || fc1local_ab ||
-        fc2local256_ab || fc1full_ab ||
+        fc2local256_ab || rowfc2n256_ab || fc1full_ab ||
         fc1known_ab ||
         group_quant128_cache_ab ||
         group_quant128_ab ||
@@ -758,6 +759,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
         local128_ab ? "128x128 local grouped FC2" :
         fc1local_ab ? "local FC1" :
         fc2local256_ab ? "128x256 local grouped FC2" :
+        rowfc2n256_ab ? "128x256 row-scale FC2" :
         fc1full_ab ? "full-K FC1" :
         fc1known_ab ? "compile-time-K FC1" :
         group_quant128_cache_ab ? "register-cached grouped quantizer" :
@@ -774,11 +776,14 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     if (!video_reference || !audio_reference)
         die("out of memory allocating NAX MLP AB references");
     if (quant_ab || local_ab || local128_ab || fc1local_ab ||
-        fc2local256_ab || fc1full_ab || fc1known_ab ||
+        fc2local256_ab || rowfc2n256_ab || fc1full_ab || fc1known_ab ||
         group_quant128_cache_ab ||
         group_quant128_ab) {
         unsetenv("H3_INT8_FC1_LOCAL");
         unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
+        unsetenv("H3_DISABLE_INT8_ROW_FC2_N256");
+        if (rowfc2n256_ab)
+            setenv("H3_DISABLE_INT8_ROW_FC2_N256", "1", 1);
         if (fc2local256_ab)
             setenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256", "1", 1);
         if (fc1full_ab) setenv("H3_DISABLE_FC1_FULL_K", "1", 1);
@@ -816,6 +821,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     }
     else if (fc1local_ab) setenv("H3_INT8_FC1_LOCAL", "1", 1);
     else if (fc2local256_ab) unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
+    else if (rowfc2n256_ab) unsetenv("H3_DISABLE_INT8_ROW_FC2_N256");
     else if (fc1full_ab) unsetenv("H3_DISABLE_FC1_FULL_K");
     else if (fc1known_ab) setenv("H3_INT8_FC1_KNOWN", "1", 1);
     else if (group_quant128_cache_ab)
@@ -875,6 +881,8 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
             else if (fc1local_ab) setenv("H3_INT8_FC1_LOCAL", "1", 1);
             else if (fc2local256_ab)
                 unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
+            else if (rowfc2n256_ab)
+                unsetenv("H3_DISABLE_INT8_ROW_FC2_N256");
             else if (fc1full_ab) unsetenv("H3_DISABLE_FC1_FULL_K");
             else if (fc1known_ab) setenv("H3_INT8_FC1_KNOWN", "1", 1);
             else if (group_quant128_cache_ab)
@@ -898,6 +906,8 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
             else if (fc1local_ab) unsetenv("H3_INT8_FC1_LOCAL");
             else if (fc2local256_ab)
                 setenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256", "1", 1);
+            else if (rowfc2n256_ab)
+                setenv("H3_DISABLE_INT8_ROW_FC2_N256", "1", 1);
             else if (fc1full_ab)
                 setenv("H3_DISABLE_FC1_FULL_K", "1", 1);
             else if (fc1known_ab)
@@ -917,7 +927,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
         double elapsed = seconds() - start;
         if (candidate_turn) {
             if ((quant_ab || local_ab || local128_ab || fc1local_ab ||
-                 fc2local256_ab || fc1full_ab ||
+                 fc2local256_ab || rowfc2n256_ab || fc1full_ab ||
                  fc1known_ab ||
                  group_quant128_cache_ab ||
                  group_quant128_ab) &&
@@ -929,6 +939,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
                     local128_ab ? "128x128 grouped FC2 changed output bytes" :
                     fc1local_ab ? "local FC1 changed output bytes" :
                     fc2local256_ab ? "128x256 grouped FC2 changed output bytes" :
+                    rowfc2n256_ab ? "128x256 row-scale FC2 changed output bytes" :
                     fc1full_ab ? "full-K FC1 changed output bytes" :
                     fc1known_ab ? "compile-time-K FC1 changed output bytes" :
                     group_quant128_cache_ab ?
@@ -951,7 +962,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
                 memcmp(audio_velocity, audio_reference,
                        AUDIO_ELEMENTS * sizeof(*audio_reference)))
                 die((quant_ab || local_ab || local128_ab || fc1local_ab ||
-                     fc2local256_ab || fc1full_ab ||
+                     fc2local256_ab || rowfc2n256_ab || fc1full_ab ||
                      fc1known_ab ||
                      group_quant128_cache_ab ||
                      group_quant128_ab) ?
@@ -968,6 +979,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     unsetenv("H3_INT8_GROUP_FC2_LOCAL128");
     unsetenv("H3_INT8_FC1_LOCAL");
     unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
+    unsetenv("H3_DISABLE_INT8_ROW_FC2_N256");
     unsetenv("H3_DISABLE_FC1_FULL_K");
     unsetenv("H3_INT8_FC1_KNOWN");
     unsetenv("H3_INT8_GROUP_QUANT_128_CACHE");
@@ -1965,6 +1977,7 @@ int main(int argc, char **argv) {
         getenv("H3_BENCH_INT8_GROUP_LOCAL128_AB") ||
         getenv("H3_BENCH_INT8_FC1_LOCAL_AB") ||
         getenv("H3_BENCH_INT8_GROUP_LOCAL256_AB") ||
+        getenv("H3_BENCH_INT8_ROW_FC2_N256_AB") ||
         getenv("H3_BENCH_INT8_FC1_FULL_K_AB") ||
         getenv("H3_BENCH_INT8_FC1_KNOWN_AB") ||
         getenv("H3_BENCH_INT8_GROUP_QUANT128_CACHE_AB") ||

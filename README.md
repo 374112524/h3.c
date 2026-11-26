@@ -196,9 +196,13 @@ These controls are independent unless noted otherwise:
 On M5, `--use-int8-row-fc2` uses one activation scale per FC2 row and a single
 full-width TensorOps product. It is optional because it is less numerically
 conservative than grouped int8. It reduced complete denoiser forwards by about
-2.6% in reciprocal tests. Matched four-step fox and surfer videos kept the same
-subjects, setting, and motion (full-video SSIM 0.919 and 0.828). In the
-interactive session, use `!int8-row-fc2 on`.
+2.6% in reciprocal tests. The row-scale path uses a 128x256 full-K tile at all
+sequence lengths; against the previous 128x128 long-sequence tile, a fixed
+1344x768 / 56-frame, 25-layer twelve-run A/B measured 38.349 to 37.970 seconds
+(0.99%) with byte-identical output. Set
+`H3_DISABLE_INT8_ROW_FC2_N256=1` to restore the narrower tile. Matched four-step
+fox and surfer videos kept the same subjects, setting, and motion (full-video
+SSIM 0.919 and 0.828). In the interactive session, use `!int8-row-fc2 on`.
 
 `--reuse` and `--core-reuse` are mutually exclusive. Layer thinning can be
 combined with either one.
