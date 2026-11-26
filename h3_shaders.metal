@@ -3434,6 +3434,122 @@ kernel void h3_linear_int8_grouped_local_nax_r128x128(
         }
     }
 }
+
+/* A 256-column tile with sixteen SIMD groups keeps 64 FP32 totals per
+ * thread while halving FC2 workgroups and reusing each input K tile twice. */
+kernel void h3_linear_int8_grouped_local_nax_r128x256(
+                           device int8_t *input [[buffer(0)]],
+                           device int8_t *weight [[buffer(1)]],
+                           device const float *input_scales [[buffer(2)]],
+                           device const float *weight_scales [[buffer(3)]],
+                           device bfloat *output [[buffer(4)]],
+                           constant linear_args &args [[buffer(5)]],
+                           uint code [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr uint ROW_TILE = 128;
+    constexpr uint COLUMN_TILE = 256;
+    constexpr uint K_TILE = 512;
+    constexpr uint SCALE_GROUP = 1024;
+    constexpr uint K_TILES_PER_GROUP = SCALE_GROUP / K_TILE;
+    constexpr uint SCALE_GROUPS = 14;
+    constexpr uint FRAGMENT_CAPACITY = 64;
+    uint padded_rows = (args.rows + ROW_TILE - 1) & ~(ROW_TILE - 1);
+    uint row_tiles = padded_rows / ROW_TILE;
+    uint column_tiles = args.output_dim / COLUMN_TILE;
+    uint2 group = h3_morton_decode_compact(code, row_tiles, column_tiles);
+    uint row_start = group.x * ROW_TILE;
+    uint column_start = group.y * COLUMN_TILE;
+    uint scale_groups = args.input_dim / SCALE_GROUP;
+    threadgroup float local_input_scales[ROW_TILE * SCALE_GROUPS];
+    threadgroup float local_weight_scales[COLUMN_TILE];
+    for (uint local = tid; local < ROW_TILE * SCALE_GROUPS; local += 512) {
+        uint row = row_start + local / SCALE_GROUPS;
+        uint scale_group = local % SCALE_GROUPS;
+        local_input_scales[local] =
+            input_scales[row * SCALE_GROUPS + scale_group];
+    }
+    for (uint local = tid; local < COLUMN_TILE; local += 512)
+        local_weight_scales[local] = weight_scales[column_start + local];
+    auto x = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        input, dextents<int32_t, 2>((int)args.input_dim,
+                                    (int)padded_rows));
+    auto w = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        weight, dextents<int32_t, 2>((int)args.input_dim,
+                                     (int)args.output_dim));
+    constexpr auto descriptor = matmul2d_descriptor(
+        ROW_TILE, COLUMN_TILE, K_TILE, false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto first_descriptor = matmul2d_descriptor(
+        ROW_TILE, COLUMN_TILE, K_TILE, false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<descriptor, execution_simdgroups<16>> mm;
+    matmul2d<first_descriptor, execution_simdgroups<16>> first_mm;
+    thread float totals[FRAGMENT_CAPACITY];
+    for (uint scale_group = 0; scale_group < scale_groups; scale_group += 2) {
+        uint first_k = scale_group * SCALE_GROUP;
+        uint second_k = first_k + SCALE_GROUP;
+        auto first_a = x.slice<ROW_TILE, K_TILE>(
+            (int)first_k, (int)row_start);
+        auto first_b = w.slice<K_TILE, COLUMN_TILE>(
+            (int)first_k, (int)column_start);
+        auto first_accum = mm.template get_destination_cooperative_tensor<
+            decltype(first_a), decltype(first_b), int32_t>();
+        first_mm.run(first_a, first_b, first_accum);
+#pragma unroll
+        for (uint k_tile = 1; k_tile < K_TILES_PER_GROUP; k_tile++) {
+            uint k = first_k + k_tile * K_TILE;
+            auto a = x.slice<ROW_TILE, K_TILE>((int)k, (int)row_start);
+            auto b = w.slice<K_TILE, COLUMN_TILE>(
+                (int)k, (int)column_start);
+            mm.run(a, b, first_accum);
+        }
+        auto second_a = x.slice<ROW_TILE, K_TILE>(
+            (int)second_k, (int)row_start);
+        auto second_b = w.slice<K_TILE, COLUMN_TILE>(
+            (int)second_k, (int)column_start);
+        auto second_accum = mm.template get_destination_cooperative_tensor<
+            decltype(second_a), decltype(second_b), int32_t>();
+        first_mm.run(second_a, second_b, second_accum);
+#pragma unroll
+        for (uint k_tile = 1; k_tile < K_TILES_PER_GROUP; k_tile++) {
+            uint k = second_k + k_tile * K_TILE;
+            auto a = x.slice<ROW_TILE, K_TILE>((int)k, (int)row_start);
+            auto b = w.slice<K_TILE, COLUMN_TILE>(
+                (int)k, (int)column_start);
+            mm.run(a, b, second_accum);
+        }
+        if (scale_group == 0)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (ushort element = 0; element < first_accum.get_capacity();
+             element++) {
+            if (!first_accum.is_valid_element(element)) continue;
+            auto index = first_accum.get_multidimensional_index(element);
+            float value = (float)first_accum[element] *
+                local_input_scales[(uint)index[1] * SCALE_GROUPS +
+                                   scale_group] *
+                local_weight_scales[(uint)index[0]];
+            if (scale_group == 0) totals[element] = value;
+            else totals[element] += value;
+        }
+#pragma clang loop unroll(full)
+        for (ushort element = 0; element < second_accum.get_capacity();
+             element++) {
+            if (!second_accum.is_valid_element(element)) continue;
+            auto index = second_accum.get_multidimensional_index(element);
+            uint row = row_start + (uint)index[1];
+            uint column = column_start + (uint)index[0];
+            float value = (float)second_accum[element] *
+                local_input_scales[(uint)index[1] * SCALE_GROUPS +
+                                   scale_group + 1] *
+                local_weight_scales[(uint)index[0]];
+            totals[element] += value;
+            if (scale_group + 2 == scale_groups && row < args.rows)
+                output[row * args.output_dim + column] =
+                    (bfloat)totals[element];
+        }
+    }
+}
 #endif
 
 kernel void h3_silu_bf16(device const ushort *input [[buffer(0)]],

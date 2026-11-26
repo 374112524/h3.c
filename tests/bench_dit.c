@@ -736,6 +736,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     int local128_ab =
         getenv("H3_BENCH_INT8_GROUP_LOCAL128_AB") != NULL;
     int fc1local_ab = getenv("H3_BENCH_INT8_FC1_LOCAL_AB") != NULL;
+    int fc2local256_ab = getenv("H3_BENCH_INT8_GROUP_LOCAL256_AB") != NULL;
     int fc1full_ab = getenv("H3_BENCH_INT8_FC1_FULL_K_AB") != NULL;
     int fc1known_ab = getenv("H3_BENCH_INT8_FC1_KNOWN_AB") != NULL;
     int group_quant128_ab =
@@ -745,7 +746,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     int group_quant128_cache_ab =
         getenv("H3_BENCH_INT8_GROUP_QUANT128_CACHE_AB") != NULL;
     int int8_ab = quant_ab || local_ab || local128_ab || fc1local_ab ||
-        fc1full_ab ||
+        fc2local256_ab || fc1full_ab ||
         fc1known_ab ||
         group_quant128_cache_ab ||
         group_quant128_ab ||
@@ -756,6 +757,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
         local_ab ? "local grouped FC2" :
         local128_ab ? "128x128 local grouped FC2" :
         fc1local_ab ? "local FC1" :
+        fc2local256_ab ? "128x256 local grouped FC2" :
         fc1full_ab ? "full-K FC1" :
         fc1known_ab ? "compile-time-K FC1" :
         group_quant128_cache_ab ? "register-cached grouped quantizer" :
@@ -771,11 +773,14 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     float *audio_reference = malloc(AUDIO_ELEMENTS * sizeof(*audio_reference));
     if (!video_reference || !audio_reference)
         die("out of memory allocating NAX MLP AB references");
-    if (quant_ab || local_ab || local128_ab || fc1local_ab || fc1full_ab ||
-        fc1known_ab ||
+    if (quant_ab || local_ab || local128_ab || fc1local_ab ||
+        fc2local256_ab || fc1full_ab || fc1known_ab ||
         group_quant128_cache_ab ||
         group_quant128_ab) {
         unsetenv("H3_INT8_FC1_LOCAL");
+        unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
+        if (fc2local256_ab)
+            setenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256", "1", 1);
         if (fc1full_ab) setenv("H3_DISABLE_FC1_FULL_K", "1", 1);
         if (fc1known_ab) setenv("H3_INT8_FC1_KNOWN", "0", 1);
         else unsetenv("H3_INT8_FC1_KNOWN");
@@ -810,6 +815,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
         setenv("H3_INT8_GROUP_FC2_LOCAL128", "1", 1);
     }
     else if (fc1local_ab) setenv("H3_INT8_FC1_LOCAL", "1", 1);
+    else if (fc2local256_ab) unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
     else if (fc1full_ab) unsetenv("H3_DISABLE_FC1_FULL_K");
     else if (fc1known_ab) setenv("H3_INT8_FC1_KNOWN", "1", 1);
     else if (group_quant128_cache_ab)
@@ -843,6 +849,12 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     static const int nax_pattern[] = {
         0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0
     };
+    static const int quick_pattern[] = {0, 1, 1, 0};
+    const int *pattern = getenv("H3_BENCH_MLP_QUICK") ? quick_pattern :
+        nax_pattern;
+    const size_t pattern_count = getenv("H3_BENCH_MLP_QUICK") ?
+        sizeof(quick_pattern) / sizeof(*quick_pattern) :
+        sizeof(nax_pattern) / sizeof(*nax_pattern);
     double baseline_seconds = 0.0;
     double nax_seconds = 0.0;
     int baseline_count = 0;
@@ -850,9 +862,8 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     double video_rel = 0.0, audio_rel = 0.0;
     double video_abs = 0.0, audio_abs = 0.0;
     int invert = getenv("H3_BENCH_MLP_INVERT") != NULL;
-    for (size_t index = 0;
-        index < sizeof(nax_pattern) / sizeof(*nax_pattern); index++) {
-        int candidate_turn = nax_pattern[index] != invert;
+    for (size_t index = 0; index < pattern_count; index++) {
+        int candidate_turn = pattern[index] != invert;
         if (candidate_turn) {
             if (quant_ab) setenv("H3_INT8_VECTOR_QUANT", "1", 1);
             else if (local_ab)
@@ -862,6 +873,8 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
                 setenv("H3_INT8_GROUP_FC2_LOCAL128", "1", 1);
             }
             else if (fc1local_ab) setenv("H3_INT8_FC1_LOCAL", "1", 1);
+            else if (fc2local256_ab)
+                unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
             else if (fc1full_ab) unsetenv("H3_DISABLE_FC1_FULL_K");
             else if (fc1known_ab) setenv("H3_INT8_FC1_KNOWN", "1", 1);
             else if (group_quant128_cache_ab)
@@ -883,6 +896,8 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
                 setenv("H3_INT8_GROUP_FC2_LOCAL", "1", 1);
             }
             else if (fc1local_ab) unsetenv("H3_INT8_FC1_LOCAL");
+            else if (fc2local256_ab)
+                setenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256", "1", 1);
             else if (fc1full_ab)
                 setenv("H3_DISABLE_FC1_FULL_K", "1", 1);
             else if (fc1known_ab)
@@ -902,7 +917,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
         double elapsed = seconds() - start;
         if (candidate_turn) {
             if ((quant_ab || local_ab || local128_ab || fc1local_ab ||
-                 fc1full_ab ||
+                 fc2local256_ab || fc1full_ab ||
                  fc1known_ab ||
                  group_quant128_cache_ab ||
                  group_quant128_ab) &&
@@ -913,6 +928,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
                 die(quant_ab ? "vec4 int8 quantizer changed output bytes" :
                     local128_ab ? "128x128 grouped FC2 changed output bytes" :
                     fc1local_ab ? "local FC1 changed output bytes" :
+                    fc2local256_ab ? "128x256 grouped FC2 changed output bytes" :
                     fc1full_ab ? "full-K FC1 changed output bytes" :
                     fc1known_ab ? "compile-time-K FC1 changed output bytes" :
                     group_quant128_cache_ab ?
@@ -935,7 +951,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
                 memcmp(audio_velocity, audio_reference,
                        AUDIO_ELEMENTS * sizeof(*audio_reference)))
                 die((quant_ab || local_ab || local128_ab || fc1local_ab ||
-                     fc1full_ab ||
+                     fc2local256_ab || fc1full_ab ||
                      fc1known_ab ||
                      group_quant128_cache_ab ||
                      group_quant128_ab) ?
@@ -951,6 +967,7 @@ static void run_nax_mlp_ab(h3_dit *dit, float *video, float *audio,
     unsetenv("H3_INT8_GROUP_FC2_LOCAL");
     unsetenv("H3_INT8_GROUP_FC2_LOCAL128");
     unsetenv("H3_INT8_FC1_LOCAL");
+    unsetenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256");
     unsetenv("H3_DISABLE_FC1_FULL_K");
     unsetenv("H3_INT8_FC1_KNOWN");
     unsetenv("H3_INT8_GROUP_QUANT_128_CACHE");
@@ -1947,6 +1964,7 @@ int main(int argc, char **argv) {
         getenv("H3_BENCH_INT8_GROUP_LOCAL_AB") ||
         getenv("H3_BENCH_INT8_GROUP_LOCAL128_AB") ||
         getenv("H3_BENCH_INT8_FC1_LOCAL_AB") ||
+        getenv("H3_BENCH_INT8_GROUP_LOCAL256_AB") ||
         getenv("H3_BENCH_INT8_FC1_FULL_K_AB") ||
         getenv("H3_BENCH_INT8_FC1_KNOWN_AB") ||
         getenv("H3_BENCH_INT8_GROUP_QUANT128_CACHE_AB") ||

@@ -540,6 +540,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
                 @"h3_linear_int8_grouped_local_nax_r128x64"];
             [names addObject:
                 @"h3_linear_int8_grouped_local_nax_r128x128"];
+            [names addObject:
+                @"h3_linear_int8_grouped_local_nax_r128x256"];
             /* Sol-Attn block-sparse attention (mmh3 --attention sol). */
             [names addObject:@"h3_sparse_pool_bf16"];
             [names addObject:@"h3_sparse_tail_cast_bf16"];
@@ -5153,6 +5155,8 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         gpu, @"h3_linear_int8_grouped_local_nax_r128x64");
     id<MTLComputePipelineState> fc2_grouped_local128 = h3_gpu_pipeline(
         gpu, @"h3_linear_int8_grouped_local_nax_r128x128");
+    id<MTLComputePipelineState> fc2_grouped_local256 = h3_gpu_pipeline(
+        gpu, @"h3_linear_int8_grouped_local_nax_r128x256");
     if (!fc1 || !fc1_known || !fc1_full || !fc1_local || !fc2 ||
         !fc2_full || !fc2_full_n256 ||
         fc1.maxTotalThreadsPerThreadgroup < 256 ||
@@ -5166,7 +5170,9 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !fc2_grouped_local ||
         fc2_grouped_local.maxTotalThreadsPerThreadgroup < 256 ||
         !fc2_grouped_local128 ||
-        fc2_grouped_local128.maxTotalThreadsPerThreadgroup < 256) {
+        fc2_grouped_local128.maxTotalThreadsPerThreadgroup < 256 ||
+        !fc2_grouped_local256 ||
+        fc2_grouped_local256.maxTotalThreadsPerThreadgroup < 512) {
         h3_gpu_set_error(gpu, @"device cannot dispatch M5 int8 MLP");
         return 0;
     }
@@ -5182,6 +5188,10 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         getenv("H3_INT8_GROUP_FC2_THREADGROUP") == NULL;
     BOOL grouped_fc2_local128 = grouped_fc2 &&
         getenv("H3_INT8_GROUP_FC2_LOCAL128") != NULL;
+    BOOL grouped_fc2_local256 = grouped_fc2 && hidden_dim == 14336u &&
+        !(output_dim % 256) && !grouped_fc2_local128 &&
+        getenv("H3_INT8_GROUP_FC2_THREADGROUP") == NULL &&
+        getenv("H3_DISABLE_INT8_GROUP_FC2_LOCAL256") == NULL;
     BOOL int8_fc1_local = int8_fc1 &&
         getenv("H3_INT8_FC1_LOCAL") != NULL;
     BOOL int8_fc1_known = int8_fc1 && input_dim == 5376 &&
@@ -5247,7 +5257,8 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         linear_args fc2_args = {rows, hidden_dim, output_dim, 0};
         id<MTLComputeCommandEncoder> encoder =
             [gpu.command computeCommandEncoder];
-        [encoder setComputePipelineState:grouped_fc2_local128 ?
+        [encoder setComputePipelineState:grouped_fc2_local256 ?
+            fc2_grouped_local256 : grouped_fc2_local128 ?
             fc2_grouped_local128 : grouped_fc2_local ?
             fc2_grouped_local : grouped_fc2 ? fc2_grouped :
             row_fc2_n256 ? fc2_full_n256 :
@@ -5263,11 +5274,11 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         [encoder dispatchThreadgroups:
             MTLSizeMake((NSUInteger)row_tiles *
                         (output_dim /
-                         (row_fc2_n256 ? 256u :
+                         (row_fc2_n256 || grouped_fc2_local256 ? 256u :
                           grouped_fc2 && !grouped_fc2_local128 ?
                           64u : 128u)), 1, 1)
                  threadsPerThreadgroup:
-                    MTLSizeMake(row_fc2_n256 ? 512u :
+                    MTLSizeMake(row_fc2_n256 || grouped_fc2_local256 ? 512u :
                         grouped_fc2_local ? 256u :
                         grouped_fc2 ? 128u : 256u, 1, 1)];
         [encoder endEncoding];

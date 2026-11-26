@@ -1726,11 +1726,17 @@ On supported M5 Metal 4 TensorOps hardware, the native int8 MLP engine is the
 default. It dynamically quantizes activations, uses per-output-channel weight
 scales, and gives the sensitive FC2 input one scale per 1,024 channels.
 The selected FC2 kernel keeps scaled partial products in private cooperative
-fragments instead of repeatedly spilling a 32 KiB threadgroup tile. A fixed
-50-layer, 19-transition 512x512 render measured 36.30 seconds with BF16 MPS and
-25.80 seconds with int8 on M5 Max. Beginning, middle, and final decoded frames
-retained the same subject, composition, and motion; small edge and fur details
-can differ. The current diagnostic implementation retains both BF16 and int8
+fragments instead of repeatedly spilling a 32 KiB threadgroup tile. For the
+14,336-to-5,376 FC2 shape it uses a 128x256 tile with sixteen SIMD groups; this
+is byte-identical to the 128x64 kernel. In a fixed 1344x768 / 56-frame,
+25-layer forward A/B with a synthetic 76-row text fixture and twelve alternating
+runs it reduced mean forward time from 43.795 to 42.772 seconds (2.34%); a
+50-layer 512x512 / 22-frame A/B measured 4.007 to 3.943 seconds (1.60%). Set
+`H3_DISABLE_INT8_GROUP_FC2_LOCAL256=1` to restore the narrower tile for
+diagnosis. A fixed 50-layer, 19-transition 512x512 render measured 36.30
+seconds with BF16 MPS and 25.80 seconds with int8 on M5 Max. Beginning, middle,
+and final decoded frames retained the same subject, composition, and motion;
+small edge and fur details can differ. The current diagnostic implementation retains both BF16 and int8
 MLP weights only when an A/B diagnostic requests them. Normal int8 loading
 releases each block's BF16 FC1/FC2 buffers after their submitted quantization
 finishes, reducing measured peak tensor storage to 25.9 GiB from the BF16
