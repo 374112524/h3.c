@@ -2852,10 +2852,10 @@ int h3_gpu_sparse_tail_cast_bf16(h3_gpu *opaque,
         TENSOR(tail_value).dtype != H3_GPU_BF16 ||
         !h3_gpu_require_command(gpu)) return 0;
     h3_sparse_args parameters = *args;
-    /* One 256-thread group walks the contiguous summary with a grid-stride
-     * loop; dispatching one group per 256 elements would repeat the whole loop
-     * in every group. */
-    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_tail_cast_bf16", 1,
+    const uint64_t groups = ((uint64_t)summary + 255) / 256;
+    if (groups > UINT32_MAX) return 0;
+    return h3_gpu_dispatch_rows(gpu, @"h3_sparse_tail_cast_bf16",
+                                (uint32_t)groups,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(pooled_key).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(pooled_value).buffer offset:0 atIndex:1];

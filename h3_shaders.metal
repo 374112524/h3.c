@@ -5889,24 +5889,25 @@ kernel void h3_sparse_tail_cast_bf16(
                                 device ushort *tail_key [[buffer(3)]],
                                 device ushort *tail_value [[buffer(4)]],
                                 constant h3_sparse_args &args [[buffer(5)]],
+                                uint group [[threadgroup_position_in_grid]],
                                 uint tid [[thread_position_in_threadgroup]]) {
     const uint total = args.heads * args.tiles * h3_sparse_head;
-    for (uint index = tid; index < total; index += 256) {
-        const uint d = index % h3_sparse_head;
-        const uint row = index / h3_sparse_head;
-        const uint tile = row % args.tiles;
-        const uint head = row / args.tiles;
-        const float length = h3_sparse_tile_length(args.tokens, tile);
-        float k = pooled_key[index];
-        float v = pooled_value[index];
-        if (args.reweight) {
-            k -= key_mean[head * h3_sparse_head + d];
-        } else if (args.key_mass) {
-            v /= length;
-        }
-        tail_key[index] = h3_f32_to_bf16(k);
-        tail_value[index] = h3_f32_to_bf16(v);
+    const uint index = group * 256 + tid;
+    if (index >= total) return;
+    const uint d = index % h3_sparse_head;
+    const uint row = index / h3_sparse_head;
+    const uint tile = row % args.tiles;
+    const uint head = row / args.tiles;
+    const float length = h3_sparse_tile_length(args.tokens, tile);
+    float k = pooled_key[index];
+    float v = pooled_value[index];
+    if (args.reweight) {
+        k -= key_mean[head * h3_sparse_head + d];
+    } else if (args.key_mass) {
+        v /= length;
     }
+    tail_key[index] = h3_f32_to_bf16(k);
+    tail_value[index] = h3_f32_to_bf16(v);
 }
 
 /* Per-(head, tile) log-mass for the entropy tail: log sum_i exp(kbar . k_i /
@@ -6514,16 +6515,21 @@ kernel void h3_reblock_init_f32(device const ushort *key [[buffer(0)]],
      * silently summarised an unrelated token set at every level below the root. */
     const device int *members = idx + (uint64_t)head * args.region;
     const uint step = (uint)max(1u, args.stride);
-    float sum = 0.0f;
-    uint taken = 0;
-    for (int i = 0; i < count; i += (int)step) {
-        const uint token = uint(members[offset + i]);
-        sum += h3_sparse_load(key, h3_sparse_qkv_index(
-            args.start + token, head, tid, args.heads, args.tokens,
-            args.head_major));
-        taken++;
+    if (tid < 32) {
+        const uint dim = tid * 4;
+        float4 sum = float4(0.0f);
+        uint taken = 0;
+        for (int i = 0; i < count; i += (int)step) {
+            const uint token = uint(members[offset + i]);
+            const uint64_t at = h3_sparse_qkv_index(
+                args.start + token, head, dim, args.heads, args.tokens,
+                args.head_major);
+            sum += h3_bf16x4_to_f32(*(const device ushort4 *)(key + at));
+            taken++;
+        }
+        *(device float4 *)(node_mean + row * h3_sparse_head + dim) =
+            sum / float(max(taken, 1u));
     }
-    node_mean[row * h3_sparse_head + tid] = sum / float(max(taken, 1u));
     /* Fuse the first direction pass (formerly h3_reblock_direction_f32) into
      * init: w = L v and bias = mean . w. This removes one dispatch per level
      * and side, which is pure fixed cost on small canvases. */
@@ -6650,8 +6656,9 @@ kernel void h3_reblock_iterate_f32(device const ushort *key [[buffer(0)]],
     const int count = node_count[args.node_base + slot];
     if (count <= 0 || count > int(args.region) || offset < 0 ||
         offset + count > int(args.region)) return;
-    const uint sub = tid / h3_sparse_head;
-    const uint dim = tid % h3_sparse_head;
+    if (tid >= h3_sparse_head) return;
+    const uint sub = tid / 32;
+    const uint dim = (tid % 32) * 4;
     const uint64_t row = (uint64_t)head * args.nodes + slot;
     const device float *mean = node_mean + row * h3_sparse_head;
     device const float *z = projection + (uint64_t)head * args.tokens +
@@ -6668,20 +6675,26 @@ kernel void h3_reblock_iterate_f32(device const ushort *key [[buffer(0)]],
         const uint needed = (uint)count / 512u;
         step = ((needed + base_step - 1u) / base_step) * base_step;
     }
-    float u = 0.0f;
+    float4 u = float4(0.0f);
     for (int i = (int)(sub * step); i < count; i += (int)(4u * step)) {
         const float weight = z[i];
         const uint token = uint(members[offset + i]);
-        const float value = h3_sparse_load(key, h3_sparse_qkv_index(
+        const uint64_t at = h3_sparse_qkv_index(
             args.start + token, head, dim, args.heads, args.tokens,
-            args.head_major));
-        u = fma(weight, value - mean[dim], u);
+            args.head_major);
+        const float4 value = h3_bf16x4_to_f32(
+            *(const device ushort4 *)(key + at));
+        const float4 center = *(device const float4 *)(mean + dim);
+        u = fma(weight, value - center, u);
     }
     threadgroup float tu_all[4][h3_sparse_head];
     threadgroup float tu[h3_sparse_head];
     threadgroup float tv[h3_sparse_head];
     threadgroup float scratch[4];
-    tu_all[sub][dim] = u;
+    tu_all[sub][dim] = u.x;
+    tu_all[sub][dim + 1] = u.y;
+    tu_all[sub][dim + 2] = u.z;
+    tu_all[sub][dim + 3] = u.w;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < h3_sparse_head)
         tu[tid] = tu_all[0][tid] + tu_all[1][tid] + tu_all[2][tid] +
