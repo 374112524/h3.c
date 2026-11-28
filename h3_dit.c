@@ -3932,10 +3932,13 @@ int h3_dit_set_sparse_attention(h3_dit *dit, int enabled, float tau,
         fail(error, error_size, "sparse tau must be in [0.5, 4]");
         return 0;
     }
-    int schedule_steps = h3_dit_schedule_steps(dit->schedule);
-    if (start_step < 0 || start_step > schedule_steps) {
-        fail(error, error_size,
-             "sparse start must be a step index in [0, %d]", schedule_steps);
+    /* start_step is a global step index: run_block compares it against
+     * step + h3_dit_schedule_first_step(), and the caller (h3_valid_params)
+     * already bounds it by the full step count. The sliced schedule seen here
+     * is only the current pass (draft or tail), so checking against its length
+     * wrongly rejects a tail-only sparse window with draft steps. */
+    if (start_step < 0) {
+        fail(error, error_size, "sparse start must not be negative");
         return 0;
     }
     if (min_tokens < 0) {
@@ -4166,15 +4169,34 @@ int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
     const int token_reduction = dit->token_reduction;
     const uint32_t text_rows = have_text ? (uint32_t)text->tokens :
                                            dit->text_rows;
-    h3_gpu_tensor *refined_text = have_text ? NULL : dit->refined_text;
-    dit->refined_text = NULL;
-    free_run_state(dit);
-    if (!have_text) dit->refined_text = refined_text;
+    /* Validate the incoming layout and the packed condition buffers BEFORE
+     * tearing down the live run state. A mismatch used to leave a cached,
+     * half-dismantled transformer behind: the draft pass had already been paid
+     * for, and the next request with the same key repeated the same failure. */
     h3_layout_free(&dit->layout);
     if (!copy_layout(dit, layout, error, error_size)) return 0;
     dit->text_rows = text_rows;
     if (!validate_layout(dit, have_text ? text : NULL, error, error_size))
         return 0;
+    size_t wanted_video = (size_t)dit->video_condition_rows * VIDEO_PATCH;
+    size_t wanted_audio = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+    if (condition_video_elements != wanted_video ||
+        condition_audio_elements != wanted_audio ||
+        (wanted_video && !condition_video_rows) ||
+        (wanted_audio && !condition_audio_rows)) {
+        fail(error, error_size,
+             "canvas condition rows do not match the packed layout "
+             "(have %zu/%zu video/audio float, want %zu/%zu; "
+             "condition rows %u/%u)",
+             condition_video_elements, condition_audio_elements,
+             wanted_video, wanted_audio,
+             dit->video_condition_rows, dit->audio_condition_rows);
+        return 0;
+    }
+    h3_gpu_tensor *refined_text = have_text ? NULL : dit->refined_text;
+    dit->refined_text = NULL;
+    free_run_state(dit);
+    if (!have_text) dit->refined_text = refined_text;
     if (!configure_token_reduction(dit, token_reduction, error, error_size))
         return 0;
     if (have_text) {
@@ -4212,16 +4234,6 @@ int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
             h3_dit_schedule_prune(dit->schedule, dit->block_active,
                                   H3_DIT_BLOCKS);
         }
-    }
-    size_t wanted_video = (size_t)dit->video_condition_rows * VIDEO_PATCH;
-    size_t wanted_audio = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
-    if (condition_video_elements != wanted_video ||
-        condition_audio_elements != wanted_audio ||
-        (wanted_video && !condition_video_rows) ||
-        (wanted_audio && !condition_audio_rows)) {
-        fail(error, error_size,
-             "canvas condition rows do not match the packed layout");
-        return 0;
     }
     int ok = prepare_rope(dit, error, error_size);
     if (ok) ok = prepare_maps(dit, dit->text_tags, dit->text_rows, error,

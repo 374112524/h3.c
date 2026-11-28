@@ -6181,6 +6181,11 @@ kernel void h3_sol_route_f32(device const float *pooled_query [[buffer(0)]],
         }
     }
 
+    /* exact[] is written by all eight SIMD groups above and read only by SIMD 0
+     * below. The tail branch supplies a barrier through h3_sparse_reduce(); when
+     * tail_query is set that branch is skipped, so make the handoff explicit
+     * here (as h3_topk_route_f32 does before its route scan). */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd == 0) {
         device ushort *route = routes + (uint64_t)row * tiles;
         uint count = 0;

@@ -1513,6 +1513,11 @@ is half of the delivery canvas; pass `--draft-width W --draft-height H` (both
 multiples of 32, both strictly smaller than delivery) for a fractional lift.
 With the 2D checkpoint, `--draft-sharpness N` selects tiers 1..6 (default 1,
 softest/most faithful; 6 sharpest); it is ignored by the 3D path.
+Ref2VA image, video and audio references are supported in this single-pass
+route. Their conditioning is encoded once at the source/reference geometry and
+reused when the target video span moves to the delivery canvas; only the target
+latent is enlarged. First/last-frame keyframes remain unsupported with draft
+steps.
 The step estimate becomes the upscaled latent: `x0 = x + sigma * v` at the last
 draft step, enlarged, then re-noised to the next sigma on the full canvas. Give
 `--latent-upscaler PATH` the 2D-conv checkpoint for a fractional lift, or the

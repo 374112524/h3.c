@@ -358,7 +358,9 @@ static void add_reference_image(h3_cli_state *state, char *argument) {
         return;
     }
     size_t index = state->params.reference_count++;
-    state->references[index] = (h3_reference){H3_REFERENCE_IMAGE, path, NULL, 0, 0.0f};
+    /* -1 = use the global ref strength; 0 would explicitly zero the
+     * reference's value rows in DiT self-attention. */
+    state->references[index] = (h3_reference){H3_REFERENCE_IMAGE, path, NULL, 0, -1.0f};
     h3_cache_clear(state->ctx);
     printf("Added reference %zu as <Picture %zu>: %s\n",
            index + 1, images + 1, path);

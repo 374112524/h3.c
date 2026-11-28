@@ -41,7 +41,8 @@ typedef struct {
     const char *audio_path;
     int include_embedded_audio;
     /* Per-reference strength scaling value rows in DiT self-attention.
-     * 0 = engine default (use params->ref_strength for this reference). */
+     * A negative value (-1) = engine default (use params->ref_strength for
+     * this reference); 0..2 are explicit strengths. */
     float weight;
 } h3_reference;
 

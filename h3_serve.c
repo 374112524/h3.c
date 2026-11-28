@@ -347,6 +347,9 @@ static const char *serve_params(const char *body, h3_params *params,
             reference->include_embedded_audio =
                 kinds[kind].embedded_audio;
             reference->audio_path = NULL;
+            /* -1 = use the global ref strength; 0 would explicitly zero the
+             * reference's value rows in DiT self-attention. */
+            reference->weight = -1.0f;
         }
     }
     /* Optional per-reference weights, in the same order as the references

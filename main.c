@@ -301,6 +301,11 @@ static h3_reference *append_reference(h3_reference references[12],
     }
     h3_reference *reference = &references[(*count)++];
     memset(reference, 0, sizeof(*reference));
+    /* A negative weight means "use the global --ref-strength". Leaving this
+     * at the memset zero would be read as an explicit strength of 0 by the
+     * DiT, zeroing every reference's value rows unless --ref-weight was
+     * passed for that reference. */
+    reference->weight = -1.0f;
     return reference;
 }
 
@@ -941,10 +946,15 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 *colon = '\0';
-                char *end = NULL;
-                long n = strtol(optarg, &end, 10);
-                double value = strtod(colon + 1, &end);
-                if (*end || n < 1 || n > 12 ||
+                char *index_end = NULL;
+                long n = strtol(optarg, &index_end, 10);
+                if (*index_end || index_end == optarg || n < 1 || n > 12) {
+                    fprintf(stderr, "h3: --ref-weight wants N=1..12, V=-1 or 0..2\n");
+                    return 2;
+                }
+                char *value_end = NULL;
+                double value = strtod(colon + 1, &value_end);
+                if (*value_end || value_end == colon + 1 ||
                     !isfinite(value) || value < -1.0 || value > 2.0) {
                     fprintf(stderr, "h3: --ref-weight wants N=1..12, V=-1 or 0..2\n");
                     return 2;

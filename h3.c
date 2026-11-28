@@ -293,20 +293,43 @@ failed:
  * both belong to the key: the schedule depends on the resolved flow shift
  * (checkpoint default, LoRA recommendation, or H3_SIGMA_SHIFT) and the sampler
  * decides which activation buffers h3_dit_load allocates. */
-static char *h3_prepared_key(const char *conditioning,
+static char *h3_prepared_key(const char *conditioning, int ref2va,
                              const h3_params *params,
                              int render_width, int render_height,
                              int steps, float sigma_shift,
                              float audio_shift, const char *sampler) {
     h3_key key = {0};
+    /* `conditioning` is passed as a placeholder built before the packed
+     * condition rows exist, so it cannot describe the layout here. Derive the
+     * conditioning shape from params instead: a cached transformer prepared for
+     * an unconditional layout has no visual/audio condition tables and fails
+     * prepare_maps() when a later request carries a keyframe or reference. */
+    int visual_condition = params->reference_count || params->first_frame ||
+                           params->last_frame;
+    int audio_condition = 0;
+    for (size_t index = 0; index < params->reference_count; index++) {
+        const h3_reference *reference = &params->references[index];
+        if (reference->kind == H3_REFERENCE_AUDIO ||
+            reference->kind == H3_REFERENCE_VIDEO_AUDIO ||
+            reference->audio_path ||
+            (reference->include_embedded_audio &&
+             reference->kind == H3_REFERENCE_VIDEO))
+            audio_condition = 1;
+    }
     if (!h3_key_append(
             &key,
-            "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
+            "%s|model=%s|vis-cond=%d|aud-cond=%d|refs=%zu|anchors=%d%d|init=%d"
+            "|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d|shift=%.6g/%.6g"
             "|sampler=%s|draft=%d@%dx%d|sparse=%d:%d:%.3f:%.3f|ref-str=%.6g"
             "|cond-aug=%.6g"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
-            conditioning, render_width, render_height, params->frames,
+            conditioning, ref2va ? "ref2va" : "fl2va",
+            visual_condition, audio_condition,
+            params->reference_count, params->first_frame ? 1 : 0,
+            params->last_frame ? 1 : 0,
+            params->init_latent && *params->init_latent ? 1 : 0,
+            render_width, render_height, params->frames,
             steps, params->dit_layers, params->core_reuse,
             params->token_reduction, params->use_int8_row_fc2,
             params->use_reference_rope,
@@ -1052,11 +1075,10 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
                 "draft steps do not run with keyframes");
             return 0;
         }
-        if (params->reference_count) {
-            h3_set_error(ctx,
-                "draft steps do not run with references");
-            return 0;
-        }
+        /* Ref2VA conditioning is encoded once at the source/reference geometry
+         * and the requested frame count. The draft -> delivery swap changes only
+         * the target video span, so image, video and audio reference rows keep
+         * their shapes and are carried directly by h3_dit_reprepare_layout(). */
         /* Dumping the result is fine; seeding from a dump is the other route. */
         if (params->init_latent && *params->init_latent) {
             h3_set_error(ctx,
@@ -2017,8 +2039,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     snprintf(conditioning_shape, sizeof(conditioning_shape), "cond=%d/%d",
              condition_video_rows ? 1 : 0, condition_audio_rows ? 1 : 0);
     prepared_key = h3_prepared_key(
-        conditioning_shape, params, render_width, render_height, steps,
-        schedule_shift, audio_schedule_shift, sampler);
+        conditioning_shape, ref2va, params, render_width, render_height,
+        steps, schedule_shift, audio_schedule_shift, sampler);
     if (!prepared_key) {
         h3_set_error(ctx, "out of memory constructing prepared-model cache key");
         goto cleanup;
@@ -2819,6 +2841,16 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                 condition_audio_rows, condition_audio_elements,
                 detail, sizeof(detail)));
         if (!reused) {
+            /* reprepare may already have swapped the layout or run state; a
+             * poisoned cache entry would make every later request with this
+             * key fail in the same way. Drop it so the next call reloads. */
+            ctx->dit = NULL;
+            free(ctx->dit_key);
+            ctx->dit_key = NULL;
+            free(ctx->dit_conditioning_key);
+            ctx->dit_conditioning_key = NULL;
+            dit = NULL;
+            dit_is_cached = 0;
             h3_set_error(ctx, "%s", detail);
             goto cleanup;
         }
@@ -2912,10 +2944,15 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         }
     }
     h3_text_embedding_free(&text);
-    free(condition_video_rows);
-    condition_video_rows = NULL;
-    free(condition_audio_rows);
-    condition_audio_rows = NULL;
+    /* Draft steps swap canvas mid-run and reprepare the DiT at the tail, which
+     * re-uploads the same packed conditions. Keep them alive until then;
+     * cleanup() frees them on every path. */
+    if (!have_draft) {
+        free(condition_video_rows);
+        condition_video_rows = NULL;
+        free(condition_audio_rows);
+        condition_audio_rows = NULL;
+    }
     const float sparse_tau = params->sparse_tau > 0.0f ? params->sparse_tau :
                                                        1.3f;
     /* The threshold is a property of the model, but a short test clip needs a
@@ -3099,8 +3136,20 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         h3_gpu_free(upscaler_gpu);
         upscaler_gpu = NULL;
         if (!h3_dit_reprepare_layout(dit, &layout, &tail_sigmas,
-                                     params->draft_steps, NULL, 0, NULL,
-                                     0, NULL, detail, sizeof(detail))) {
+                                     params->draft_steps,
+                                     condition_video_rows,
+                                     condition_video_elements,
+                                     condition_audio_rows,
+                                     condition_audio_elements,
+                                     NULL, detail, sizeof(detail))) {
+            if (dit_is_cached) {
+                ctx->dit = NULL;
+                free(ctx->dit_key);
+                ctx->dit_key = NULL;
+                free(ctx->dit_conditioning_key);
+                ctx->dit_conditioning_key = NULL;
+                dit_is_cached = 0;
+            }
             h3_set_error(ctx, "%s", detail);
             goto cleanup;
         }

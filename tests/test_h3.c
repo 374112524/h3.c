@@ -314,6 +314,33 @@ static void test_layout_ref2va(void) {
     CHECK(close_enough(weighted[0], 12788836714.0, 1e-3));
     CHECK(close_enough(sums[1], 115719.96684277552, 1e-7));
     CHECK(close_enough(sums[2], 122360.11344760543, 1e-7));
+
+    /* A single-pass draft changes only the target video span. Ordered image,
+     * video and audio references keep the same condition-row geometry, which is
+     * what lets h3_dit_reprepare_layout() carry them into the full canvas. */
+    h3_layout_spec draft_spec = spec;
+    draft_spec.latent_h = 14;
+    draft_spec.latent_w = 28;
+    h3_layout draft_layout;
+    CHECK(h3_layout_build(&draft_spec, &draft_layout, error, sizeof(error)));
+    CHECK(draft_layout.img_cond_rows == layout.img_cond_rows);
+    CHECK(draft_layout.audio_cond_rows == layout.audio_cond_rows);
+    CHECK(draft_layout.img_target_rows != layout.img_target_rows);
+    for (size_t i = 0; i < layout.segment_count; i++) {
+        const h3_segment *full = &layout.segments[i];
+        if (full->kind != H3_SEG_REF_IMAGE &&
+            full->kind != H3_SEG_REF_AUDIO) continue;
+        size_t matches = 0;
+        for (size_t j = 0; j < draft_layout.segment_count; j++) {
+            const h3_segment *draft = &draft_layout.segments[j];
+            if (draft->kind == full->kind && draft->ref_index == full->ref_index) {
+                CHECK(draft->stop - draft->start == full->stop - full->start);
+                matches++;
+            }
+        }
+        CHECK(matches == 1);
+    }
+    h3_layout_free(&draft_layout);
     h3_layout_free(&layout);
 }
 
