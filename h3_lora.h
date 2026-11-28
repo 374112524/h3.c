@@ -62,6 +62,31 @@ float h3_lora_alpha(const h3_lora *lora);
 int h3_lora_recommended_steps(const h3_lora *lora);
 float h3_lora_recommended_shift(const h3_lora *lora);
 
+/* Parallel Decoding Distillation head bank. PDD acceleration checkpoints store
+ * one final-layer projection per fine interval of an N-point sigma grid
+ * instead of a single head; each denoising step consumes the sigma-weighted
+ * mean of the intervals in its block. These helpers expose the bank so the DiT
+ * can build one fused head per sampler step. */
+int h3_lora_has_pdd_heads(const h3_lora *lora);
+int h3_lora_pdd_fine_steps(const h3_lora *lora);
+int h3_lora_pdd_video_rows(const h3_lora *lora);
+int h3_lora_pdd_video_columns(const h3_lora *lora);
+int h3_lora_pdd_audio_rows(const h3_lora *lora);
+int h3_lora_pdd_audio_columns(const h3_lora *lora);
+/* Partition `fine_steps` intervals into `steps` blocks. Only block sizes the
+ * bank was trained for are accepted (4 and 8 fine intervals, plus the 6-step
+ * 8,8,4,4,4,4 regrouping). Returns 0 when the request is off the trained
+ * grid; the caller then keeps the released single head. */
+int h3_lora_pdd_partition(int fine_steps, int steps, int *sizes, int *count);
+/* Fuse one block's fine-interval heads into a single projection. The output
+ * arrays are [video_rows * video_columns] / [video_rows] and
+ * [audio_rows * audio_columns] / [audio_rows]. Video and audio use their own
+ * flow shift because the released grids differ (12.0 / 3.0). */
+int h3_lora_pdd_fuse(const h3_lora *lora, const int *sizes, int count,
+                     int block, float video_shift, float audio_shift,
+                     float *video_w, float *video_b,
+                     float *audio_w, float *audio_b);
+
 /* Release the merge temporaries of the previous merges. Call this after the
  * command buffer that used them has been committed and completed. */
 void h3_lora_flush(h3_lora *lora);

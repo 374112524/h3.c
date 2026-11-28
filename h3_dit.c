@@ -39,7 +39,10 @@ enum {
     ROPE_FREQS = 16,
     ROPE_HALF = 48,
     SLOTS = 6,
-    FINAL_SLOTS = 2
+    FINAL_SLOTS = 2,
+    /* PDD fuses the head bank into one projection per denoising block; the
+     * trained checkpoints use 4 or 8, so 16 leaves room for custom grids. */
+    H3_DIT_PDD_MAX_BLOCKS = 16
 };
 
 typedef struct {
@@ -255,6 +258,18 @@ struct h3_dit {
     h3_gpu_tensor *final_video_b;
     h3_gpu_tensor *final_audio_w;
     h3_gpu_tensor *final_audio_b;
+    /* PDD (Parallel Decoding Distillation) head bank: one fused final
+     * projection per denoising block. `pdd_heads` is zero when the loaded LoRA
+     * carries no bank or when the sampler grid is off the trained intervals. */
+    int pdd_heads;
+    int pdd_fine_steps;
+    float pdd_video_shift;
+    float pdd_audio_shift;
+    float pdd_video_bounds[H3_DIT_PDD_MAX_BLOCKS + 1];
+    h3_gpu_tensor *pdd_video_w[H3_DIT_PDD_MAX_BLOCKS];
+    h3_gpu_tensor *pdd_video_b[H3_DIT_PDD_MAX_BLOCKS];
+    h3_gpu_tensor *pdd_audio_w[H3_DIT_PDD_MAX_BLOCKS];
+    h3_gpu_tensor *pdd_audio_b[H3_DIT_PDD_MAX_BLOCKS];
     h3_gpu_tensor *video_input;
     h3_gpu_tensor *audio_input;
     h3_gpu_tensor *video_projected_f32;
@@ -2448,6 +2463,157 @@ typedef struct {
     void *opaque;
 } schedule_progress;
 
+static void pdd_release_heads(h3_dit *dit) {
+    for (int block = 0; block < H3_DIT_PDD_MAX_BLOCKS; block++) {
+        free_tensor(&dit->pdd_video_w[block]);
+        free_tensor(&dit->pdd_video_b[block]);
+        free_tensor(&dit->pdd_audio_w[block]);
+        free_tensor(&dit->pdd_audio_b[block]);
+    }
+    dit->pdd_heads = 0;
+    dit->pdd_fine_steps = 0;
+}
+
+static float pdd_fine_sigma(float shift, int fine_steps, int index) {
+    double base = (double)(fine_steps - index) / (double)fine_steps;
+    return (float)(shift * base / (1.0 + (shift - 1.0) * base));
+}
+
+/* Upload one fused head. The final-head kernels consume BF16 by default, so
+ * mirror the conversion `load_core` applies to the released heads. */
+static h3_gpu_tensor *pdd_upload_head(h3_dit *dit, const float *values,
+                                      size_t elements) {
+    h3_gpu_tensor *f32 = h3_gpu_tensor_from_f32(dit->gpu, values, elements);
+    if (!f32) return NULL;
+    if (!dit->bf16_final) return f32;
+    h3_gpu_tensor *bf16 = h3_gpu_tensor_new_bf16(dit->gpu, elements);
+    if (!bf16) {
+        h3_gpu_tensor_free(f32);
+        return NULL;
+    }
+    if (!h3_gpu_begin(dit->gpu) ||
+        !h3_gpu_cast_f32_to_bf16(dit->gpu, bf16, f32,
+                                 (uint32_t)elements) ||
+        !h3_gpu_submit(dit->gpu)) {
+        h3_gpu_tensor_free(f32);
+        h3_gpu_tensor_free(bf16);
+        return NULL;
+    }
+    h3_gpu_tensor_free(f32);
+    return bf16;
+}
+
+/* Build the fused per-block heads for the sampler grid the DiT was prepared
+ * with. A grid that does not start every block on a trained boundary keeps the
+ * released single head: feeding the bank features it never saw renders noise. */
+static int pdd_prepare_heads(h3_dit *dit, char *error, size_t error_size) {
+    pdd_release_heads(dit);
+    if (!dit->lora || !h3_lora_has_pdd_heads(dit->lora)) return 1;
+    int fine_steps = h3_lora_pdd_fine_steps(dit->lora);
+    int steps = dit->sigmas.steps;
+    int sizes[H3_DIT_PDD_MAX_BLOCKS];
+    int count = 0;
+    if (!h3_lora_pdd_partition(fine_steps, steps, sizes, &count) ||
+        count > H3_DIT_PDD_MAX_BLOCKS) {
+        fprintf(stderr,
+                "h3: PDD head bank ignored: %d sampler steps is off the "
+                "trained %d-interval grid\n", steps, fine_steps);
+        return 1;
+    }
+    if (h3_lora_pdd_video_rows(dit->lora) != VIDEO_PATCH ||
+        h3_lora_pdd_video_columns(dit->lora) != HIDDEN ||
+        h3_lora_pdd_audio_rows(dit->lora) != AUDIO_CHANNELS ||
+        h3_lora_pdd_audio_columns(dit->lora) != HIDDEN) {
+        fprintf(stderr,
+                "h3: PDD head bank ignored: head shape %dx%d / %dx%d does "
+                "not match the final layer\n",
+                h3_lora_pdd_video_rows(dit->lora),
+                h3_lora_pdd_video_columns(dit->lora),
+                h3_lora_pdd_audio_rows(dit->lora),
+                h3_lora_pdd_audio_columns(dit->lora));
+        return 1;
+    }
+    float video_shift = dit->sigmas.video_shift > 0.0f ?
+        dit->sigmas.video_shift : (float)H3_VIDEO_SIGMA_SHIFT;
+    float audio_shift = dit->sigmas.audio_shift > 0.0f ?
+        dit->sigmas.audio_shift : (float)H3_AUDIO_SIGMA_SHIFT;
+    int start = 0;
+    for (int block = 0; block < count; block++) {
+        float bound = pdd_fine_sigma(video_shift, fine_steps, start);
+        dit->pdd_video_bounds[block] = bound;
+        if (fabsf(bound - dit->sigmas.video[block]) > 2e-4f) {
+            fprintf(stderr,
+                    "h3: PDD head bank ignored: sampler sigma %.5f does not "
+                    "start trained block %d at %.5f\n",
+                    dit->sigmas.video[block], block, bound);
+            pdd_release_heads(dit);
+            return 1;
+        }
+        start += sizes[block];
+    }
+    dit->pdd_video_bounds[count] = 0.0f;
+    size_t video_elements = (size_t)VIDEO_PATCH * HIDDEN;
+    size_t audio_elements = (size_t)AUDIO_CHANNELS * HIDDEN;
+    float *video_w = malloc(video_elements * sizeof(*video_w));
+    float *video_b = malloc(VIDEO_PATCH * sizeof(*video_b));
+    float *audio_w = malloc(audio_elements * sizeof(*audio_w));
+    float *audio_b = malloc(AUDIO_CHANNELS * sizeof(*audio_b));
+    int ok = video_w && video_b && audio_w && audio_b;
+    for (int block = 0; ok && block < count; block++) {
+        if (!h3_lora_pdd_fuse(dit->lora, sizes, count, block, video_shift,
+                              audio_shift, video_w, video_b, audio_w,
+                              audio_b)) {
+            fail(error, error_size, "cannot fuse PDD head block %d", block);
+            ok = 0;
+            break;
+        }
+        dit->pdd_video_w[block] = pdd_upload_head(dit, video_w, video_elements);
+        dit->pdd_video_b[block] = pdd_upload_head(dit, video_b, VIDEO_PATCH);
+        dit->pdd_audio_w[block] = pdd_upload_head(dit, audio_w, audio_elements);
+        dit->pdd_audio_b[block] = pdd_upload_head(dit, audio_b, AUDIO_CHANNELS);
+        ok = dit->pdd_video_w[block] && dit->pdd_video_b[block] &&
+             dit->pdd_audio_w[block] && dit->pdd_audio_b[block];
+        if (!ok) {
+            fail(error, error_size, "cannot allocate PDD head block %d: %s",
+                 block, h3_gpu_error(dit->gpu));
+        }
+    }
+    free(video_w);
+    free(video_b);
+    free(audio_w);
+    free(audio_b);
+    if (!ok) {
+        pdd_release_heads(dit);
+        return 0;
+    }
+    dit->pdd_heads = count;
+    dit->pdd_fine_steps = fine_steps;
+    dit->pdd_video_shift = video_shift;
+    dit->pdd_audio_shift = audio_shift;
+    fprintf(stderr,
+            "h3: PDD head bank: %d intervals -> %d blocks, video shift "
+            "%.4g, audio shift %.4g\n",
+            fine_steps, count, (double)video_shift, (double)audio_shift);
+    return 1;
+}
+
+/* Fused head of the block that owns a denoising step. The sampler evaluates
+ * step i at the grid knot that starts block i, so the sigma identifies it even
+ * on a non-uniform regrouping. */
+static int pdd_block_for_step(const h3_dit *dit, int step) {
+    if (!dit->pdd_heads) return -1;
+    int steps = dit->sigmas.steps;
+    if (step < 0) step = 0;
+    if (step >= steps) step = steps - 1;
+    float sigma = dit->sigmas.video[step];
+    for (int block = 0; block < dit->pdd_heads; block++)
+        if (fabsf(sigma - dit->pdd_video_bounds[block]) <= 2e-4f) return block;
+    if (sigma >= dit->pdd_video_bounds[0]) return 0;
+    for (int block = 0; block + 1 < dit->pdd_heads; block++)
+        if (sigma > dit->pdd_video_bounds[block + 1]) return block;
+    return dit->pdd_heads - 1;
+}
+
 static void schedule_report(int completed, int total, void *opaque) {
     schedule_progress *state = opaque;
     report(state->callback, state->opaque, "precompute AdaLN", completed, total);
@@ -2627,6 +2793,7 @@ static h3_dit *load_dit(const char *weight_directory,
     if (ok) ok = prepare_token_reduction_maps(dit, error, error_size);
     h3_gpu_profile_mark(dit->gpu, "row maps");
     if (ok) ok = load_core(dit, progress, progress_opaque, error, error_size);
+    if (ok) ok = pdd_prepare_heads(dit, error, error_size);
     h3_gpu_profile_mark(dit->gpu, "weights and LoRA");
     if (ok) ok = allocate_activations(dit, error, error_size);
     h3_gpu_profile_mark(dit->gpu, "activations");
@@ -3509,6 +3676,20 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
 #define OP(call, label) do {                                                    \
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
+    /* PDD swaps in the fused head of the current denoising block. When the LoRA
+     * carries no bank (or the sampler grid is off the trained intervals) these
+     * stay on the released single head. */
+    const h3_gpu_tensor *final_video_w = dit->final_video_w;
+    const h3_gpu_tensor *final_video_b = dit->final_video_b;
+    const h3_gpu_tensor *final_audio_w = dit->final_audio_w;
+    const h3_gpu_tensor *final_audio_b = dit->final_audio_b;
+    int pdd_block = pdd_block_for_step(dit, step);
+    if (pdd_block >= 0) {
+        final_video_w = dit->pdd_video_w[pdd_block];
+        final_video_b = dit->pdd_video_b[pdd_block];
+        final_audio_w = dit->pdd_audio_w[pdd_block];
+        final_audio_b = dit->pdd_audio_b[pdd_block];
+    }
     if (begin) OP(h3_gpu_begin(dit->gpu), "begin DiT forward");
     size_t video_offset = 0;
     size_t audio_offset = 0;
@@ -3841,14 +4022,14 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             dit->gpu, dit->audio_output_bf16, dit->final_audio_inverse,
             dit->hidden, (size_t)dit->audio_target_start * HIDDEN,
             dit->final_norm, final, dit->final_audio_maps[step],
-            dit->final_audio_w, dit->final_audio_b, dit->audio_rows, HIDDEN,
+            final_audio_w, final_audio_b, dit->audio_rows, HIDDEN,
             AUDIO_CHANNELS, FINAL_SLOTS, 0, 1, 1e-5f),
            "fused final audio AdaLN/head");
         OP(h3_gpu_adaln_linear_bf16(
             dit->gpu, dit->video_output_bf16, dit->final_video_inverse,
             dit->hidden, (size_t)dit->video_target_start * HIDDEN,
             dit->final_norm, final, dit->final_video_maps[step],
-            dit->final_video_w, dit->final_video_b, dit->video_rows, HIDDEN,
+            final_video_w, final_video_b, dit->video_rows, HIDDEN,
             VIDEO_PATCH, FINAL_SLOTS, 0, 1, 1e-5f),
            "fused final video AdaLN/head");
     } else if (getenv("H3_DISABLE_FUSED_FINAL_SLICE")) {
@@ -3880,11 +4061,11 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
     }
     if (dit->bf16_final && !fused_final_head) {
         OP(h3_gpu_linear_bf16(dit->gpu, dit->audio_output_bf16,
-            dit->final_audio_norm, dit->final_audio_w, dit->final_audio_b,
+            dit->final_audio_norm, final_audio_w, final_audio_b,
             dit->audio_rows, HIDDEN, AUDIO_CHANNELS),
            "BF16 final audio head");
         OP(h3_gpu_linear_bf16(dit->gpu, dit->video_output_bf16,
-            dit->final_video_norm, dit->final_video_w, dit->final_video_b,
+            dit->final_video_norm, final_video_w, final_video_b,
             dit->video_rows, HIDDEN, VIDEO_PATCH),
            "BF16 final video head");
     } else if (!dit->bf16_final) {
@@ -3895,10 +4076,10 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             dit->final_video_norm, dit->video_rows * HIDDEN),
            "final video F32 cast");
         OP(h3_gpu_linear_f32(dit->gpu, dit->audio_output,
-            dit->final_audio_f32, dit->final_audio_w, dit->final_audio_b,
+            dit->final_audio_f32, final_audio_w, final_audio_b,
             dit->audio_rows, HIDDEN, AUDIO_CHANNELS), "final audio head");
         OP(h3_gpu_linear_f32(dit->gpu, dit->video_output,
-            dit->final_video_f32, dit->final_video_w, dit->final_video_b,
+            dit->final_video_f32, final_video_w, final_video_b,
             dit->video_rows, HIDDEN, VIDEO_PATCH), "final video head");
         OP(h3_gpu_cast_f32_to_bf16(dit->gpu, dit->audio_output_bf16,
             dit->audio_output, dit->audio_rows * AUDIO_CHANNELS),
@@ -4169,6 +4350,7 @@ int h3_dit_slice_schedule(h3_dit *dit, const h3_sigma_schedule *sigmas,
     dit->sigmas = *sigmas;
     dit->core_forward_count = 0;
     dit->core_residual_ready = 0;
+    if (!pdd_prepare_heads(dit, error, error_size)) return 0;
     return 1;
 }
 
@@ -5275,6 +5457,7 @@ void h3_dit_free(h3_dit *dit) {
     free_tensor(&dit->final_norm);
     free_tensor(&dit->final_video_w); free_tensor(&dit->final_video_b);
     free_tensor(&dit->final_audio_w); free_tensor(&dit->final_audio_b);
+    pdd_release_heads(dit);
     if (dit->lora && getenv("H3_PROFILE") &&
         h3_lora_merge_count(dit->lora)) {
         fprintf(stderr,

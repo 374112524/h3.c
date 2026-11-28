@@ -66,6 +66,18 @@ struct h3_lora {
     size_t tensor_count;
     size_t skipped;
     size_t applied;
+    /* PDD head bank: one final-layer projection per fine sigma interval. The
+     * four arrays stay on the host because the DiT fuses them once per block
+     * and the released files are small (about 88 MiB). */
+    int pdd_fine_steps;
+    int pdd_video_rows;
+    int pdd_video_columns;
+    int pdd_audio_rows;
+    int pdd_audio_columns;
+    float *pdd_video_w;
+    float *pdd_video_b;
+    float *pdd_audio_w;
+    float *pdd_audio_b;
 };
 
 static double h3_lora_now(void) {
@@ -339,6 +351,15 @@ static void replace_last_token(char *token, const char *replacement) {
 }
 
 static void normalize_scope(char *scope) {
+    /* Diffusers names the token refiner stack "refiner_blocks.N"; H3 calls it
+     * "blocks.N" under "token_refiner". Without this rewrite every token
+     * refiner adapter misses its merge scope. */
+    char *refiner = strstr(scope, "refiner_blocks.");
+    if (refiner) {
+        size_t tail = strlen(refiner + 15);
+        memmove(refiner + 7, refiner + 15, tail + 1);
+        memcpy(refiner, "blocks.", 7);
+    }
     char *last = strrchr(scope, '.');
     if (!last) return;
     char *token = last + 1;
@@ -464,6 +485,111 @@ static int lora_metadata_alpha(const h3_st_header *header, float *alpha) {
     return 0;
 }
 
+/* Locate "pdd_config.json" next to a checkpoint. The released PDD files carry
+ * no safetensors metadata, so the grid and shifts live in this sibling JSON. */
+static int pdd_config_path(const char *checkpoint, char *buffer,
+                           size_t capacity) {
+    if (!checkpoint || !buffer || !capacity) return 0;
+    const char *slash = strrchr(checkpoint, '/');
+    size_t directory = slash ? (size_t)(slash - checkpoint + 1) : 0;
+    static const char name[] = "pdd_config.json";
+    if (directory + sizeof(name) > capacity) return 0;
+    memcpy(buffer, checkpoint, directory);
+    memcpy(buffer + directory, name, sizeof(name));
+    return 1;
+}
+
+static const char *pdd_json_value(const char *text, const char *key) {
+    char pattern[64];
+    int written = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    if (written <= 0 || (size_t)written >= sizeof(pattern)) return NULL;
+    const char *found = strstr(text, pattern);
+    if (!found) return NULL;
+    found += (size_t)written;
+    const char *colon = strchr(found, ':');
+    return colon ? colon + 1 : NULL;
+}
+
+static int pdd_json_int(const char *text, const char *key, int *value) {
+    const char *start = pdd_json_value(text, key);
+    if (!start) return 0;
+    char *end = NULL;
+    long parsed = strtol(start, &end, 10);
+    if (end == start || parsed < 1 || parsed > 1000) return 0;
+    *value = (int)parsed;
+    return 1;
+}
+
+static int pdd_json_float(const char *text, const char *key, float *value) {
+    const char *start = pdd_json_value(text, key);
+    if (!start) return 0;
+    char *end = NULL;
+    double parsed = strtod(start, &end);
+    if (end == start || !isfinite(parsed) || parsed <= 0.0) return 0;
+    *value = (float)parsed;
+    return 1;
+}
+
+/* Apply the PDD schedule recommended by the checkpoint's config file. Only
+ * called once a head bank was actually found. */
+static void pdd_read_config(h3_lora *lora, const char *checkpoint) {
+    char path[H3_LORA_NAME_MAX * 2];
+    if (!pdd_config_path(checkpoint, path, sizeof(path))) return;
+    FILE *handle = fopen(path, "rb");
+    if (!handle) return;
+    char text[4096];
+    size_t length = fread(text, 1, sizeof(text) - 1, handle);
+    fclose(handle);
+    text[length] = '\0';
+    int fine = 32;
+    int block = 4;
+    float video_shift = 12.0f;
+    float audio_shift = 3.0f;
+    if (!pdd_json_int(text, "trajectory_steps", &fine))
+        pdd_json_int(text, "pdd_num_steps", &fine);
+    if (!pdd_json_int(text, "L_min", &block))
+        pdd_json_int(text, "pdd_block_size", &block);
+    pdd_json_float(text, "video_shift", &video_shift);
+    pdd_json_float(text, "audio_shift", &audio_shift);
+    if (fine < 2 || fine > 256 || block < 1 || block > fine) return;
+    /* The bank itself is authoritative for the interval count; the config
+     * supplies the block size and shifts. */
+    if (lora->pdd_fine_steps <= 0) lora->pdd_fine_steps = fine;
+    if (lora->pdd_fine_steps % block == 0)
+        lora->recommended_steps = lora->pdd_fine_steps / block;
+    /* The engine's released video shift already matches PDD, but adopting the
+     * checkpoint value keeps the DiT head fusion on the trained grid. */
+    lora->recommended_shift = video_shift;
+    (void)audio_shift;
+}
+
+/* Role of a PDD head-bank tensor by name suffix, or 0 for a LoRA tensor. */
+static int pdd_head_role(const char *name) {
+    if (!name) return 0;
+    size_t length = strlen(name);
+    static const struct {
+        const char *suffix;
+        int role;
+    } roles[] = {
+        {"audio_proj_out.weight", 3},
+        {"audio_proj_out.bias", 4},
+        {"proj_out.weight", 1},
+        {"proj_out.bias", 2}
+    };
+    for (size_t index = 0; index < sizeof(roles) / sizeof(roles[0]); index++) {
+        size_t suffix = strlen(roles[index].suffix);
+        if (length < suffix) continue;
+        const char *tail = name + length - suffix;
+        if (!strcmp(tail, roles[index].suffix)) return roles[index].role;
+    }
+    return 0;
+}
+
+static int lora_has_pdd_bank(const h3_lora *lora) {
+    return lora && lora->pdd_video_w && lora->pdd_video_b &&
+           lora->pdd_audio_w && lora->pdd_audio_b && lora->pdd_fine_steps > 0;
+}
+
 h3_lora *h3_lora_load(const char *path, float scale, char *error,
                        size_t error_size) {
     if (error && error_size) error[0] = '\0';
@@ -512,6 +638,37 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
     for (size_t index = 0; index < header.tensor_count; index++) {
         const h3_st_tensor *tensor = &header.tensors[index];
         lora->tensor_count++;
+        int head_role = pdd_head_role(tensor->name);
+        if (head_role) {
+            int is_weight = head_role == 1 || head_role == 3;
+            float *values = NULL;
+            /* Weights are [intervals, out, in], biases [intervals, out]. */
+            if (tensor->ndim != (is_weight ? 3 : 2) ||
+                !lora_read_matrix(&header, tensor, &values)) {
+                lora->skipped++;
+                continue;
+            }
+            int count = (int)tensor->shape[0];
+            if (lora->pdd_fine_steps == 0) lora->pdd_fine_steps = count;
+            if (head_role == 1) {
+                free(lora->pdd_video_w);
+                lora->pdd_video_w = values;
+                lora->pdd_video_rows = (int)tensor->shape[1];
+                lora->pdd_video_columns = (int)tensor->shape[2];
+            } else if (head_role == 2) {
+                free(lora->pdd_video_b);
+                lora->pdd_video_b = values;
+            } else if (head_role == 3) {
+                free(lora->pdd_audio_w);
+                lora->pdd_audio_w = values;
+                lora->pdd_audio_rows = (int)tensor->shape[1];
+                lora->pdd_audio_columns = (int)tensor->shape[2];
+            } else {
+                free(lora->pdd_audio_b);
+                lora->pdd_audio_b = values;
+            }
+            continue;
+        }
         char module[H3_LORA_PATH_MAX];
         int is_a = 0;
         int split = lora_split_name(tensor->name, module, sizeof(module),
@@ -581,6 +738,15 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
         }
     }
     h3_st_free_header(&header);
+    if (lora_has_pdd_bank(lora)) {
+        pdd_read_config(lora, path);
+    } else {
+        free(lora->pdd_video_w); lora->pdd_video_w = NULL;
+        free(lora->pdd_video_b); lora->pdd_video_b = NULL;
+        free(lora->pdd_audio_w); lora->pdd_audio_w = NULL;
+        free(lora->pdd_audio_b); lora->pdd_audio_b = NULL;
+        lora->pdd_fine_steps = 0;
+    }
     size_t usable = 0;
     uint32_t first_rank = 0;
     for (size_t index = 0; index < lora->adapter_count; index++) {
@@ -639,6 +805,10 @@ void h3_lora_free(h3_lora *lora) {
     }
     free(lora->adapters);
     free(lora->pending);
+    free(lora->pdd_video_w);
+    free(lora->pdd_video_b);
+    free(lora->pdd_audio_w);
+    free(lora->pdd_audio_b);
     free(lora->path);
     free(lora);
 }
@@ -706,6 +876,149 @@ int h3_lora_recommended_steps(const h3_lora *lora) {
 
 float h3_lora_recommended_shift(const h3_lora *lora) {
     return lora ? lora->recommended_shift : 0.0f;
+}
+
+int h3_lora_has_pdd_heads(const h3_lora *lora) {
+    return lora_has_pdd_bank(lora);
+}
+
+int h3_lora_pdd_fine_steps(const h3_lora *lora) {
+    return lora ? lora->pdd_fine_steps : 0;
+}
+
+int h3_lora_pdd_video_rows(const h3_lora *lora) {
+    return lora ? lora->pdd_video_rows : 0;
+}
+
+int h3_lora_pdd_video_columns(const h3_lora *lora) {
+    return lora ? lora->pdd_video_columns : 0;
+}
+
+int h3_lora_pdd_audio_rows(const h3_lora *lora) {
+    return lora ? lora->pdd_audio_rows : 0;
+}
+
+int h3_lora_pdd_audio_columns(const h3_lora *lora) {
+    return lora ? lora->pdd_audio_columns : 0;
+}
+
+int h3_lora_pdd_partition(int fine_steps, int steps, int *sizes, int *count) {
+    if (!sizes || !count || fine_steps < 2 || steps < 1 || steps > 16)
+        return 0;
+    *count = 0;
+    if (fine_steps % steps == 0) {
+        int size = fine_steps / steps;
+        /* Only the trained block sizes are legal: the default 4 (8 steps on a
+         * 32-interval grid) and the officially sanctioned 4-step regrouping
+         * into 8-interval blocks. */
+        if (size != 4 && size != 8) return 0;
+        for (int index = 0; index < steps; index++) sizes[index] = size;
+        *count = steps;
+        return 1;
+    }
+    if (fine_steps == 32 && steps == 6) {
+        static const int regroup[6] = {8, 8, 4, 4, 4, 4};
+        for (int index = 0; index < 6; index++) sizes[index] = regroup[index];
+        *count = 6;
+        return 1;
+    }
+    return 0;
+}
+
+/* Shifted sigma of one fine knot. `index == fine_steps` is the clean end. */
+static double pdd_fine_sigma(double shift, int fine_steps, int index) {
+    double base = (double)(fine_steps - index) / (double)fine_steps;
+    return shift * base / (1.0 + (shift - 1.0) * base);
+}
+
+int h3_lora_pdd_fuse(const h3_lora *lora, const int *sizes, int count,
+                     int block, float video_shift, float audio_shift,
+                     float *video_w, float *video_b,
+                     float *audio_w, float *audio_b) {
+    if (!lora_has_pdd_bank(lora) || !sizes || block < 0 || block >= count ||
+        !video_w || !video_b || !audio_w || !audio_b) return 0;
+    int start = 0;
+    for (int index = 0; index < block; index++) start += sizes[index];
+    int span = sizes[block];
+    if (start < 0 || span < 1 || start + span > lora->pdd_fine_steps) return 0;
+    if (!(video_shift > 0.0f)) video_shift = 12.0f;
+    if (!(audio_shift > 0.0f)) audio_shift = 3.0f;
+    double weights[64];
+    double video_sum = 0.0;
+    double audio_sum = 0.0;
+    for (int index = 0; index < span; index++) {
+        int knot = start + index;
+        double video_delta = pdd_fine_sigma(video_shift, lora->pdd_fine_steps,
+                                            knot) -
+                             pdd_fine_sigma(video_shift, lora->pdd_fine_steps,
+                                            knot + 1);
+        double audio_delta = pdd_fine_sigma(audio_shift, lora->pdd_fine_steps,
+                                            knot) -
+                             pdd_fine_sigma(audio_shift, lora->pdd_fine_steps,
+                                            knot + 1);
+        weights[index] = video_delta;
+        video_sum += video_delta;
+        audio_sum += audio_delta;
+    }
+    if (video_sum <= 0.0 || audio_sum <= 0.0) return 0;
+    size_t video_elements = (size_t)lora->pdd_video_rows *
+                            (size_t)lora->pdd_video_columns;
+    size_t audio_elements = (size_t)lora->pdd_audio_rows *
+                            (size_t)lora->pdd_audio_columns;
+    double *accumulator = calloc(video_elements > audio_elements ?
+                                 video_elements : audio_elements,
+                                 sizeof(*accumulator));
+    if (!accumulator) return 0;
+    /* Video head. Audio uses its own grid, so recompute the weights below. */
+    for (int index = 0; index < span; index++) {
+        double scale = weights[index] / video_sum;
+        const float *source = lora->pdd_video_w +
+            (size_t)(start + index) * video_elements;
+        for (size_t element = 0; element < video_elements; element++)
+            accumulator[element] += scale * (double)source[element];
+    }
+    for (size_t element = 0; element < video_elements; element++)
+        video_w[element] = (float)accumulator[element];
+    memset(accumulator, 0, video_elements * sizeof(*accumulator));
+    for (int index = 0; index < span; index++) {
+        const float *source = lora->pdd_video_b +
+            (size_t)(start + index) * (size_t)lora->pdd_video_rows;
+        for (int row = 0; row < lora->pdd_video_rows; row++)
+            accumulator[row] += (float)weights[index] / video_sum * source[row];
+    }
+    for (int row = 0; row < lora->pdd_video_rows; row++)
+        video_b[row] = (float)accumulator[row];
+    /* Audio head: its grid is shifted differently (3.0 in the release). */
+    memset(accumulator, 0, audio_elements * sizeof(*accumulator));
+    for (int index = 0; index < span; index++) {
+        int knot = start + index;
+        double delta = pdd_fine_sigma(audio_shift, lora->pdd_fine_steps, knot) -
+                       pdd_fine_sigma(audio_shift, lora->pdd_fine_steps,
+                                      knot + 1);
+        double scale = delta / audio_sum;
+        const float *source = lora->pdd_audio_w +
+            (size_t)knot * audio_elements;
+        for (size_t element = 0; element < audio_elements; element++)
+            accumulator[element] += scale * (double)source[element];
+    }
+    for (size_t element = 0; element < audio_elements; element++)
+        audio_w[element] = (float)accumulator[element];
+    memset(accumulator, 0, audio_elements * sizeof(*accumulator));
+    for (int index = 0; index < span; index++) {
+        int knot = start + index;
+        double delta = pdd_fine_sigma(audio_shift, lora->pdd_fine_steps, knot) -
+                       pdd_fine_sigma(audio_shift, lora->pdd_fine_steps,
+                                      knot + 1);
+        double scale = delta / audio_sum;
+        const float *source = lora->pdd_audio_b +
+            (size_t)knot * (size_t)lora->pdd_audio_rows;
+        for (int row = 0; row < lora->pdd_audio_rows; row++)
+            accumulator[row] += scale * (double)source[row];
+    }
+    for (int row = 0; row < lora->pdd_audio_rows; row++)
+        audio_b[row] = (float)accumulator[row];
+    free(accumulator);
+    return 1;
 }
 
 void h3_lora_release_host(h3_lora *lora) {
