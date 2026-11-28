@@ -359,6 +359,18 @@ static char *h3_prepared_key(const char *conditioning, int ref2va,
         free(key.text);
         return NULL;
     }
+    if (params->adaln_lora_path &&
+        (!h3_key_file(&key, "adaln-lora", params->adaln_lora_path) ||
+         !h3_key_append(&key, "|adaln-lora-scale=%.6g",
+                        params->adaln_lora_scale))) {
+        free(key.text);
+        return NULL;
+    }
+    if (params->adaln_curve_path &&
+        !h3_key_file(&key, "adaln-curve", params->adaln_curve_path)) {
+        free(key.text);
+        return NULL;
+    }
     if (!h3_structure_key(&key)) {
         free(key.text);
         return NULL;
@@ -1180,8 +1192,21 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "the LoRA checkpoint path is empty");
         return 0;
     }
+    if (params->adaln_lora_path && !*params->adaln_lora_path) {
+        h3_set_error(ctx, "the AdaLN LoRA checkpoint path is empty");
+        return 0;
+    }
+    if (params->adaln_curve_path && !*params->adaln_curve_path) {
+        h3_set_error(ctx, "the AdaLN curve model path is empty");
+        return 0;
+    }
     if (!(params->lora_scale > 0.0f) || params->lora_scale > 8.0f) {
         h3_set_error(ctx, "the LoRA scale must be greater than zero and at "
+                         "most 8");
+        return 0;
+    }
+    if (!(params->adaln_lora_scale > 0.0f) || params->adaln_lora_scale > 8.0f) {
+        h3_set_error(ctx, "the AdaLN LoRA scale must be greater than zero and at "
                          "most 8");
         return 0;
     }
@@ -1851,6 +1876,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     h3_generation_progress progress = {ctx, params, 0};
     double stage_clock = h3_stage_now();
     h3_lora *lora = NULL;
+    h3_lora *adaln_lora = NULL;
     int steps = params->steps;
     float lora_shift = params->lora_shift;
     if (params->lora_path) {
@@ -1889,6 +1915,22 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             return NULL;
         }
     }
+    if (params->adaln_lora_path) {
+        adaln_lora = h3_lora_load(params->adaln_lora_path,
+                                  params->adaln_lora_scale, ctx->error,
+                                  sizeof(ctx->error));
+        if (!adaln_lora) {
+            h3_lora_free(lora);
+            h3_set_error(ctx, "%s", ctx->error);
+            return NULL;
+        }
+        fprintf(stderr,
+                "h3: AdaLN LoRA %s: %zu adapters, alpha %.4g, scale %.4g, "
+                "%zu tensors skipped\n",
+                params->adaln_lora_path, h3_lora_adapter_count(adaln_lora),
+                h3_lora_alpha(adaln_lora), h3_lora_scale(adaln_lora),
+                h3_lora_skipped_count(adaln_lora));
+    }
     /* Resolve the flow shifts and the sampler before the prepared key so a
      * cached DiT can never be reused with a different schedule or sampler. */
     float schedule_shift = lora_shift;
@@ -1925,6 +1967,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                                      sizeof(knot_grid) /
                                          sizeof(knot_grid[0]))) {
             h3_lora_free(lora);
+            h3_lora_free(adaln_lora);
             h3_set_error(ctx,
                          "H3_SIGMA_KNOTS must be %d strictly descending "
                          "timesteps from 1000 down to 0, got: %s",
@@ -1942,6 +1985,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         if (knot_grid[0] != 1000.0f && !params->init_latent &&
             !getenv("H3_KNOT_ALLOW_PARTIAL")) {
             h3_lora_free(lora);
+            h3_lora_free(adaln_lora);
             h3_set_error(ctx, "a knot grid starting below 1000 needs "
                          "--init-latent to re-noise (or H3_KNOT_ALLOW_PARTIAL "
                          "for distilled few-step adapters), got: %s", knots_env);
@@ -1949,6 +1993,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
         }
         if (knot_grid[steps] != 0.0f && !params->dump_latent) {
             h3_lora_free(lora);
+            h3_lora_free(adaln_lora);
             h3_set_error(ctx, "a knot grid stopping above zero is a partial "
                          "pass and needs --dump-latent to hand the sample on");
             return NULL;
@@ -2858,10 +2903,12 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     } else if (conditioned) {
         h3_lora *owned = lora;
         lora = NULL;
+        h3_lora *adaln_owned = adaln_lora;
+        adaln_lora = NULL;
         dit = h3_dit_load_conditioned(
             dit_path, "h3_shaders.metal", &text,
             have_draft ? &draft_layout : &layout,
-            &sigmas, owned,
+            &sigmas, owned, adaln_owned, params->adaln_curve_path,
             (unsigned)params->dit_layers, (unsigned)params->core_reuse,
             params->token_reduction,
             params->ssd_streaming,
@@ -2883,10 +2930,12 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     } else {
         h3_lora *owned = lora;
         lora = NULL;
+        h3_lora *adaln_owned = adaln_lora;
+        adaln_lora = NULL;
         dit = h3_dit_load_t2va(
             dit_path, "h3_shaders.metal", &text,
             have_draft ? &draft_layout : &layout,
-            &sigmas, owned,
+            &sigmas, owned, adaln_owned, params->adaln_curve_path,
             (unsigned)params->dit_layers, (unsigned)params->core_reuse,
             params->token_reduction,
             params->ssd_streaming,
@@ -3407,6 +3456,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
 
 cleanup:
     h3_lora_free(lora);
+    h3_lora_free(adaln_lora);
     free(conditioning_key);
     free(prepared_key);
     free(decoder_key);

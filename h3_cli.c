@@ -30,6 +30,8 @@ typedef struct {
     char *first_frame;
     char *last_frame;
     char *lora;
+    char *adaln_lora;
+    char *adaln_curve_model;
     char output_dir[H3_CLI_PATH];
     char last_output[H3_CLI_PATH];
     char *last_prompt;
@@ -154,6 +156,9 @@ static void print_help(void) {
     puts("  !seed [N|random]         Set or show the seed");
     puts("  !lora [PATH|clear]       Set, show, or clear the style LoRA");
     puts("  !lora-scale [N]          Set or show the LoRA strength");
+    puts("  !adaln-lora [PATH|clear]  Set, show, or clear the AdaLN LoRA");
+    puts("  !adaln-lora-scale [N]     Set or show the AdaLN LoRA strength");
+    puts("  !adaln-curve-model [PATH|clear]  Set or show the pruned AdaLN source");
     puts("  !lora-steps [N]          Set or show the LoRA step count");
     puts("  !lora-shift [N]          Set or show the LoRA flow shift");
     puts("  !size [WxH]              Set or show output size");
@@ -222,6 +227,11 @@ static void print_status(const h3_cli_state *state) {
     printf("LoRA: %s (scale %.4g, steps %d, shift %.4g)\n",
            state->lora ? state->lora : "none", state->params.lora_scale,
            state->params.lora_steps, state->params.lora_shift);
+    printf("AdaLN LoRA: %s (scale %.4g)\n",
+           state->adaln_lora ? state->adaln_lora : "none",
+           state->params.adaln_lora_scale);
+    printf("AdaLN curve model: %s\n",
+           state->adaln_curve_model ? state->adaln_curve_model : "none");
     printf("Last: %s\n", state->last_frame ? state->last_frame : "none");
     printf("References: %zu%s (strength %.4g, cond-aug %.4g)\n",
            state->params.reference_count,
@@ -579,6 +589,73 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
                 printf("LoRA scale: %.4g\n", state->params.lora_scale);
             }
         }
+    } else if (!strcasecmp(command, "adaln-lora")) {
+        argument = skip_spaces(argument);
+        if (!*argument) {
+            printf("AdaLN LoRA: %s (scale %.4g)\n",
+                   state->adaln_lora ? state->adaln_lora : "none",
+                   state->params.adaln_lora_scale);
+        } else if (!strcasecmp(argument, "clear")) {
+            free(state->adaln_lora);
+            state->adaln_lora = NULL;
+            state->params.adaln_lora_path = NULL;
+            h3_cache_clear(state->ctx);
+            puts("AdaLN LoRA: none");
+        } else {
+            char *copy = strdup(argument);
+            if (!copy) {
+                fprintf(stderr, "h3: out of memory copying the AdaLN LoRA path\n");
+            } else {
+                free(state->adaln_lora);
+                state->adaln_lora = copy;
+                state->params.adaln_lora_path = state->adaln_lora;
+                h3_cache_clear(state->ctx);
+                printf("AdaLN LoRA: %s\n", state->adaln_lora);
+            }
+        }
+    } else if (!strcasecmp(command, "adaln-lora-scale")) {
+        argument = skip_spaces(argument);
+        if (!*argument) {
+            printf("AdaLN LoRA scale: %.4g\n",
+                   state->params.adaln_lora_scale);
+        } else {
+            char *end = NULL;
+            errno = 0;
+            double value = strtod(argument, &end);
+            while (end && isspace((unsigned char)*end)) end++;
+            if (errno || !end || end == argument || *end ||
+                !isfinite(value) || value <= 0.0 || value > 8.0) {
+                fprintf(stderr, "h3: invalid AdaLN LoRA scale\n");
+            } else {
+                state->params.adaln_lora_scale = (float)value;
+                h3_cache_clear(state->ctx);
+                printf("AdaLN LoRA scale: %.4g\n",
+                       state->params.adaln_lora_scale);
+            }
+        }
+    } else if (!strcasecmp(command, "adaln-curve-model")) {
+        argument = skip_spaces(argument);
+        if (!*argument) {
+            printf("AdaLN curve model: %s\n",
+                   state->adaln_curve_model ? state->adaln_curve_model : "none");
+        } else if (!strcasecmp(argument, "clear")) {
+            free(state->adaln_curve_model);
+            state->adaln_curve_model = NULL;
+            state->params.adaln_curve_path = NULL;
+            h3_cache_clear(state->ctx);
+            puts("AdaLN curve model: none");
+        } else {
+            char *copy = strdup(argument);
+            if (!copy) {
+                fprintf(stderr, "h3: out of memory copying the AdaLN curve model path\n");
+            } else {
+                free(state->adaln_curve_model);
+                state->adaln_curve_model = copy;
+                state->params.adaln_curve_path = state->adaln_curve_model;
+                h3_cache_clear(state->ctx);
+                printf("AdaLN curve model: %s\n", state->adaln_curve_model);
+            }
+        }
     } else if (!strcasecmp(command, "lora-steps")) {
         argument = skip_spaces(argument);
         if (!*argument) {
@@ -882,15 +959,25 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
     if (initial->last_frame) state.last_frame = strdup(initial->last_frame);
     if (initial->lora_path) state.lora = strdup(initial->lora_path);
     state.params.lora_path = state.lora;
+    if (initial->adaln_lora_path)
+        state.adaln_lora = strdup(initial->adaln_lora_path);
+    state.params.adaln_lora_path = state.adaln_lora;
+    if (initial->adaln_curve_path)
+        state.adaln_curve_model = strdup(initial->adaln_curve_path);
+    state.params.adaln_curve_path = state.adaln_curve_model;
     if ((initial->first_frame && !state.first_frame) ||
         (initial->last_frame && !state.last_frame) ||
         (initial->lora_path && !state.lora) ||
+        (initial->adaln_lora_path && !state.adaln_lora) ||
+        (initial->adaln_curve_path && !state.adaln_curve_model) ||
         initial_reference_count > 12 ||
         (initial_reference_count && !initial_references)) {
         fprintf(stderr, "h3: cannot copy initial interactive inputs\n");
         free(state.first_frame);
         free(state.last_frame);
         free(state.lora);
+        free(state.adaln_lora);
+        free(state.adaln_curve_model);
         return 1;
     }
     for (size_t index = 0; index < initial_reference_count; index++) {
@@ -901,6 +988,9 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
             clear_references(&state);
             free(state.first_frame);
             free(state.last_frame);
+            free(state.lora);
+            free(state.adaln_lora);
+            free(state.adaln_curve_model);
             return 1;
         }
         state.params.reference_count++;
@@ -911,6 +1001,9 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
                 strerror(errno));
         free(state.first_frame);
         free(state.last_frame);
+        free(state.lora);
+        free(state.adaln_lora);
+        free(state.adaln_curve_model);
         clear_references(&state);
         return 1;
     }
@@ -959,6 +1052,8 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
     free(state.first_frame);
     free(state.last_frame);
     free(state.lora);
+    free(state.adaln_lora);
+    free(state.adaln_curve_model);
     free(state.last_prompt);
     clear_references(&state);
     puts("Goodbye.");

@@ -275,6 +275,8 @@ static const char *serve_params(const char *body, h3_params *params,
         params->sparse_reblock = flag ? 1 : 0;
     if (json_get_number(body, "lora-scale", &number))
         params->lora_scale = (float)number;
+    if (json_get_number(body, "adaln-lora-scale", &number))
+        params->adaln_lora_scale = (float)number;
     if (json_get_number(body, "ref-strength", &number))
         params->ref_strength = (float)number;
     if (json_get_number(body, "cond-aug", &number))
@@ -307,6 +309,10 @@ static const char *serve_params(const char *body, h3_params *params,
     }
     if (json_get_string(body, "lora", text, sizeof(text)))
         params->lora_path = strdup(text);
+    if (json_get_string(body, "adaln-lora", text, sizeof(text)))
+        params->adaln_lora_path = strdup(text);
+    if (json_get_string(body, "adaln-curve-model", text, sizeof(text)))
+        params->adaln_curve_path = strdup(text);
     if (json_get_string(body, "latent-upscaler", text, sizeof(text)))
         params->latent_upscaler_path = strdup(text);
     if (json_get_string(body, "first-frame", text, sizeof(text)))

@@ -502,11 +502,64 @@ static void test_diffusers_names(void) {
     remove(path);
 }
 
+static void test_curve_adapter(void) {
+    const char *path = "/tmp/h3_test_lora_curve.safetensors";
+    enum { CURVE_COLUMNS = 8 };
+    static char names[2][160] = {
+        "transformer.transformer_blocks.0.adaln_proj.linear.curve_A.weight",
+        "transformer.transformer_blocks.0.adaln_proj.linear.curve_B.weight"
+    };
+    float a[RANK * CURVE_COLUMNS];
+    float b[ROWS * RANK];
+    float weight[ROWS * CURVE_COLUMNS];
+    for (size_t index = 0; index < RANK * CURVE_COLUMNS; index++)
+        a[index] = (float)((int)(index % 7) - 3) * 0.25f;
+    for (size_t index = 0; index < ROWS * RANK; index++)
+        b[index] = (float)((int)(index % 5) - 2) * 0.5f;
+    for (size_t index = 0; index < ROWS * CURVE_COLUMNS; index++)
+        weight[index] = (float)((int)(index % 11) - 5) * 0.125f;
+    lora_fixture_tensor tensors[2] = {
+        {names[0], RANK, CURVE_COLUMNS, a},
+        {names[1], ROWS, RANK, b}
+    };
+    write_lora_multi(path, tensors, 2, 4.0f);
+
+    char error[512];
+    h3_lora *lora = h3_lora_load(path, 1.0f, error, sizeof(error));
+    if (!lora) fail(error);
+    require(h3_lora_adapter_count(lora) == 1,
+            "the curve LoRA checkpoint has an unexpected adapter count");
+    require(h3_lora_has_scope(lora, "blocks.0"),
+            "the official curve scope did not normalize to blocks.0");
+    require(h3_lora_has_module(lora, H3_LORA_MODULE_ADALN),
+            "the curve adapter was not classified as AdaLN");
+    if (!h3_lora_merge_adaln_f32(lora, weight, "blocks.0", ROWS,
+                                 CURVE_COLUMNS, error, sizeof(error)))
+        fail(error);
+    require(h3_lora_applied_count(lora) == 1,
+            "the curve adapter was not merged");
+    for (uint32_t row = 0; row < ROWS; row++) {
+        for (uint32_t column = 0; column < CURVE_COLUMNS; column++) {
+            float sum = 0.0f;
+            for (uint32_t index = 0; index < RANK; index++)
+                sum += b[row * RANK + index] * a[index * CURVE_COLUMNS + column];
+            float initial = (float)((int)((row * CURVE_COLUMNS + column) % 11) - 5) *
+                            0.125f;
+            check_close(row * CURVE_COLUMNS + column,
+                        weight[row * CURVE_COLUMNS + column],
+                        initial + 4.0f / (float)RANK * sum);
+        }
+    }
+    h3_lora_free(lora);
+    remove(path);
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
     if (!gpu) fail(error);
     test_diffusers_names();
+    test_curve_adapter();
     test_fused_adapter(gpu);
     test_split_adapter(gpu);
     test_refiner_capacity(gpu);

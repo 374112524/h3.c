@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
     if (!h3_schedule_build(20, &sigmas)) die("cannot build 20-step schedule");
     h3_dit_schedule *schedule = h3_dit_schedule_precompute(
         weights, gpu, &sigmas, 1, 0, 0.999f,
-        progress, NULL, error, sizeof(error));
+        NULL, NULL, NULL, progress, NULL, error, sizeof(error));
     if (!schedule) die(error);
     if (h3_dit_schedule_steps(schedule) != 20 ||
         h3_dit_schedule_time_rows(schedule) != 40 ||

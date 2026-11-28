@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 enum {
     TIME_INPUT = 256,
@@ -83,10 +84,35 @@ static void free_tensor(h3_gpu_tensor **tensor) {
     *tensor = NULL;
 }
 
+int h3_adaln_curve_interpolate(const float *times, size_t count,
+                               const float *table, uint32_t table_rows,
+                               uint32_t dimensions, float *output) {
+    if (!times || !table || !output || table_rows < 2 || !dimensions ||
+        count > SIZE_MAX / dimensions) return 0;
+    for (size_t row = 0; row < count; row++) {
+        float time = times[row];
+        if (!isfinite(time)) return 0;
+        float position = (time < 0.0f ? 0.0f : time > 1.0f ? 1.0f : time) *
+                         (float)(table_rows - 1);
+        float lower = floorf(position);
+        uint32_t index = (uint32_t)lower;
+        if (index > table_rows - 2) index = table_rows - 2;
+        float fraction = position - (float)index;
+        const float *left = table + (size_t)index * dimensions;
+        const float *right = left + dimensions;
+        float *destination = output + row * dimensions;
+        for (uint32_t dimension = 0; dimension < dimensions; dimension++)
+            destination[dimension] = left[dimension] +
+                (right[dimension] - left[dimension]) * fraction;
+    }
+    return 1;
+}
+
 static int prepare_rows(h3_dit_schedule *schedule,
                         const h3_sigma_schedule *sigmas,
                         int visual_condition, int audio_condition,
-                        float cond_aug,
+                        float cond_aug, const float *curve_table,
+                        uint32_t curve_rows, uint32_t curve_dimensions,
                         float **features_out, char *error,
                         size_t error_size) {
     schedule->steps = sigmas->steps;
@@ -143,8 +169,14 @@ static int prepare_rows(h3_dit_schedule *schedule,
         fail(error, error_size, "invalid number of timestep rows");
         return 0;
     }
+    uint32_t feature_dimensions = curve_table ? curve_dimensions : TIME_INPUT;
+    if (!feature_dimensions || count > SIZE_MAX / feature_dimensions) {
+        fail(error, error_size, "invalid AdaLN feature dimensions");
+        return 0;
+    }
     float *times = calloc(count, sizeof(*times));
-    float *features = malloc((size_t)count * TIME_INPUT * sizeof(*features));
+    float *features = malloc((size_t)count * feature_dimensions *
+                             sizeof(*features));
     if (!times || !features) {
         free(times);
         free(features);
@@ -157,14 +189,24 @@ static int prepare_rows(h3_dit_schedule *schedule,
     }
     if (visual_condition) times[visual_condition_row] = cond_aug;
     if (audio_condition) times[audio_condition_row] = 1.0f;
-    for (uint32_t row = 0; row < count; row++) {
-        for (uint32_t index = 0; index < TIME_INPUT / 2; index++) {
-            float frequency = expf(-logf(10000.0f) *
-                                   (float)index / (float)(TIME_INPUT / 2));
-            float angle = times[row] * frequency;
-            features[(size_t)row * TIME_INPUT + index] = cosf(angle);
-            features[(size_t)row * TIME_INPUT + TIME_INPUT / 2 + index] =
-                sinf(angle);
+    if (curve_table) {
+        if (!h3_adaln_curve_interpolate(times, count, curve_table, curve_rows,
+                                        curve_dimensions, features)) {
+            free(times);
+            free(features);
+            fail(error, error_size, "cannot interpolate the AdaLN curve table");
+            return 0;
+        }
+    } else {
+        for (uint32_t row = 0; row < count; row++) {
+            for (uint32_t index = 0; index < TIME_INPUT / 2; index++) {
+                float frequency = expf(-logf(10000.0f) *
+                                       (float)index / (float)(TIME_INPUT / 2));
+                float angle = times[row] * frequency;
+                features[(size_t)row * TIME_INPUT + index] = cosf(angle);
+                features[(size_t)row * TIME_INPUT + TIME_INPUT / 2 + index] =
+                    sinf(angle);
+            }
         }
     }
     free(times);
@@ -254,7 +296,7 @@ cleanup:
  * the result. */
 enum {
     ADALN_CACHE_MAGIC = 0x4e4c4441u, /* "ADLN" */
-    ADALN_CACHE_VERSION = 1u
+    ADALN_CACHE_VERSION = 2u
 };
 
 typedef struct {
@@ -262,6 +304,7 @@ typedef struct {
     uint32_t version;
     uint32_t blocks;
     uint32_t time_rows;
+    uint32_t time_dimensions;
     uint32_t block_output;
     uint32_t final_output;
 } adaln_cache_header;
@@ -282,7 +325,8 @@ static int adaln_cache_read_table(FILE *file, h3_gpu *gpu, size_t elements,
     return 1;
 }
 
-static int adaln_cache_restore(h3_dit_schedule *schedule, const char *path) {
+static int adaln_cache_restore(h3_dit_schedule *schedule, const char *path,
+                               uint32_t time_dimensions) {
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
     adaln_cache_header header;
@@ -291,6 +335,7 @@ static int adaln_cache_restore(h3_dit_schedule *schedule, const char *path) {
         header.version == ADALN_CACHE_VERSION &&
         header.blocks == H3_DIT_BLOCKS &&
         header.time_rows == schedule->time_rows &&
+        header.time_dimensions == time_dimensions &&
         header.block_output == BLOCK_OUTPUT &&
         header.final_output == FINAL_OUTPUT;
     size_t block_elements = (size_t)schedule->time_rows * BLOCK_OUTPUT;
@@ -323,14 +368,15 @@ static void adaln_cache_write_table(FILE *file, const h3_gpu_tensor *table,
     free(host);
 }
 
-static void adaln_cache_save(const h3_dit_schedule *schedule, const char *path) {
+static void adaln_cache_save(const h3_dit_schedule *schedule, const char *path,
+                             uint32_t time_dimensions) {
     char temporary[640];
     if (snprintf(temporary, sizeof(temporary), "%s.tmp", path) <= 0) return;
     FILE *file = fopen(temporary, "wb");
     if (!file) return;
     adaln_cache_header header = {
         ADALN_CACHE_MAGIC, ADALN_CACHE_VERSION, H3_DIT_BLOCKS,
-        schedule->time_rows, BLOCK_OUTPUT, FINAL_OUTPUT
+        schedule->time_rows, time_dimensions, BLOCK_OUTPUT, FINAL_OUTPUT
     };
     int ok = fwrite(&header, sizeof(header), 1, file) == 1;
     size_t block_elements = (size_t)schedule->time_rows * BLOCK_OUTPUT;
@@ -364,10 +410,180 @@ static int adaln_variant_append(char *variant, size_t capacity, size_t *length,
     return 1;
 }
 
+static int adaln_lora_variant_append(char *variant, size_t capacity,
+                                     size_t *length, const char *name,
+                                     h3_lora *lora) {
+    if (!lora || !h3_lora_has_module(lora, H3_LORA_MODULE_ADALN)) return 1;
+    const char *path = h3_lora_path(lora);
+    struct stat status;
+    if (!path || stat(path, &status) != 0) return 0;
+    char value[1200];
+    int written = snprintf(value, sizeof(value), "%s:%lld:%lld:%ld:%.6g", path,
+                           (long long)status.st_size,
+                           (long long)status.st_mtimespec.tv_sec,
+                           (long)status.st_mtimespec.tv_nsec,
+                           (double)h3_lora_scale(lora));
+    if (written <= 0 || (size_t)written >= sizeof(value)) return 0;
+    return adaln_variant_append(variant, capacity, length, name, value);
+}
+
+static int adaln_store_variant_append(char *variant, size_t capacity,
+                                      size_t *length,
+                                      const h3_weight_store *store) {
+    if (!store) return 1;
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (size_t index = 0;; index++) {
+        const char *path = h3_weight_store_path(store, index);
+        if (!path) break;
+        for (const unsigned char *byte = (const unsigned char *)path; *byte;
+             byte++) {
+            hash ^= *byte;
+            hash *= UINT64_C(1099511628211);
+        }
+        struct stat status;
+        if (stat(path, &status) != 0) return 0;
+        uint64_t identity[] = {
+            (uint64_t)status.st_size,
+            (uint64_t)status.st_mtimespec.tv_sec,
+            (uint64_t)status.st_mtimespec.tv_nsec
+        };
+        for (size_t field = 0; field < 3; field++) {
+            for (unsigned byte = 0; byte < 8; byte++) {
+                hash ^= (identity[field] >> (byte * 8)) & 0xffu;
+                hash *= UINT64_C(1099511628211);
+            }
+        }
+    }
+    char value[32];
+    snprintf(value, sizeof(value), "%016llx", (unsigned long long)hash);
+    return adaln_variant_append(variant, capacity, length, "curve-model",
+                                value);
+}
+
+static const char *adaln_weight_name(const h3_weight_store *store,
+                                     const char *name, char *buffer,
+                                     size_t capacity) {
+    if (h3_weight_find(store, name, NULL)) return name;
+    static const char *prefixes[] = {"diffusion_model.", "transformer.", "model."};
+    for (size_t index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]);
+         index++) {
+        int written = snprintf(buffer, capacity, "%s%s", prefixes[index], name);
+        if (written > 0 && (size_t)written < capacity &&
+            h3_weight_find(store, buffer, NULL)) return buffer;
+    }
+    return NULL;
+}
+
+static int adaln_project(const h3_weight_store *weights, h3_gpu *gpu,
+                         const h3_gpu_tensor *time, uint32_t time_rows,
+                         uint32_t output_rows, uint32_t time_dimensions,
+                         int curve_mode, h3_lora *lora, h3_lora *adaln_lora,
+                         const char *weight_name, const char *bias_name,
+                         const char *scope, h3_gpu_tensor **output,
+                         char *error, size_t error_size) {
+    h3_gpu_tensor *weight = NULL;
+    h3_gpu_tensor *bias = NULL;
+    h3_gpu_tensor *wide = NULL;
+    h3_gpu_tensor *table = NULL;
+    float *host_weight = NULL;
+    float *host_bias = NULL;
+    char resolved_weight[256], resolved_bias[256];
+    const char *weight_key = adaln_weight_name(weights, weight_name,
+                                               resolved_weight,
+                                               sizeof(resolved_weight));
+    const char *bias_key = adaln_weight_name(weights, bias_name, resolved_bias,
+                                             sizeof(resolved_bias));
+    int ok = 0;
+    if (!weight_key || !bias_key) {
+        fail(error, error_size, "AdaLN weights are absent: %s / %s",
+             weight_name, bias_name);
+        goto cleanup;
+    }
+    if (curve_mode) {
+        uint64_t shape[] = {output_rows, time_dimensions};
+        uint64_t bias_shape[] = {output_rows};
+        if (!h3_weight_read_f32(weights, weight_key, 2, shape, &host_weight,
+                                error, error_size) ||
+            !h3_weight_read_f32(weights, bias_key, 1, bias_shape, &host_bias,
+                                error, error_size)) goto cleanup;
+        if (!h3_lora_merge_adaln_f32(lora, host_weight, scope, output_rows,
+                                     time_dimensions, error, error_size) ||
+            !h3_lora_merge_adaln_f32(adaln_lora, host_weight, scope, output_rows,
+                                     time_dimensions, error, error_size))
+            goto cleanup;
+        weight = h3_gpu_tensor_from_f32(
+            gpu, host_weight, (size_t)output_rows * time_dimensions);
+        bias = h3_gpu_tensor_from_f32(gpu, host_bias, output_rows);
+        wide = h3_gpu_tensor_new_f32(
+            gpu, (size_t)time_rows * output_rows);
+        table = h3_gpu_tensor_new_bf16(gpu, (size_t)time_rows * output_rows);
+        if (!weight || !bias || !wide || !table) {
+            if (!error || !*error)
+                fail(error, error_size, "cannot allocate curve AdaLN tensors: %s",
+                     h3_gpu_error(gpu));
+            goto cleanup;
+        }
+        if (!gpu_op(gpu, h3_gpu_begin(gpu), error, error_size, scope) ||
+            !gpu_op(gpu, h3_gpu_linear_f32(
+                        gpu, wide, time, weight, bias, time_rows,
+                        time_dimensions, output_rows),
+                    error, error_size, scope) ||
+            !gpu_op(gpu, h3_gpu_cast_f32_to_bf16(
+                        gpu, table, wide, (uint32_t)((size_t)time_rows *
+                                                    output_rows)),
+                    error, error_size, scope) ||
+            !gpu_op(gpu, h3_gpu_submit(gpu), error, error_size, scope))
+            goto cleanup;
+    } else {
+        weight = weight_bf16_2d(weights, gpu, weight_key, output_rows,
+                                time_dimensions, error, error_size);
+        bias = weight_bf16_1d(weights, gpu, bias_key, output_rows, error,
+                              error_size);
+        table = h3_gpu_tensor_new_bf16(gpu, (size_t)time_rows * output_rows);
+        if (!weight || !bias || !table) {
+            if (!error || !*error)
+                fail(error, error_size, "cannot allocate AdaLN tensors: %s",
+                     h3_gpu_error(gpu));
+            goto cleanup;
+        }
+        static const h3_lora_layout layout = {0};
+        if (!gpu_op(gpu, h3_gpu_begin(gpu), error, error_size, scope) ||
+            !gpu_op(gpu, h3_lora_merge(
+                        lora, gpu, weight, scope, H3_LORA_MODULE_ADALN,
+                        output_rows, time_dimensions, &layout, error,
+                        error_size), error, error_size, scope) ||
+            !gpu_op(gpu, h3_lora_merge(
+                        adaln_lora, gpu, weight, scope, H3_LORA_MODULE_ADALN,
+                        output_rows, time_dimensions, &layout, error,
+                        error_size), error, error_size, scope) ||
+            !gpu_op(gpu, h3_gpu_linear_bf16(
+                        gpu, table, time, weight, bias, time_rows,
+                        time_dimensions, output_rows),
+                    error, error_size, scope) ||
+            !gpu_op(gpu, h3_gpu_submit(gpu), error, error_size, scope))
+            goto cleanup;
+        h3_lora_flush(lora);
+        h3_lora_flush(adaln_lora);
+    }
+    *output = table;
+    table = NULL;
+    ok = 1;
+cleanup:
+    free(host_weight);
+    free(host_bias);
+    h3_gpu_tensor_free(weight);
+    h3_gpu_tensor_free(bias);
+    h3_gpu_tensor_free(wide);
+    h3_gpu_tensor_free(table);
+    return ok;
+}
+
 h3_dit_schedule *h3_dit_schedule_precompute(
     const h3_weight_store *weights, h3_gpu *gpu,
     const h3_sigma_schedule *sigmas, int visual_condition,
     int audio_condition, float cond_aug,
+    h3_lora *lora, h3_lora *adaln_lora,
+    const h3_weight_store *adaln_weights,
     h3_dit_schedule_progress progress, void *progress_opaque,
     char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
@@ -382,10 +598,35 @@ h3_dit_schedule *h3_dit_schedule_precompute(
         return NULL;
     }
     schedule->gpu = gpu;
+    const h3_weight_store *adaln_source = adaln_weights ? adaln_weights : weights;
+    char curve_name[256];
+    const char *curve_key = adaln_weight_name(adaln_source, "adaln_t_table",
+                                              curve_name, sizeof(curve_name));
+    const h3_st_tensor *curve_tensor = curve_key ?
+        h3_weight_find(adaln_source, curve_key, NULL) : NULL;
+    uint32_t curve_rows = 0;
+    uint32_t time_dimensions = H3_DIT_TIME_DIM;
+    float *curve_table = NULL;
     float *features = NULL;
+    if (curve_tensor) {
+        if (curve_tensor->dtype != H3_DTYPE_F32 || curve_tensor->ndim != 2 ||
+            curve_tensor->shape[0] < 2 || curve_tensor->shape[0] > UINT32_MAX ||
+            !curve_tensor->shape[1] || curve_tensor->shape[1] > 256 ||
+            curve_tensor->shape[1] > UINT32_MAX) {
+            fail(error, error_size,
+                 "adaln_t_table must be F32 [2..UINT32_MAX, 1..256]");
+            goto failed;
+        }
+        curve_rows = (uint32_t)curve_tensor->shape[0];
+        time_dimensions = (uint32_t)curve_tensor->shape[1];
+        uint64_t shape[] = {curve_rows, time_dimensions};
+        if (!h3_weight_read_f32(adaln_source, curve_key, 2, shape,
+                                &curve_table, error, error_size)) goto failed;
+    }
     if (!prepare_rows(schedule, sigmas, visual_condition, audio_condition,
-                      cond_aug, &features, error, error_size)) goto failed;
-    char cache_variant[256], cache_dir[512], cache_path[608];
+                      cond_aug, curve_table, curve_rows, time_dimensions,
+                      &features, error, error_size)) goto failed;
+    char cache_variant[1400], cache_dir[512], cache_path[608];
     snprintf(cache_variant, sizeof(cache_variant),
              "adaln|steps=%d|video=%.6g|audio=%.6g|rows=%u|vc=%d|ac=%d|vaug=%.6g",
              sigmas->steps, sigmas->video_shift, sigmas->audio_shift,
@@ -404,63 +645,59 @@ h3_dit_schedule *h3_dit_schedule_precompute(
      * array is copied from the same frozen grid. */
     const char *frozen = sigmas->audio[0] == 0.0f ? "1" : NULL;
     size_t variant_length = strlen(cache_variant);
+    char curve_value[32];
+    if (curve_tensor)
+        snprintf(curve_value, sizeof(curve_value), "%u", time_dimensions);
     int variant_complete =
         adaln_variant_append(cache_variant, sizeof(cache_variant),
                              &variant_length, "knots",
                              getenv("H3_SIGMA_KNOTS")) &&
         adaln_variant_append(cache_variant, sizeof(cache_variant),
-                             &variant_length, "afreeze", frozen);
+                             &variant_length, "afreeze", frozen) &&
+        adaln_variant_append(cache_variant, sizeof(cache_variant),
+                             &variant_length, "curve",
+                             curve_tensor ? curve_value : NULL) &&
+        adaln_store_variant_append(cache_variant, sizeof(cache_variant),
+                                   &variant_length, adaln_weights) &&
+        adaln_lora_variant_append(cache_variant, sizeof(cache_variant),
+                                  &variant_length, "adaln-lora", lora) &&
+        adaln_lora_variant_append(cache_variant, sizeof(cache_variant),
+                                  &variant_length, "adaln-lora2", adaln_lora);
     int cache_ready = variant_complete &&
         h3_cache_directory(weights, cache_variant, cache_dir,
                            sizeof(cache_dir)) &&
         h3_cache_path(cache_dir, "adaln.bin", cache_path,
                       sizeof(cache_path));
-    if (cache_ready && adaln_cache_restore(schedule, cache_path)) {
+    if (cache_ready && adaln_cache_restore(schedule, cache_path,
+                                           time_dimensions)) {
         free(features);
+        free(curve_table);
         if (progress) progress((int)H3_DIT_BLOCKS, (int)H3_DIT_BLOCKS,
                                progress_opaque);
         if (getenv("H3_PROFILE"))
             fprintf(stderr, "h3: AdaLN tables restored from cache\n");
         return schedule;
     }
-    h3_gpu_tensor *time = time_embeddings(weights, gpu, schedule->time_rows,
-                                           features, error, error_size);
+    h3_gpu_tensor *time = curve_tensor ?
+        h3_gpu_tensor_from_f32(gpu, features,
+                               (size_t)schedule->time_rows * time_dimensions) :
+        time_embeddings(weights, gpu, schedule->time_rows, features, error,
+                        error_size);
     free(features);
     features = NULL;
     if (!time) goto failed;
 
     for (unsigned block = 0; block < H3_DIT_BLOCKS; block++) {
-        char weight_name[128], bias_name[128], operation[128];
+        char weight_name[128], bias_name[128], scope[64];
         snprintf(weight_name, sizeof(weight_name),
                  "blocks.%u.adaln_proj.linear.weight", block);
         snprintf(bias_name, sizeof(bias_name),
                  "blocks.%u.adaln_proj.linear.bias", block);
-        h3_gpu_tensor *weight = weight_bf16_2d(
-            weights, gpu, weight_name, BLOCK_OUTPUT, H3_DIT_TIME_DIM,
-            error, error_size);
-        h3_gpu_tensor *bias = weight_bf16_1d(
-            weights, gpu, bias_name, BLOCK_OUTPUT, error, error_size);
-        schedule->blocks[block] = h3_gpu_tensor_new_bf16(
-            gpu, (size_t)schedule->time_rows * BLOCK_OUTPUT);
-        if (!weight || !bias || !schedule->blocks[block]) {
-            if (!error || !*error)
-                fail(error, error_size, "cannot allocate AdaLN block %u: %s",
-                     block, h3_gpu_error(gpu));
-            free_tensor(&weight);
-            free_tensor(&bias);
-            h3_gpu_tensor_free(time);
-            goto failed;
-        }
-        snprintf(operation, sizeof(operation), "AdaLN block %u", block);
-        int ok = gpu_op(gpu, h3_gpu_begin(gpu), error, error_size, operation) &&
-            gpu_op(gpu, h3_gpu_linear_bf16(
-                gpu, schedule->blocks[block], time, weight, bias,
-                schedule->time_rows, H3_DIT_TIME_DIM, BLOCK_OUTPUT),
-                error, error_size, operation) &&
-            gpu_op(gpu, h3_gpu_submit(gpu), error, error_size, operation);
-        free_tensor(&weight);
-        free_tensor(&bias);
-        if (!ok) {
+        snprintf(scope, sizeof(scope), "blocks.%u", block);
+        if (!adaln_project(adaln_source, gpu, time, schedule->time_rows,
+                           BLOCK_OUTPUT, time_dimensions, curve_tensor != NULL,
+                           lora, adaln_lora, weight_name, bias_name, scope,
+                           &schedule->blocks[block], error, error_size)) {
             h3_gpu_tensor_free(time);
             goto failed;
         }
@@ -468,42 +705,26 @@ h3_dit_schedule *h3_dit_schedule_precompute(
                                progress_opaque);
     }
 
-    h3_gpu_tensor *final_w = weight_bf16_2d(
-        weights, gpu, "final_layer.adaln_proj.linear.weight",
-        FINAL_OUTPUT, H3_DIT_TIME_DIM, error, error_size);
-    h3_gpu_tensor *final_b = weight_bf16_1d(
-        weights, gpu, "final_layer.adaln_proj.linear.bias",
-        FINAL_OUTPUT, error, error_size);
-    schedule->final = h3_gpu_tensor_new_bf16(
-        gpu, (size_t)schedule->time_rows * FINAL_OUTPUT);
-    if (!final_w || !final_b || !schedule->final ||
-        !gpu_op(gpu, h3_gpu_begin(gpu), error, error_size,
-                "begin final AdaLN") ||
-        !gpu_op(gpu, h3_gpu_linear_bf16(
-            gpu, schedule->final, time, final_w, final_b, schedule->time_rows,
-            H3_DIT_TIME_DIM, FINAL_OUTPUT), error, error_size,
-            "final AdaLN projection") ||
-        !gpu_op(gpu, h3_gpu_submit(gpu), error, error_size,
-                "submit final AdaLN")) {
-        if ((!error || !*error) && (!final_w || !final_b || !schedule->final))
-            fail(error, error_size, "cannot allocate final AdaLN tensors: %s",
-                 h3_gpu_error(gpu));
-        free_tensor(&final_w);
-        free_tensor(&final_b);
+    if (!adaln_project(adaln_source, gpu, time, schedule->time_rows,
+                       FINAL_OUTPUT, time_dimensions, curve_tensor != NULL,
+                       lora, adaln_lora,
+                       "final_layer.adaln_proj.linear.weight",
+                       "final_layer.adaln_proj.linear.bias", "final_layer",
+                       &schedule->final, error, error_size)) {
         h3_gpu_tensor_free(time);
         goto failed;
     }
-    free_tensor(&final_w);
-    free_tensor(&final_b);
     h3_gpu_tensor_free(time);
     /* Populating is opt-in on top of enabling the cache directory. */
     if (cache_ready && h3_cache_writes_enabled() &&
         h3_cache_prepare(cache_dir, NULL, 0))
-        adaln_cache_save(schedule, cache_path);
+        adaln_cache_save(schedule, cache_path, time_dimensions);
+    free(curve_table);
     return schedule;
 
 failed:
     free(features);
+    free(curve_table);
     h3_dit_schedule_free(schedule);
     return NULL;
 }

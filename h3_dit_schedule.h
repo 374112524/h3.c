@@ -3,6 +3,7 @@
 
 #include "h3_gpu.h"
 #include "h3_host.h"
+#include "h3_lora.h"
 #include "h3_weights.h"
 
 #include <stddef.h>
@@ -26,8 +27,13 @@ h3_dit_schedule *h3_dit_schedule_precompute(
     const h3_weight_store *weights, h3_gpu *gpu,
     const h3_sigma_schedule *sigmas, int visual_condition,
     int audio_condition, float cond_aug,
+    h3_lora *lora, h3_lora *adaln_lora,
+    const h3_weight_store *adaln_weights,
     h3_dit_schedule_progress progress, void *progress_opaque,
     char *error, size_t error_size);
+int h3_adaln_curve_interpolate(const float *times, size_t count,
+                               const float *table, uint32_t table_rows,
+                               uint32_t dimensions, float *output);
 void h3_dit_schedule_free(h3_dit_schedule *schedule);
 
 /* The steps [first, first + steps) of `source`, sharing its tables. The caller

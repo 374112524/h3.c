@@ -236,6 +236,14 @@ typedef struct {
     int sparse_tail_query;
     uint32_t sparse_topk_blocks;
     int sparse_output_head_major;
+    /* Optional AdaLN-only LoRA checkpoint, for example Open-H3's Sharp curve
+     * branches on a pruned adaln_t_table model. Kept separate from the main LoRA
+     * so both can be active with independent strengths. */
+    const char *adaln_lora_path;
+    float adaln_lora_scale;
+    /* Optional pruned safetensors file supplying adaln_t_table and the narrow
+     * AdaLN projections while the main model directory supplies the core. */
+    const char *adaln_curve_path;
 } h3_params;
 
 #define H3_PARAMS_DEFAULT { \
@@ -244,7 +252,7 @@ typedef struct {
     H3_REFERENCE_IMAGE_MATCH, 1.0f, 0.999f, \
     1, H3_DEFAULT_DIT_LAYERS, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, \
     H3_SUPERRES_OFF, NULL, 10, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0.0f, \
-    0, 0, 0, 0, 0, 1, 0, 0, 0 \
+    0, 0, 0, 0, 0, 1, 0, 0, 0, NULL, 1.0f, NULL \
 }
 
 typedef struct {

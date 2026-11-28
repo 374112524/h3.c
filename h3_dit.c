@@ -83,11 +83,13 @@ typedef struct {
 struct h3_dit {
     h3_gpu *gpu;
     h3_weight_store *weights;
+    h3_weight_store *adaln_weights;
     h3_dit_schedule *schedule;
     /* Set when `schedule` is a slice of a whole-grid schedule, which the dit
      * keeps alive for the second pass of a draft run. */
     h3_dit_schedule *schedule_owner;
     h3_lora *lora;
+    h3_lora *adaln_lora;
     /* Pre-quantized block cache (H3_INT8_CACHE): see int8_cache_restore. */
     char int8_cache_dir[640];
     int int8_cache_ready;
@@ -2456,7 +2458,8 @@ static h3_dit *load_dit(const char *weight_directory,
                         const h3_text_embedding *text,
                         const h3_layout *layout,
                         const h3_sigma_schedule *sigmas,
-                        h3_lora *lora,
+                        h3_lora *lora, h3_lora *adaln_lora,
+                        const char *adaln_curve_path,
                         unsigned active_blocks,
                         unsigned core_reuse_interval,
                         int token_reduction,
@@ -2494,9 +2497,11 @@ static h3_dit *load_dit(const char *weight_directory,
     if (!dit) {
         fail(error, error_size, "out of memory creating DiT model");
         h3_lora_free(lora);
+        if (adaln_lora != lora) h3_lora_free(adaln_lora);
         return NULL;
     }
     dit->lora = lora;
+    dit->adaln_lora = adaln_lora;
     dit->fused_mlp = getenv("H3_DISABLE_FUSED_MLP") == NULL;
     /* The released final heads are F32, but their inputs are already BF16.
      * Converting these small weights once selects the Iris-derived tiled
@@ -2530,6 +2535,29 @@ static h3_dit *load_dit(const char *weight_directory,
     dit->sigmas = *sigmas;
     dit->weights = h3_weight_store_open(weight_directory, error, error_size);
     if (!dit->weights) goto failed;
+    if (adaln_curve_path) {
+        dit->adaln_weights = h3_weight_store_open(adaln_curve_path, error,
+                                                  error_size);
+        if (!dit->adaln_weights) goto failed;
+        const char *curve_keys[] = {
+            "adaln_t_table", "diffusion_model.adaln_t_table",
+            "transformer.adaln_t_table", "model.adaln_t_table"
+        };
+        int has_curve_table = 0;
+        for (size_t index = 0; index < sizeof(curve_keys) /
+                                       sizeof(curve_keys[0]); index++) {
+            if (h3_weight_find(dit->adaln_weights, curve_keys[index], NULL)) {
+                has_curve_table = 1;
+                break;
+            }
+        }
+        if (!has_curve_table) {
+            fail(error, error_size,
+                 "AdaLN curve model has no adaln_t_table: %s",
+                 adaln_curve_path);
+            goto failed;
+        }
+    }
     dit->gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (!dit->gpu) goto failed;
     dit->nax_mlp = dit->fused_mlp && h3_gpu_has_nax_mlp(dit->gpu);
@@ -2574,6 +2602,7 @@ static h3_dit *load_dit(const char *weight_directory,
     dit->schedule = h3_dit_schedule_precompute(
         dit->weights, dit->gpu, sigmas, dit->video_condition_rows != 0,
         dit->audio_condition_rows != 0, cond_aug,
+        dit->lora, dit->adaln_lora, dit->adaln_weights,
         schedule_report, &schedule_state, error, error_size);
     if (dit->schedule) {
         configure_gate_ranked_blocks(dit);
@@ -2627,7 +2656,8 @@ h3_dit *h3_dit_load_t2va(const char *weight_directory,
                          const h3_text_embedding *text,
                          const h3_layout *layout,
                          const h3_sigma_schedule *sigmas,
-                         h3_lora *lora,
+                         h3_lora *lora, h3_lora *adaln_lora,
+                         const char *adaln_curve_path,
                          unsigned active_blocks,
                          unsigned core_reuse_interval,
                          int token_reduction,
@@ -2647,7 +2677,7 @@ h3_dit *h3_dit_load_t2va(const char *weight_directory,
                          h3_dit_progress progress, void *progress_opaque,
                          char *error, size_t error_size) {
     return load_dit(weight_directory, shader_source_path, text, layout, sigmas,
-                    lora,
+                    lora, adaln_lora, adaln_curve_path,
                     active_blocks, core_reuse_interval, token_reduction,
                     ssd_streaming,
                     spatial_rope_scale, cond_aug,
@@ -2671,7 +2701,8 @@ h3_dit *h3_dit_load_conditioned(
                          const h3_text_embedding *text,
                          const h3_layout *layout,
                          const h3_sigma_schedule *sigmas,
-                         h3_lora *lora,
+                         h3_lora *lora, h3_lora *adaln_lora,
+                         const char *adaln_curve_path,
                          unsigned active_blocks,
                          unsigned core_reuse_interval,
                          int token_reduction,
@@ -2695,7 +2726,7 @@ h3_dit *h3_dit_load_conditioned(
                          h3_dit_progress progress, void *progress_opaque,
                          char *error, size_t error_size) {
     return load_dit(weight_directory, shader_source_path, text, layout, sigmas,
-                    lora,
+                    lora, adaln_lora, adaln_curve_path,
                     active_blocks, core_reuse_interval, token_reduction,
                     ssd_streaming,
                     spatial_rope_scale, cond_aug,
@@ -4228,6 +4259,7 @@ int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
                 dit->weights, dit->gpu, &dit->sigmas,
                 dit->video_condition_rows != 0,
                 dit->audio_condition_rows != 0, dit->cond_aug,
+                dit->lora, dit->adaln_lora, dit->adaln_weights,
                 NULL, NULL, error, error_size);
             if (!dit->schedule) return 0;
             configure_gate_ranked_blocks(dit);
@@ -5273,7 +5305,10 @@ void h3_dit_free(h3_dit *dit) {
     }
     h3_gpu_free(dit->gpu);
     h3_weight_store_free(dit->weights);
+    if (dit->adaln_weights != dit->weights)
+        h3_weight_store_free(dit->adaln_weights);
     h3_lora_free(dit->lora);
+    if (dit->adaln_lora != dit->lora) h3_lora_free(dit->adaln_lora);
     h3_layout_free(&dit->layout);
     free(dit->group_source_host);
     free(dit->group_count_host);

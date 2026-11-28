@@ -1,5 +1,6 @@
 #include "h3_host.h"
 #include "h3_dit.h"
+#include "h3_dit_schedule.h"
 #include "h3_latent_io.h"
 #include "h3_metal.h"
 #include "h3_safetensors.h"
@@ -392,6 +393,10 @@ static void test_safetensors(void) {
     CHECK(scalar->data_end - scalar->data_begin == 2);
     CHECK(h3_st_tensor_elements(scalar) == 1);
     h3_st_free_header(&header);
+    h3_weight_store *store = h3_weight_store_open(path, error, sizeof(error));
+    CHECK(store && h3_weight_store_shards(store) == 1);
+    CHECK(h3_weight_find(store, "x", NULL) != NULL);
+    h3_weight_store_free(store);
     CHECK(unlink(path) == 0);
 }
 
@@ -579,6 +584,29 @@ static void test_metal_probe(void) {
     CHECK(info.apple_gpu_family > 0);
 }
 
+static void test_adaln_curve_interpolation(void) {
+    const float table[] = {
+        0.0f, 10.0f, 20.0f,
+        2.0f, 12.0f, 22.0f,
+        6.0f, 16.0f, 26.0f
+    };
+    const float times[] = {-0.5f, 0.0f, 0.25f, 0.5f, 1.0f, 1.5f};
+    float output[18];
+    CHECK(h3_adaln_curve_interpolate(times, 6, table, 3, 3, output));
+    const float expected[] = {
+        0.0f, 10.0f, 20.0f,
+        0.0f, 10.0f, 20.0f,
+        1.0f, 11.0f, 21.0f,
+        2.0f, 12.0f, 22.0f,
+        6.0f, 16.0f, 26.0f,
+        6.0f, 16.0f, 26.0f
+    };
+    for (size_t index = 0; index < 18; index++)
+        CHECK(close_enough(output[index], expected[index], 1e-6));
+    CHECK(!h3_adaln_curve_interpolate(times, 6, table, 1, 3, output));
+    CHECK(!h3_adaln_curve_interpolate(times, 6, table, 3, 0, output));
+}
+
 static void test_terminal_zoom(void) {
     int width = 0, height = 0;
     CHECK(h3_terminal_set_zoom(2));
@@ -599,6 +627,7 @@ int main(void) {
     test_layout_tiny();
     test_layout_fl2va();
     test_layout_ref2va();
+    test_adaln_curve_interpolation();
     test_safetensors();
     test_rng_and_solver();
     test_rgb_resize();

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 struct h3_weight_store {
     h3_st_header *headers;
@@ -43,6 +44,29 @@ h3_weight_store *h3_weight_store_open(const char *directory,
     if (!directory || !*directory) {
         fail(error, error_size, "weight directory is required");
         return NULL;
+    }
+    struct stat path_status;
+    if (stat(directory, &path_status) == 0 && S_ISREG(path_status.st_mode)) {
+        h3_weight_store *store = calloc(1, sizeof(*store));
+        if (!store) {
+            fail(error, error_size, "out of memory creating weight store");
+            return NULL;
+        }
+        store->headers = calloc(1, sizeof(*store->headers));
+        if (!store->headers) {
+            h3_weight_store_free(store);
+            fail(error, error_size, "out of memory creating weight store");
+            return NULL;
+        }
+        store->count = 1;
+        char detail[384];
+        if (!h3_st_read_header(directory, &store->headers[0], detail,
+                               sizeof(detail))) {
+            fail(error, error_size, "%s", detail);
+            h3_weight_store_free(store);
+            return NULL;
+        }
+        return store;
     }
     DIR *stream = opendir(directory);
     if (!stream) {
@@ -159,10 +183,15 @@ static int find_validated(const h3_weight_store *store, const char *name,
         fail(error, error_size, "required weight is absent: %s", name);
         return 0;
     }
-    if ((*tensor)->dtype != dtype || (*tensor)->ndim != ndim) {
+    if ((*tensor)->dtype != H3_DTYPE_UNKNOWN && (*tensor)->dtype != dtype) {
         fail(error, error_size, "weight %s has dtype/rank %s/%d, expected %s/%d",
              name, h3_dtype_name((*tensor)->dtype), (*tensor)->ndim,
              h3_dtype_name(dtype), ndim);
+        return 0;
+    }
+    if ((*tensor)->ndim != ndim) {
+        fail(error, error_size, "weight %s has rank %d, expected %d",
+             name, (*tensor)->ndim, ndim);
         return 0;
     }
     uint64_t elements = 1;
@@ -282,4 +311,90 @@ h3_gpu_tensor *h3_weight_load_f32(const h3_weight_store *store, h3_gpu *gpu,
                                   char *error, size_t error_size) {
     return load_tensor(store, gpu, name, ndim, shape, H3_DTYPE_F32,
                        error, error_size);
+}
+
+static float bf16_to_f32(uint16_t bits) {
+    uint32_t value = (uint32_t)bits << 16;
+    float result;
+    memcpy(&result, &value, sizeof(result));
+    return result;
+}
+
+static float f16_to_f32(uint16_t bits) {
+    uint32_t sign = (uint32_t)(bits & 0x8000u) << 16;
+    uint32_t exponent = (bits >> 10) & 0x1fu;
+    uint32_t mantissa = bits & 0x3ffu;
+    uint32_t value;
+    if (exponent == 0) {
+        if (!mantissa) {
+            value = sign;
+        } else {
+            exponent = 127 - 15 + 1;
+            while (!(mantissa & 0x400u)) {
+                mantissa <<= 1;
+                exponent--;
+            }
+            mantissa &= 0x3ffu;
+            value = sign | (exponent << 23) | (mantissa << 13);
+        }
+    } else if (exponent == 0x1fu) {
+        value = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        value = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+    }
+    float result;
+    memcpy(&result, &value, sizeof(result));
+    return result;
+}
+
+int h3_weight_read_f32(const h3_weight_store *store, const char *name,
+                       int ndim, const uint64_t *shape, float **values,
+                       char *error, size_t error_size) {
+    const h3_st_header *header = NULL;
+    const h3_st_tensor *tensor = NULL;
+    size_t elements = 0;
+    if (!values) return 0;
+    *values = NULL;
+    if (!find_validated(store, name, ndim, shape, H3_DTYPE_UNKNOWN, &header,
+                        &tensor, &elements, error, error_size))
+        return 0;
+    if (!elements || elements > SIZE_MAX / sizeof(float)) {
+        fail(error, error_size, "weight %s has an invalid element count", name);
+        return 0;
+    }
+    float *data = malloc(elements * sizeof(*data));
+    if (!data) {
+        fail(error, error_size, "out of memory reading %s", name);
+        return 0;
+    }
+    if (tensor->dtype == H3_DTYPE_F32) {
+        if (!h3_st_read_data(header, tensor, data, elements * sizeof(*data),
+                             error, error_size)) {
+            free(data);
+            return 0;
+        }
+    } else if (tensor->dtype == H3_DTYPE_BF16 || tensor->dtype == H3_DTYPE_F16) {
+        uint16_t *raw = malloc(elements * sizeof(*raw));
+        if (!raw) {
+            free(data);
+            fail(error, error_size, "out of memory reading %s", name);
+            return 0;
+        }
+        if (!h3_st_read_data(header, tensor, raw,
+                             elements * sizeof(*raw), error, error_size)) {
+            free(raw);
+            free(data);
+            return 0;
+        }
+        for (size_t index = 0; index < elements; index++)
+            data[index] = tensor->dtype == H3_DTYPE_BF16 ?
+                bf16_to_f32(raw[index]) : f16_to_f32(raw[index]);
+        free(raw);
+    } else {
+        free(data);
+        fail(error, error_size, "weight %s must be F32, BF16 or F16", name);
+        return 0;
+    }
+    *values = data;
+    return 1;
 }

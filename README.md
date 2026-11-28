@@ -1053,6 +1053,33 @@ a tiled 16x16 product in F32 and rounds the result back to BF16 in the same
 pass, so it reads and writes the target matrix exactly once and needs no
 large temporary buffers.
 
+### Pruned AdaLN curves and Open-H3 Sharp branches
+
+The engine accepts the pruned MiniMax-H3 AdaLN layout used by Open-H3
+Regenerate-2K. A curve model supplies `adaln_t_table` plus the narrow
+`adaln_proj.linear` weights; the main `-d` checkpoint still supplies the DiT
+core, text refiner, norms and output heads. The table is F32 `[rows, 8]` (the
+released Ref2VA file uses 1025 rows), and timesteps are clamped to `[0, 1]` and
+linearly interpolated in F32 before the per-block projections. AdaLN weights
+and biases may be F32, BF16 or F16.
+
+Use `--adaln-curve-model PATH` for the pruned safetensors file. Open-H3's Sharp
+branches are AdaLN-only `curve_A`/`curve_B` adapters and load separately from the
+main LoRA:
+
+```sh
+./h3 -d MODEL_DIR \
+  --adaln-curve-model minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --lora open_h3_regenerate_2k_lora.safetensors \
+  --adaln-lora sharp_curve_branches.safetensors \
+  --adaln-lora-scale 1.0 --steps 2 --audio-frozen --init-latent draft.bin
+```
+
+The two LoRAs have independent strengths. AdaLN tables are materialized once
+per sigma grid and cached as usual; the cache key includes the curve-model
+identity and any AdaLN-bearing LoRA, so a full-model AdaLN cache cannot be
+reused for a different curve branch.
+
 ### Derived-state cache (opt-in)
 
 `H3_INT8_CACHE=<dir>` persists two derived products of the checkpoint so later

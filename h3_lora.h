@@ -21,7 +21,8 @@ typedef enum {
     H3_LORA_MODULE_QKV = 0,
     H3_LORA_MODULE_OUT,
     H3_LORA_MODULE_FC1,
-    H3_LORA_MODULE_FC2
+    H3_LORA_MODULE_FC2,
+    H3_LORA_MODULE_ADALN
 } h3_lora_module;
 
 /* Row layout of the fused H3 projections. The attention QKV matrix stores
@@ -52,6 +53,7 @@ size_t h3_lora_merge_count(const h3_lora *lora);
 double h3_lora_merge_seconds(const h3_lora *lora);
 /* True when the checkpoint carries at least one adapter for the scope. */
 int h3_lora_has_scope(const h3_lora *lora, const char *scope);
+int h3_lora_has_module(const h3_lora *lora, h3_lora_module module);
 const char *h3_lora_path(const h3_lora *lora);
 float h3_lora_scale(const h3_lora *lora);
 float h3_lora_alpha(const h3_lora *lora);
@@ -78,5 +80,8 @@ int h3_lora_merge(h3_lora *lora, h3_gpu *gpu, h3_gpu_tensor *weight,
                   const char *scope, h3_lora_module module, uint32_t rows,
                   uint32_t columns, const h3_lora_layout *layout,
                   char *error, size_t error_size);
+int h3_lora_merge_adaln_f32(h3_lora *lora, float *weight, const char *scope,
+                            uint32_t rows, uint32_t columns,
+                            char *error, size_t error_size);
 
 #endif

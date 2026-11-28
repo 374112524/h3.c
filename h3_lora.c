@@ -148,11 +148,11 @@ static int lora_split_name(const char *name, char *module, size_t module_size,
     for (size_t index = 0; index < count && marker < 0; index++) {
         const char *token = tokens[index];
         if (token_is(token, "lora_A") || token_is(token, "lora_a") ||
-            token_is(token, "lora_down")) {
+            token_is(token, "lora_down") || token_is(token, "curve_A")) {
             marker = (int)index;
             role_a = 1;
         } else if (token_is(token, "lora_B") || token_is(token, "lora_b") ||
-                   token_is(token, "lora_up")) {
+                   token_is(token, "lora_up") || token_is(token, "curve_B")) {
             marker = (int)index;
             role_a = 0;
         } else if (token_is(token, "lora") && index + 1 < count &&
@@ -200,23 +200,28 @@ static void strip_prefix(char *module) {
         "base_model.", "lora_unet.", "unet.", "model."
     };
     /* Diffusers calls the stack "transformer_blocks.N"; H3 weights call it
-     * "blocks.N". Keep the block family instead of deleting the whole prefix. */
-    static const char diffusers_blocks[] = "transformer_blocks.";
+     * "blocks.N". Official Open-H3 tensors add a leading "transformer.", so
+     * strip wrappers before normalizing the block family. */
+    static const char *diffusers_blocks[] = {
+        "transformer_blocks.", "transformer.transformer_blocks."
+    };
     static const char h3_blocks[] = "blocks.";
-    if (!strncmp(module, diffusers_blocks, sizeof(diffusers_blocks) - 1)) {
+    for (size_t index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]);) {
+        size_t length = strlen(prefixes[index]);
+        if (strncmp(module, prefixes[index], length)) {
+            index++;
+            continue;
+        }
+        memmove(module, module + length, strlen(module + length) + 1);
+    }
+    for (size_t index = 0; index < sizeof(diffusers_blocks) /
+                                   sizeof(diffusers_blocks[0]); index++) {
+        size_t length = strlen(diffusers_blocks[index]);
+        if (strncmp(module, diffusers_blocks[index], length)) continue;
         memmove(module + sizeof(h3_blocks) - 1,
-                module + sizeof(diffusers_blocks) - 1,
-                strlen(module + sizeof(diffusers_blocks) - 1) + 1);
+                module + length, strlen(module + length) + 1);
         memcpy(module, h3_blocks, sizeof(h3_blocks) - 1);
         return;
-    }
-    for (size_t index = 0; index < sizeof(prefixes) / sizeof(prefixes[0]);
-         index++) {
-        size_t length = strlen(prefixes[index]);
-        if (!strncmp(module, prefixes[index], length)) {
-            memmove(module, module + length, strlen(module + length) + 1);
-            return;
-        }
     }
 }
 
@@ -308,6 +313,12 @@ static int lora_module_kind(const char *module, h3_lora_module *kind,
         token_is(last, "up")) {
         *kind = H3_LORA_MODULE_FC1;
         *slot = H3_LORA_SLOT_UP;
+        return 1;
+    }
+    if (token_is(last, "linear") && previous && token_is(previous, "adaln_proj")) {
+        *kind = H3_LORA_MODULE_ADALN;
+        *slot = H3_LORA_SLOT_FULL;
+        *consumed = 2;
         return 1;
     }
     return 0;
@@ -668,6 +679,15 @@ int h3_lora_has_scope(const h3_lora *lora, const char *scope) {
     return 0;
 }
 
+int h3_lora_has_module(const h3_lora *lora, h3_lora_module module) {
+    if (!lora) return 0;
+    for (size_t index = 0; index < lora->adapter_count; index++) {
+        if (lora->adapters[index].have_a && lora->adapters[index].have_b &&
+            lora->adapters[index].module_kind == module) return 1;
+    }
+    return 0;
+}
+
 const char *h3_lora_path(const h3_lora *lora) {
     return lora ? lora->path : NULL;
 }
@@ -890,6 +910,52 @@ int h3_lora_merge(h3_lora *lora, h3_gpu *gpu, h3_gpu_tensor *weight,
         if (!isfinite(scale) || scale == 0.0f) continue;
         if (!lora_merge_one(lora, gpu, weight, adapter, rows, columns, layout,
                             scale, error, error_size)) return 0;
+    }
+    return 1;
+}
+
+int h3_lora_merge_adaln_f32(h3_lora *lora, float *weight, const char *scope,
+                            uint32_t rows, uint32_t columns,
+                            char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    if (!lora || !lora->adapter_count) return 1;
+    if (!weight || !scope || !rows || !columns ||
+        (size_t)rows * columns > SIZE_MAX / sizeof(float)) {
+        fail(error, error_size, "invalid AdaLN LoRA merge request");
+        return 0;
+    }
+    for (size_t index = 0; index < lora->adapter_count; index++) {
+        h3_lora_adapter *adapter = &lora->adapters[index];
+        if (strcmp(adapter->scope, scope) ||
+            adapter->module_kind != H3_LORA_MODULE_ADALN ||
+            adapter->slot != H3_LORA_SLOT_FULL) continue;
+        if (!adapter->a || !adapter->b || !adapter->rank) continue;
+        if (adapter->columns != columns || adapter->rows != rows) {
+            fail(error, error_size,
+                 "AdaLN LoRA adapter %s has shape %ux%u, expected %ux%u",
+                 adapter->scope, adapter->rows, adapter->columns, rows,
+                 columns);
+            return 0;
+        }
+        float alpha = lora->alpha_from_rank ? (float)adapter->rank :
+                                              lora->alpha;
+        float scale = alpha / (float)adapter->rank * lora->scale;
+        if (!isfinite(scale) || scale == 0.0f) continue;
+        double started = h3_lora_now();
+        for (uint32_t row = 0; row < rows; row++) {
+            float *target = weight + (size_t)row * columns;
+            const float *down = adapter->b + (size_t)row * adapter->rank;
+            for (uint32_t column = 0; column < columns; column++) {
+                float sum = 0.0f;
+                for (uint32_t rank = 0; rank < adapter->rank; rank++)
+                    sum += down[rank] *
+                           adapter->a[(size_t)rank * columns + column];
+                target[column] += scale * sum;
+            }
+        }
+        lora->applied++;
+        lora->merge_count++;
+        lora->merge_seconds += h3_lora_now() - started;
     }
     return 1;
 }

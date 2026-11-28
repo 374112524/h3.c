@@ -77,6 +77,10 @@ static void usage(const char *program) {
         "      --seed N           Random seed (default: 42)\n"
         "      --lora PATH        Style-LoRA safetensors checkpoint\n"
         "      --lora-scale N     LoRA strength multiplier (default: 1)\n"
+        "      --adaln-lora PATH  AdaLN-only LoRA (for example Open-H3 Sharp curves)\n"
+        "      --adaln-lora-scale N  AdaLN LoRA strength (default: 1)\n"
+        "      --adaln-curve-model PATH  Pruned safetensors supplying adaln_t_table\n"
+        "                         and narrow AdaLN projections\n"
         "      --lora-steps N     Denoising steps used with the LoRA\n"
         "      --lora-shift N     Video flow shift used with the LoRA\n"
         "      --first-frame PATH First-frame conditioning image\n"
@@ -94,7 +98,8 @@ static void usage(const char *program) {
         "      --ref-silent-video PATH  Append video without its audio\n"
         "      --ref-video-audio VIDEO AUDIO  Append video + soundtrack\n"
         "      --ref-audio PATH    Append an ordered standalone audio clip\n"
-        "      --frames-dir PATH  Write generated frames as PPM files\n"
+        "      --frames-dir PATH  Write generated frames as PPM files\n");
+    fprintf(stderr,
         "      --superres MODE    Optional super resolution after the main video:\n"
         "                         off (default) or hq4 (VideoToolbox 4x, macOS 26+)\n"
         "      --superres-output PATH  HQ 4x master MP4 path (default: <stem>_hq4x.mp4)\n"
@@ -638,6 +643,7 @@ int main(int argc, char **argv) {
            OPT_USE_SLOWER_GROUPED_QUANTIZER,
            OPT_SEED,
            OPT_LORA, OPT_LORA_SCALE, OPT_LORA_STEPS, OPT_LORA_SHIFT,
+           OPT_ADALN_LORA, OPT_ADALN_LORA_SCALE, OPT_ADALN_CURVE_MODEL,
            OPT_FIRST, OPT_LAST, OPT_REF_IMAGE, OPT_REF_IMAGE_SIZE,
            OPT_REF_STRENGTH, OPT_REF_WEIGHT, OPT_COND_AUG,
            OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
@@ -705,6 +711,9 @@ int main(int argc, char **argv) {
         {"seed", required_argument, NULL, OPT_SEED},
         {"lora", required_argument, NULL, OPT_LORA},
         {"lora-scale", required_argument, NULL, OPT_LORA_SCALE},
+        {"adaln-lora", required_argument, NULL, OPT_ADALN_LORA},
+        {"adaln-lora-scale", required_argument, NULL, OPT_ADALN_LORA_SCALE},
+        {"adaln-curve-model", required_argument, NULL, OPT_ADALN_CURVE_MODEL},
         {"lora-steps", required_argument, NULL, OPT_LORA_STEPS},
         {"lora-shift", required_argument, NULL, OPT_LORA_SHIFT},
         {"first-frame", required_argument, NULL, OPT_FIRST},
@@ -917,6 +926,15 @@ int main(int argc, char **argv) {
                 break;
             case OPT_LORA_SCALE:
                 params.lora_scale = parse_scale(optarg, "lora scale");
+                break;
+            case OPT_ADALN_LORA:
+                params.adaln_lora_path = optarg;
+                break;
+            case OPT_ADALN_LORA_SCALE:
+                params.adaln_lora_scale = parse_scale(optarg, "adaln lora scale");
+                break;
+            case OPT_ADALN_CURVE_MODEL:
+                params.adaln_curve_path = optarg;
                 break;
             case OPT_LORA_STEPS: {
                 int steps = parse_int(optarg, "lora steps");
