@@ -7,9 +7,9 @@
 H3_LIFT_SCRIPT 指回去；精确 2× 下两者交付同级（2026-11-18 A/B：SSIM 0.957）。
 
 网络实现原样复用作者节点源码（--src 可改路径），不重写数学：
-    ~/models/h3-loras/latent_upscaler/2d_conv_v1_src/minimax_h3_latent_upscaler_2d.py
+    ~/models/h3-loras/upscaler/latent_upscaler/2d_conv_v1_src/minimax_h3_latent_upscaler_2d.py
 权重默认：
-    ~/models/h3-loras/latent_upscaler/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors
+    ~/models/h3-loras/upscaler/latent_upscaler/minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors
 
 三条规矩：header 重打包（52 字节头里的 v_h/v_w 是引擎读张量的依据，网格不符直接
 报错）、双重逐通道归一化（dump 已是 host 归一化，节点工作点在其之上再 (x-mean)/std）、
@@ -34,9 +34,9 @@ from safetensors.torch import load_file
 MAGIC = 0x4E493348  # "H3IN"
 HEADER = 52
 HOME = os.path.expanduser("~")
-WEIGHTS = os.path.join(HOME, "models/h3-loras/latent_upscaler",
+WEIGHTS = os.path.join(HOME, "models/h3-loras/upscaler/latent_upscaler",
                        "minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors")
-SRC = os.path.join(HOME, "models/h3-loras/latent_upscaler/2d_conv_v1_src",
+SRC = os.path.join(HOME, "models/h3-loras/upscaler/latent_upscaler/2d_conv_v1_src",
                    "minimax_h3_latent_upscaler_2d.py")
 
 # Ref2VA/video_vae/config.json 的 24 通道 latents_mean / latents_std。

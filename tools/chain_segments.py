@@ -30,12 +30,12 @@ LORA_TOOLS = ROOT / "tools" / "lora_tools.py"
 OUT = ROOT / "val_chain"
 
 TaoMate = Path("/Users/qitmac001806/models/TaoMate-H3/adapter_model.safetensors")
-Turbo = Path("/Users/qitmac001806/.mlx-serve/loras/h3/minimax_h3_turbo_v4_step600_ema.safetensors")
+Turbo = Path("/Users/qitmac001806/models/h3-loras/acceleration/minimax_turbo_v4/minimax_h3_turbo_v4_step600_ema.safetensors")
 STYLES = {
-    "camera": Path("/Users/qitmac001806/models/h3-loras/minimax-h3-Camera-Motion-lora/camera_motion_h3_lora_v1_3000_pruned.safetensors"),
-    "realism": Path("/Users/qitmac001806/.mlx-serve/loras/h3/h3-realism-people-t2v-i2v-r2v.safetensors"),
-    "motion": Path("/Users/qitmac001806/.mlx-serve/loras/h3/better_motion_h3_lora_v1_500.safetensors"),
-    "anime": Path("/Users/qitmac001806/models/h3-loras/MiniMax-H3-Looping-Sketch-Anime/minimax_h3_looping_sketch_anime_v1.safetensors"),
+    "camera": Path("/Users/qitmac001806/models/h3-loras/style/camera_motion/camera_motion_h3_lora_v1_3000_pruned.safetensors"),
+    "realism": Path("/Users/qitmac001806/models/h3-loras/style/h3-realism-people-t2v-i2v-r2v.safetensors"),
+    "motion": Path("/Users/qitmac001806/models/h3-loras/style/better_motion_h3_lora_v1_500.safetensors"),
+    "anime": Path("/Users/qitmac001806/models/h3-loras/style/looping_sketch_anime/minimax_h3_looping_sketch_anime_v1.safetensors"),
 }
 
 PROMPTS = [

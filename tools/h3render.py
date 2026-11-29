@@ -40,7 +40,7 @@ H3_BIN = os.path.join(H3_DIR, "h3")
 # 2026-11-20 默认底模型：Singularity-sharded（4 步成立的权重；flex6 实测脸更清楚，
 # 见 SKILL.md「已知局限」7）。老项目要复现旧片，显式传 model=~/models/MiniMax-H3。
 MODEL = os.path.expanduser("~/models/MiniMax-H3-Singularity-sharded")
-LORA_DIR = os.path.expanduser("~/models/h3-loras/pika")
+LORA_DIR = os.path.expanduser("~/models/h3-loras/acceleration/pika_flex")
 # Derived-state cache root. Read-only by default (the engine only writes when
 # H3_INT8_CACHE_WRITE=1, which build() strips unless H3_ALLOW_INT8_CACHE is set).
 # A cache miss is harmless: the engine just re-quantizes in memory.
@@ -49,10 +49,10 @@ INT8_CACHE = os.path.expanduser("~/models/h3-cache")
 # 绝对路径会被 os.path.join 原样保留。turbo 权重只在二采尾出现，跑 2 步。
 TAIL_LORAS = {
     "fl2va": os.path.expanduser(
-        "~/models/h3-loras/open_regenerate_2k/"
+        "~/models/h3-loras/refiner/open_regenerate_2k/"
         "pika_turbo_fl2va_plus_regenerate_r16.safetensors"),
     "ref2va": os.path.expanduser(
-        "~/models/h3-loras/open_regenerate_2k/"
+        "~/models/h3-loras/refiner/open_regenerate_2k/"
         "pika_turbo_ref2va_plus_regenerate_r16.safetensors"),
 }
 # pika flex 融合件：**只在二采尾 2 步用**（用户 2026-11-20 定稿）。
@@ -60,17 +60,17 @@ TAIL_LORAS = {
 # 单文件、不分路由（plus_regenerate 系列）；绝对路径会被 os.path.join 原样保留。
 FLEX_FUSED_LORAS = {
     "fl2va": os.path.expanduser(
-        "~/models/h3-loras/open_regenerate_2k/"
+        "~/models/h3-loras/refiner/open_regenerate_2k/"
         "pika_flex_plus_regenerate_r16.safetensors"),
     "ref2va": os.path.expanduser(
-        "~/models/h3-loras/open_regenerate_2k/"
+        "~/models/h3-loras/refiner/open_regenerate_2k/"
         "pika_flex_plus_regenerate_r16.safetensors"),
 }
 # pi-H3（Lakonik/ComfyUI-piFlow）2/4 步蒸馏适配器，非 DWD 版。
 # DWD 版在最后一步直出像素、跳过 VAE 解码器，需要 h3.c 没有的 pixel head，
 # 本档只接非 DWD 版（仍走正常 VAE 解码）。FL2VA only（pi-H3 只有 FL2VA 模型）。
 # 权重需自行下载到该目录，见 outputs/... 的说明；文件缺失时 resolve() 会报错。
-PI_LORA_DIR = os.path.expanduser("~/models/h3-loras/pi_h3")
+PI_LORA_DIR = os.path.expanduser("~/models/h3-loras/acceleration/pi_h3")
 PI_LORAS = {
     2: os.path.join(PI_LORA_DIR, "pi_h3_2step_adapter.safetensors"),
     4: os.path.join(PI_LORA_DIR, "pi_h3_4step_adapter.safetensors"),

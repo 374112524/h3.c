@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path("/Users/qitmac001806/h3.c")
 H3 = ROOT / "h3"
 MODEL = Path("/Users/qitmac001806/models/MiniMax-H3")
-TURBO = Path("/Users/qitmac001806/.mlx-serve/loras/h3/minimax_h3_turbo_v4_step600_ema.safetensors")
+TURBO = Path("/Users/qitmac001806/models/h3-loras/acceleration/minimax_turbo_v4/minimax_h3_turbo_v4_step600_ema.safetensors")
 OUT = ROOT / "val_opt"
 PROMPT = ("A red fox walks through fresh snow in a pine forest, camera tracking alongside, "
           "fast paw movement, snow crunching. overall_soundscape: soft wind and snow crunch.")

@@ -119,12 +119,12 @@ static int apply_file(const char *upscaler_path,
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--apply"))
         return apply_file(
-            "/Users/qitmac001806/models/h3-loras/latent_upscaler/"
+            "/Users/qitmac001806/models/h3-loras/upscaler/latent_upscaler/"
             "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
             argv[2], argv[3]);
     const char *path = argc > 1
                            ? argv[1]
-                           : "/Users/qitmac001806/models/h3-loras/latent_upscaler/"
+                           : "/Users/qitmac001806/models/h3-loras/upscaler/latent_upscaler/"
                              "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors";
     const char *shaders = argc > 2 ? argv[2] : "h3_shaders.metal";
     char error[512] = {0};
