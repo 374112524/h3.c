@@ -2633,6 +2633,24 @@ static int pdd_prepare_heads(h3_dit *dit, char *error, size_t error_size) {
     return 1;
 }
 
+/* A draft or tail pass evaluates a slice of the grid the bank was built for, so
+ * the same fused heads are the trained ones for those knots. Re-deriving the
+ * bank from the slice's own step count looks for a different regrouping of the
+ * trained intervals and would discard heads that match every knot exactly. */
+static int pdd_covers_slice(const h3_dit *dit) {
+    if (!dit->pdd_heads) return 0;
+    if (fabsf(dit->sigmas.video_shift - dit->pdd_video_shift) > 1e-4f ||
+        fabsf(dit->sigmas.audio_shift - dit->pdd_audio_shift) > 1e-4f) return 0;
+    for (int step = 0; step < dit->sigmas.steps; step++) {
+        int covered = 0;
+        for (int block = 0; block < dit->pdd_heads; block++)
+            if (fabsf(dit->sigmas.video[step] -
+                      dit->pdd_video_bounds[block]) <= 2e-4f) covered = 1;
+        if (!covered) return 0;
+    }
+    return 1;
+}
+
 /* Fused head of the block that owns a denoising step. The sampler evaluates
  * step i at the grid knot that starts block i, so the sigma identifies it even
  * on a non-uniform regrouping. */
@@ -4387,6 +4405,7 @@ int h3_dit_slice_schedule(h3_dit *dit, const h3_sigma_schedule *sigmas,
     dit->sigmas = *sigmas;
     dit->core_forward_count = 0;
     dit->core_residual_ready = 0;
+    if (pdd_covers_slice(dit)) return 1;
     if (!pdd_prepare_heads(dit, error, error_size)) return 0;
     return 1;
 }
@@ -4484,6 +4503,7 @@ int h3_dit_reprepare_layout(h3_dit *dit, const h3_layout *layout,
             configure_gate_ranked_blocks(dit);
             h3_dit_schedule_prune(dit->schedule, dit->block_active,
                                   H3_DIT_BLOCKS);
+            if (!pdd_prepare_heads(dit, error, error_size)) return 0;
         }
     }
     int ok = prepare_rope(dit, error, error_size);
