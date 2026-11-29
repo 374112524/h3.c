@@ -8,9 +8,10 @@
  *
  * Pixel contract (validated against outputs/vtsr/vtsr.m, bit-identical):
  *   HQ wants kCVPixelFormatType_64RGBAHalf ('RGhA') with values in [0,1].
- *   inputType=image, usePrecomputedFlow=NO, one frame at a time with
- *   submissionMode=Random and NO retained previous-frame pair. Retaining the
- *   previous pair would keep a full 4x RGBA16F buffer alive per frame.
+ *   The default image backend uses one frame at a time, Random submission and
+ *   no retained previous-frame pair. H3_SUPERRES_HQ4_VIDEO=1 opts into the video
+ *   backend: it retains one previous source/output pair and submits Sequential
+ *   frames, trading one 4x RGBA16F buffer for temporal reprojection.
  *
  * Build: see Makefile (LIB_M, FRAMEWORKS, weak VideoToolbox link).
  */
@@ -54,6 +55,17 @@ static CVPixelBufferRef h3_sr_make_pb(size_t w, size_t h) {
     CVReturn r = CVPixelBufferCreate(kCFAllocatorDefault, w, h, H3_SR_FMT,
                                      (__bridge CFDictionaryRef)attrs, &pb);
     return (r == kCVReturnSuccess && pb) ? pb : NULL;
+}
+
+static int h3_sr_video_mode(void) {
+    const char *value = getenv("H3_SUPERRES_HQ4_VIDEO");
+    return value && strcmp(value, "0") != 0;
+}
+
+static VTSuperResolutionScalerConfigurationInputType h3_sr_input_type(void) {
+    return h3_sr_video_mode() ?
+        VTSuperResolutionScalerConfigurationInputTypeVideo :
+        VTSuperResolutionScalerConfigurationInputTypeImage;
 }
 
 /* Packed RGB f32 [0,1] -> RGBA16F [0,1]. */
@@ -122,10 +134,14 @@ int h3_superres_hq4_preflight(int width, int height, char *err,
         return 1;
     }
     if (width < 16 || height < 16 ||
-        width > H3_SR_MAX_INPUT_SIDE || height > H3_SR_MAX_INPUT_SIDE) {
+        width > H3_SR_MAX_INPUT_SIDE || height > H3_SR_MAX_INPUT_SIDE ||
+        (h3_sr_video_mode() && height > 1080)) {
         h3_sr_set_err(err, err_size,
-                      "HQ 4x input must be within 16..1920 on each side "
-                      "(the 1920 cap applies to the input, not the 4x output)");
+                      h3_sr_video_mode() ?
+                          "HQ 4x video input must be within 16..1920 wide "
+                          "and 16..1080 high" :
+                          "HQ 4x input must be within 16..1920 on each side "
+                          "(the 1920 cap applies to the input, not the 4x output)");
         return 2;
     }
     int status = 0;
@@ -135,7 +151,7 @@ int h3_superres_hq4_preflight(int width, int height, char *err,
                 initWithFrameWidth:(NSInteger)width
                         frameHeight:(NSInteger)height
                        scaleFactor:H3_SUPERRES_HQ4_SCALE
-                         inputType:VTSuperResolutionScalerConfigurationInputTypeImage
+                         inputType:h3_sr_input_type()
                 usePrecomputedFlow:NO
              qualityPrioritization:VTSuperResolutionScalerConfigurationQualityPrioritizationNormal
                           revision:[VTSuperResolutionScalerConfiguration defaultRevision]];
@@ -187,7 +203,7 @@ int h3_superres_hq4_f32(const float *src, int frames, int width, int height,
                 initWithFrameWidth:(NSInteger)in_w
                         frameHeight:(NSInteger)in_h
                        scaleFactor:H3_SUPERRES_HQ4_SCALE
-                         inputType:VTSuperResolutionScalerConfigurationInputTypeImage
+                         inputType:h3_sr_input_type()
                 usePrecomputedFlow:NO
              qualityPrioritization:VTSuperResolutionScalerConfigurationQualityPrioritizationNormal
                           revision:[VTSuperResolutionScalerConfiguration defaultRevision]];
@@ -200,6 +216,9 @@ int h3_superres_hq4_f32(const float *src, int frames, int width, int height,
         }
 
         if (!rc) {
+            const int video = h3_sr_video_mode();
+            VTFrameProcessorFrame *previous_source = nil;
+            VTFrameProcessorFrame *previous_output = nil;
             for (int i = 0; i < frames; i++) @autoreleasepool {
                 CVPixelBufferRef src_pb = h3_sr_make_pb(in_w, in_h);
                 CVPixelBufferRef dst_pb = h3_sr_make_pb(out_w, out_h);
@@ -219,14 +238,15 @@ int h3_superres_hq4_f32(const float *src, int frames, int width, int height,
                     VTFrameProcessorFrame *df =
                         [[VTFrameProcessorFrame alloc] initWithBuffer:dst_pb
                                                   presentationTimeStamp:pts];
-                    /* No previous-frame pair: image backend, one frame at a time. */
                     VTSuperResolutionScalerParameters *params =
                         [[VTSuperResolutionScalerParameters alloc]
                             initWithSourceFrame:sf
-                                  previousFrame:nil
-                             previousOutputFrame:nil
+                                  previousFrame:video ? previous_source : nil
+                             previousOutputFrame:video ? previous_output : nil
                                     opticalFlow:nil
-                                 submissionMode:VTSuperResolutionScalerParametersSubmissionModeRandom
+                                 submissionMode:video ?
+                                     VTSuperResolutionScalerParametersSubmissionModeSequential :
+                                     VTSuperResolutionScalerParametersSubmissionModeRandom
                                destinationFrame:df];
                     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                     __block NSError *frame_error = nil;
@@ -250,6 +270,9 @@ int h3_superres_hq4_f32(const float *src, int frames, int width, int height,
                         h3_sr_set_err(err, err_size,
                                       "HQ 4x output conversion failed");
                         rc = 18;
+                    } else if (video) {
+                        previous_source = sf;
+                        previous_output = df;
                     }
                 }
                 if (src_pb) CVPixelBufferRelease(src_pb);

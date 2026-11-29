@@ -10,9 +10,9 @@
 typedef enum {
     H3_SUPERRES_OFF = 0,
     /* Apple VideoToolbox VTFrameProcessor HQ super-resolution, integer 4x.
-     * inputType=image (single frame, no temporal references): H3 VAE frames
-     * have no sub-pixel jitter / depth / ground-truth motion, so the video
-     * backend would reproject unrelated history into the current frame. */
+     * inputType=image (single frame, no temporal references) by default:
+     * H3_SUPERRES_HQ4_VIDEO=1 opts into the video backend with one previous
+     * source/output pair and Sequential submission. */
     H3_SUPERRES_HQ4 = 1
 } h3_superres_mode;
 

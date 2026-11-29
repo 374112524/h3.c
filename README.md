@@ -592,13 +592,19 @@ many players only handle 8-bit 4:2:0 H.264.
   weak-linked so the binary still launches on older macOS. On an unsupported
   system, or before the on-device ML model has been downloaded, `--superres hq4`
   fails a preflight **before** generation starts instead of wasting a render.
-- `inputType=image` (single frame, no temporal references) is deliberate. H3 VAE
-  frames carry no sub-pixel jitter, depth or ground-truth motion, so the video
-  backend would reproject unrelated history into the current frame (the same
-  failure mode as MetalFX Temporal on these frames).
-- The HQ input must be at most 1920 on each side; that cap applies to the input,
-  not the 4x output. Output is always exactly 4x with no cover/fit resampling -
-  use an external scaler when the delivery size differs.
+- `inputType=image` (single frame, no temporal references) is deliberate and
+  remains the default. H3 VAE frames carry no sub-pixel jitter, depth or
+  ground-truth motion, so the video backend can reproject unrelated history.
+  `H3_SUPERRES_HQ4_VIDEO=1` is an experimental opt-in to the Video backend with
+  one previous source/output pair and Sequential submission. A same-source
+  56-frame 896x512 A/B did not improve temporal stability: luma MAD fell 4.2%,
+  but high-frequency temporal MAD rose 4.1% overall and 13.6% on static wood;
+  it also softened face/fur, darkened mean luma by 7.1%, and cost 28.6% more
+  time. Keep it off for H3 output.
+- The HQ image input must be at most 1920 on each side; the video input is at
+  most 1920x1080. The cap applies to the input, not the 4x output. Output is
+  always exactly 4x with no cover/fit resampling - use an external scaler when
+  the delivery size differs.
 - The `h3_superres_hq4_rgb24` API stays bit-identical to the standalone
   `outputs/vtsr/vtsr.m --mode hq --type image` tool (it is a thin u8 wrapper
   over the float core; verified 0 differing bytes on a same-source frame).
