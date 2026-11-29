@@ -71,6 +71,9 @@ h3_metal_tests: tests/test_metal.o $(LIB_OBJ)
 h3_bf16_tests: tests/test_bf16.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
+h3_hadamard_test: tests/test_hadamard.o $(LIB_OBJ)
+	$(CC) -o $@ $^ $(LDLIBS)
+
 h3_tokenizer_tests: tests/test_tokenizer.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
@@ -153,7 +156,7 @@ h3_bench_audio_vae: tests/bench_audio_vae.o $(LIB_OBJ)
 h3_semantic_vae_test: tests/test_semantic_vae.o $(LIB_OBJ)
 	$(CC) -o $@ $^ $(LDLIBS)
 
-test: h3_tests h3_metal_tests h3_bf16_tests h3_tokenizer_tests h3_text_tests \
+test: h3_tests h3_metal_tests h3_bf16_tests h3_hadamard_test h3_tokenizer_tests h3_text_tests \
 	h3_audio_gpu_tests h3_weight_round_tests h3_lora_tests \
 	h3_real_audio_vae_test \
 	h3_real_audio_encoder_test \
@@ -170,6 +173,7 @@ test: h3_tests h3_metal_tests h3_bf16_tests h3_tokenizer_tests h3_text_tests \
 	else \
 		echo "skip: MLX toy-block fixtures are not installed"; \
 	fi
+	./h3_hadamard_test
 	@if test -f MiniMax-H3/tokenizer/tokenizer.json; then \
 		./h3_tokenizer_tests MiniMax-H3/tokenizer/tokenizer.json; \
 	else \

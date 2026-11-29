@@ -1148,8 +1148,24 @@ static void *read_stream_layer_thread(void *opaque) {
     return NULL;
 }
 
+static int int8_hadamard_enabled(void) {
+    const char *value = getenv("H3_INT8_HADAMARD");
+    return !value || strcmp(value, "0") != 0;
+}
+
+static int int8_qkv_hadamard_enabled(void) {
+    const char *value = getenv("H3_INT8_HADAMARD_QKV");
+    return value && strcmp(value, "0") != 0;
+}
+
 static int quantize_block_mlp(h3_dit *dit, h3_dit_block *block,
                               char *error, size_t error_size) {
+    const int hadamard = int8_hadamard_enabled();
+    if (hadamard && dit->keep_bf16_mlp) {
+        fail(error, error_size,
+             "H3_INT8_HADAMARD does not support BF16 MLP diagnostics");
+        return 0;
+    }
     block->fc1_int8 = h3_gpu_tensor_new_i8(
         dit->gpu, (size_t)FFN * 2 * HIDDEN);
     block->fc1_scales = h3_gpu_tensor_new_f32(dit->gpu, FFN * 2);
@@ -1162,6 +1178,8 @@ static int quantize_block_mlp(h3_dit *dit, h3_dit_block *block,
              h3_gpu_quantize_weight_int8(
                  dit->gpu, block->fc1_int8, block->fc1_scales, block->fc1,
                  FFN * 2, HIDDEN) &&
+             (!hadamard || h3_gpu_hadamard_rotate_bf16_blocks128(
+                 dit->gpu, block->fc2, HIDDEN, FFN)) &&
              h3_gpu_quantize_weight_int8(
                  dit->gpu, block->fc2_int8, block->fc2_scales, block->fc2,
                  HIDDEN, FFN) &&
@@ -1180,11 +1198,19 @@ static int quantize_block_mlp(h3_dit *dit, h3_dit_block *block,
 
 static int quantize_block_qkv(h3_dit *dit, h3_dit_block *block,
                               char *error, size_t error_size) {
+    const int hadamard = int8_qkv_hadamard_enabled();
+    if (hadamard && dit->keep_bf16_qkv) {
+        fail(error, error_size,
+             "H3_INT8_HADAMARD_QKV does not support BF16 QKV diagnostics");
+        return 0;
+    }
     block->qkv_int8 = h3_gpu_tensor_new_i8(
         dit->gpu, (size_t)INNER * 3 * HIDDEN);
     block->qkv_scales = h3_gpu_tensor_new_f32(dit->gpu, INNER * 3);
     int ok = block->qkv_int8 && block->qkv_scales &&
              h3_gpu_begin(dit->gpu) &&
+             (!hadamard || h3_gpu_hadamard_rotate_bf16_qkv(
+                 dit->gpu, block->qkv, INNER * 3, HIDDEN)) &&
              h3_gpu_quantize_weight_int8(
                  dit->gpu, block->qkv_int8, block->qkv_scales, block->qkv,
                  INNER * 3, HIDDEN) &&
@@ -1857,7 +1883,7 @@ static void int8_cache_setup(h3_dit *dit) {
     if (!dit->int8_mlp || !dit->int8_qkv || !dit->int8_attention_out) return;
     if (dit->ssd_streaming || dit->keep_bf16_qkv ||
         dit->keep_bf16_attention_out || dit->keep_bf16_mlp) return;
-    char variant[400];
+    char variant[512];
     if (dit->lora) {
         const char *path = h3_lora_path(dit->lora);
         struct stat status;
@@ -1870,6 +1896,16 @@ static void int8_cache_setup(h3_dit *dit) {
                  path ? path : "?", size, seconds, h3_lora_scale(dit->lora));
     } else {
         snprintf(variant, sizeof(variant), "int8-v1|lora=none");
+    }
+    if (int8_hadamard_enabled()) {
+        char rotated[sizeof(variant)];
+        snprintf(rotated, sizeof(rotated), "%s|hadamard128", variant);
+        snprintf(variant, sizeof(variant), "%s", rotated);
+    }
+    if (int8_qkv_hadamard_enabled()) {
+        char rotated[sizeof(variant)];
+        snprintf(rotated, sizeof(rotated), "%s|qkvhadamard128", variant);
+        snprintf(variant, sizeof(variant), "%s", rotated);
     }
     if (!h3_cache_directory(dit->weights, variant, dit->int8_cache_dir,
                             sizeof(dit->int8_cache_dir))) return;
@@ -3640,6 +3676,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         const h3_gpu_tensor *next_modulation = h3_dit_schedule_block(
             dit->schedule, next_index);
         int fuse_int8_qkv_input = dit->int8_qkv &&
+            !int8_qkv_hadamard_enabled() &&
             !dit->use_slower_unfused_int8_inputs &&
             !getenv("H3_DISABLE_INT8_QKV") &&
             !getenv("H3_DISABLE_FUSED_INT8_QKV_INPUT");

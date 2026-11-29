@@ -653,6 +653,11 @@ int h3_gpu_quantize_weight_int8(h3_gpu *gpu, h3_gpu_tensor *output,
                                 h3_gpu_tensor *scales,
                                 const h3_gpu_tensor *input, uint32_t rows,
                                 uint32_t columns);
+/* In-place normalized Hadamard rotation over contiguous 128-channel K blocks. */
+int h3_gpu_hadamard_rotate_bf16_blocks128(h3_gpu *gpu, h3_gpu_tensor *weight,
+                                         uint32_t rows, uint32_t columns);
+int h3_gpu_hadamard_rotate_bf16_qkv(h3_gpu *gpu, h3_gpu_tensor *weight,
+                                   uint32_t rows, uint32_t columns);
 int h3_gpu_linear_int8_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                             h3_gpu_tensor *quantized_input,
                             h3_gpu_tensor *input_scales,

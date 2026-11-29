@@ -1886,6 +1886,131 @@ kernel void h3_fc1_swiglu_bf16_nax_r128_morton4(
     }
 }
 
+/* Eight independent normalized block-128 Hadamard transforms. Each thread owns
+ * one block and two butterfly pairs per stage, so the 1024-value group needs
+ * only seven threadgroup barriers. */
+inline void h3_hadamard128_x8(threadgroup float *tile, uint tid) {
+    const uint block = tid % 8;
+    const uint pair0 = tid / 8;
+    const uint base = block * 128;
+    for (uint stride = 1; stride < 128; stride <<= 1) {
+        for (uint pair = pair0; pair < 64; pair += 32) {
+            const uint i = (pair / stride) * (2 * stride) +
+                           (pair & (stride - 1));
+            const uint j = i + stride;
+            const float a = tile[base + i];
+            const float b = tile[base + j];
+            tile[base + i] = a + b;
+            tile[base + j] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void h3_hadamard_rotate_bf16_blocks128(
+                           device bfloat *weight [[buffer(0)]],
+                           constant linear_args &args [[buffer(1)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]]) {
+    if (row >= args.rows || args.input_dim % 1024 != 0) return;
+    threadgroup float tile[1024];
+    const uint groups = args.input_dim / 1024;
+    const float inverse = rsqrt(128.0f);
+    for (uint group = 0; group < groups; group++) {
+        const uint start = row * args.input_dim + group * 1024;
+        for (uint index = tid; index < 1024; index += 256)
+            tile[index] = float(weight[start + index]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        h3_hadamard128_x8(tile, tid);
+        for (uint index = tid; index < 1024; index += 256)
+            weight[start + index] = bfloat(tile[index] * inverse);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+inline void h3_hadamard_many128(threadgroup float *tile, uint blocks,
+                                uint tid) {
+    const uint pairs = blocks * 64;
+    for (uint stride = 1; stride < 128; stride <<= 1) {
+        for (uint linear = tid; linear < pairs; linear += 256) {
+            const uint block = linear / 64;
+            const uint pair = linear % 64;
+            const uint i = (pair / stride) * (2 * stride) +
+                           (pair & (stride - 1));
+            const uint j = i + stride;
+            const uint base = block * 128;
+            const float a = tile[base + i];
+            const float b = tile[base + j];
+            tile[base + i] = a + b;
+            tile[base + j] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void h3_hadamard_rotate_bf16_qkv(
+                           device bfloat *weight [[buffer(0)]],
+                           constant linear_args &args [[buffer(1)]],
+                           uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_position_in_threadgroup]]) {
+    if (row >= args.rows || args.input_dim != 5376) return;
+    threadgroup float tile[5376];
+    const uint start = row * args.input_dim;
+    for (uint index = tid; index < args.input_dim; index += 256)
+        tile[index] = float(weight[start + index]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    h3_hadamard_many128(tile, 42, tid);
+    const float inverse = rsqrt(128.0f);
+    for (uint index = tid; index < args.input_dim; index += 256)
+        weight[start + index] = bfloat(tile[index] * inverse);
+}
+
+kernel void h3_quantize_bf16_int8_rows_hadamard_qkv(
+                           device const bfloat *input [[buffer(0)]],
+                           device int8_t *output [[buffer(1)]],
+                           device float *scales [[buffer(2)]],
+                           constant int8_quant_args &args [[buffer(3)]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           ushort simdgroup
+                               [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]],
+                           uint row [[threadgroup_position_in_grid]]) {
+    if (row >= args.rows) {
+        device char4 *output4 = reinterpret_cast<device char4 *>(output);
+        const uint vectors = args.columns / 4;
+        for (uint vector = tid; vector < vectors; vector += 256)
+            output4[row * vectors + vector] = char4(0);
+        if (tid == 0) scales[row] = 1.0f / 127.0f;
+        return;
+    }
+    threadgroup float tile[5376];
+    threadgroup float scratch[8];
+    const uint start = row * args.columns;
+    for (uint index = tid; index < args.columns; index += 256)
+        tile[index] = float(input[start + index]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    h3_hadamard_many128(tile, 42, tid);
+    const float inverse = rsqrt(128.0f);
+    float local_max = 0.0f;
+    for (uint index = tid; index < args.columns; index += 256)
+        local_max = max(local_max, fabs(tile[index] * inverse));
+    const float max_abs = h3_int8_reduce_max(
+        local_max, scratch, simdgroup, lane);
+    const float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
+    const float quant_inverse = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
+    if (tid == 0) scales[row] = scale;
+    device char4 *output4 = reinterpret_cast<device char4 *>(output);
+    const uint vectors = args.columns / 4;
+    for (uint vector = tid; vector < vectors; vector += 256) {
+        const uint index = vector * 4;
+        const int4 value = int4(rint(float4(
+            tile[index], tile[index + 1], tile[index + 2], tile[index + 3]) *
+            (quant_inverse * inverse)));
+        output4[start / 4 + vector] =
+            char4(clamp(value, int4(-127), int4(127)));
+    }
+}
+
 /* Draw Things/ccv-style dynamic symmetric row quantization. Weight rows are
  * checkpoint output channels; activation rows include zero-padded M tails so
  * the int8 matmuls can keep a fully static 128x128x128 descriptor. */
@@ -2094,6 +2219,56 @@ kernel void h3_quantize_bf16_int8_groups(
             output4[start + local] =
                 char4(clamp(quantized, int4(-127), int4(127)));
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void h3_quantize_bf16_int8_groups_hadamard128(
+                           device const bfloat *input [[buffer(0)]],
+                           device int8_t *output [[buffer(1)]],
+                           device float *scales [[buffer(2)]],
+                           constant int8_group_quant_args &args [[buffer(3)]],
+                           uint tid [[thread_position_in_threadgroup]],
+                           ushort simdgroup
+                               [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]],
+                           uint row [[threadgroup_position_in_grid]]) {
+    const uint vectors_per_row = args.columns / 4;
+    const uint vectors_per_group = args.group_size / 4;
+    const uint vector_base = row * vectors_per_row;
+    device const bfloat4 *input4 =
+        reinterpret_cast<device const bfloat4 *>(input);
+    device char4 *output4 = reinterpret_cast<device char4 *>(output);
+    if (row >= args.rows) {
+        for (uint column = tid; column < vectors_per_row; column += 256)
+            output4[vector_base + column] = char4(0);
+        for (uint group = tid; group < args.groups; group += 256)
+            scales[row * args.groups + group] = 1.0f;
+        return;
+    }
+    threadgroup float tile[1024];
+    threadgroup float scratch[8];
+    const float inverse = rsqrt(128.0f);
+    for (uint group = 0; group < args.groups; group++) {
+        const uint start = vector_base + group * vectors_per_group;
+        const float4 value = float4(input4[start + tid]);
+        tile[tid * 4] = value.x * inverse;
+        tile[tid * 4 + 1] = value.y * inverse;
+        tile[tid * 4 + 2] = value.z * inverse;
+        tile[tid * 4 + 3] = value.w * inverse;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        h3_hadamard128_x8(tile, tid);
+        float local_max = max(max(fabs(tile[tid * 4]), fabs(tile[tid * 4 + 1])),
+                              max(fabs(tile[tid * 4 + 2]), fabs(tile[tid * 4 + 3])));
+        const float max_abs = h3_int8_reduce_max(
+            local_max, scratch, simdgroup, lane);
+        const float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
+        const float quant_inverse = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
+        if (tid == 0) scales[row * args.groups + group] = scale;
+        const int4 quantized = int4(rint(float4(
+            tile[tid * 4], tile[tid * 4 + 1],
+            tile[tid * 4 + 2], tile[tid * 4 + 3]) * quant_inverse));
+        output4[start + tid] = char4(clamp(quantized, int4(-127), int4(127)));
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

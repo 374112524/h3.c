@@ -1868,6 +1868,20 @@ about 0.2-0.8% without changing any output byte. Larger sequences retain the
 measured 256-thread kernel. `--use-slower-grouped-quantizer` forces the latter
 at every size for A/B comparison.
 
+FC2 W8A8 uses an experimental normalized block-128 Hadamard rotation by default.
+It transforms BF16 FC2 weights before quantization and fuses the matching
+transform into the 1,024-channel activation quantizer. Set
+`H3_INT8_HADAMARD=0` to restore the previous unrotated baseline; rotated and
+unrotated weights use separate cache variants. In a three-forward 1344x768 latent A/B it reduced video relL2
+from 3.84% to 3.57% and audio relL2 from 9.40% to 8.03% with unchanged forward
+time. A 480p/56-frame PDD8 render improved PSNR/SSIM against the BF16 projection
+reference from 28.27 dB / 0.9298 to 29.27 dB / 0.9393. FC2 rotation is now the
+default. `H3_INT8_HADAMARD_QKV=1` enables a separate QKV block-128 prototype;
+it improved three-forward video relL2 from 3.57% to 3.40% but worsened audio
+from 8.03% to 9.52% with +0.83% forward time, so QKV rotation remains opt-in.
+Attention-output rotation is not implemented. See
+`outputs/hadamard_ab/report.md`.
+
 The native baseline targets the original `FL2VA/` and `Ref2VA/` checkpoint
 trees. Model phases are loaded and released separately so the 33B transformer,
 Qwen encoder, and decoders never have to coexist in unified memory.

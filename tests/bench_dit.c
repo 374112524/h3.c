@@ -2155,6 +2155,7 @@ int main(int argc, char **argv) {
                seconds() - step_start);
     }
     double forward_seconds = seconds() - forward_start;
+    dump_recurrence_latent("forward", 0, video_velocity, audio_velocity);
     printf("DiT %ux%u load %.3fs, %zu forwards %.3fs, combined %.3fs; "
            "hashes video %016llx audio %016llx\n",
            (unsigned)CANVAS_W, (unsigned)CANVAS_H,

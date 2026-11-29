@@ -18,6 +18,16 @@
 #include <time.h>
 #include <unistd.h>
 
+static BOOL h3_int8_hadamard_enabled(void) {
+    const char *value = getenv("H3_INT8_HADAMARD");
+    return !value || strcmp(value, "0") != 0;
+}
+
+static BOOL h3_int8_qkv_hadamard_enabled(void) {
+    const char *value = getenv("H3_INT8_HADAMARD_QKV");
+    return value && strcmp(value, "0") != 0;
+}
+
 @class H3GPU;
 @interface H3Tensor : NSObject
 @property(nonatomic, strong) id<MTLBuffer> buffer;
@@ -507,7 +517,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_quantize_bf16_int8_rows_scalar"];
             [names addObject:
                 @"h3_quantize_bf16_int8_head_major_to_rows_cached"];
+            [names addObject:@"h3_hadamard_rotate_bf16_blocks128"];
+            [names addObject:@"h3_hadamard_rotate_bf16_qkv"];
+            [names addObject:@"h3_quantize_bf16_int8_rows_hadamard_qkv"];
             [names addObject:@"h3_quantize_bf16_int8_groups"];
+            [names addObject:@"h3_quantize_bf16_int8_groups_hadamard128"];
             [names addObject:@"h3_quantize_bf16_int8_groups_scalar"];
             [names addObject:@"h3_quantize_bf16_int8_groups_scalar128"];
             [names addObject:
@@ -4832,7 +4846,11 @@ static int h3_gpu_quantize_bf16_int8_rows(
     BOOL vector_quantizer =
         [label isEqualToString:@"int8 MLP FC2 input"] ||
         getenv("H3_INT8_VECTOR_QUANT");
-    NSString *kernel = vector_quantizer ?
+    const int qkv_hadamard = columns == 5376 &&
+        [label isEqualToString:@"int8 QKV input"] &&
+        h3_int8_qkv_hadamard_enabled();
+    NSString *kernel = qkv_hadamard ?
+        @"h3_quantize_bf16_int8_rows_hadamard_qkv" : vector_quantizer ?
         @"h3_quantize_bf16_int8_rows" :
         @"h3_quantize_bf16_int8_rows_scalar";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, kernel);
@@ -4934,13 +4952,16 @@ static int h3_gpu_quantize_bf16_int8_groups(
     if (cache_override)
         cached128 = cached128 && *cache_override &&
             strcmp(cache_override, "0");
-    NSString *kernel = getenv("H3_INT8_VECTOR_QUANT") ?
+    const int hadamard = h3_int8_hadamard_enabled() &&
+                         group_size == 1024;
+    NSString *kernel = hadamard ? @"h3_quantize_bf16_int8_groups_hadamard128" :
+        getenv("H3_INT8_VECTOR_QUANT") ?
         @"h3_quantize_bf16_int8_groups" : cached128 ?
         @"h3_quantize_bf16_int8_groups_scalar128_cached" : scalar128 ?
         @"h3_quantize_bf16_int8_groups_scalar128" :
         @"h3_quantize_bf16_int8_groups_scalar";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, kernel);
-    NSUInteger threads = scalar128 ? 128u : 256u;
+    NSUInteger threads = hadamard ? 256u : scalar128 ? 128u : 256u;
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < threads) {
         h3_gpu_set_error(gpu,
                          @"device cannot dispatch grouped M5 int8 quantizer");
@@ -4959,6 +4980,66 @@ static int h3_gpu_quantize_bf16_int8_groups(
         [encoder setBytes:&args length:sizeof(args) atIndex:3];
         [encoder dispatchThreadgroups:MTLSizeMake(dispatch_rows, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
+}
+
+int h3_gpu_hadamard_rotate_bf16_blocks128(h3_gpu *opaque,
+                                         h3_gpu_tensor *weight,
+                                         uint32_t rows, uint32_t columns) {
+    H3GPU *gpu = GPU(opaque);
+    if (!gpu || !rows || !columns || (columns % 1024) ||
+        !h3_gpu_require_bf16(gpu, weight, (size_t)rows * columns,
+                             @"Hadamard weight") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline =
+        h3_gpu_pipeline(gpu, @"h3_hadamard_rotate_bf16_blocks128");
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
+        h3_gpu_set_error(gpu, @"device cannot dispatch Hadamard rotation");
+        return 0;
+    }
+    linear_args args = {rows, columns, 0, 0};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:0];
+        [encoder setBytes:&args length:sizeof(args) atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
+}
+
+int h3_gpu_hadamard_rotate_bf16_qkv(h3_gpu *opaque,
+                                   h3_gpu_tensor *weight,
+                                   uint32_t rows, uint32_t columns) {
+    H3GPU *gpu = GPU(opaque);
+    if (!gpu || !rows || columns != 5376 ||
+        !h3_gpu_require_bf16(gpu, weight, (size_t)rows * columns,
+                             @"Hadamard QKV weight") ||
+        !h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline =
+        h3_gpu_pipeline(gpu, @"h3_hadamard_rotate_bf16_qkv");
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
+        h3_gpu_set_error(gpu, @"device cannot dispatch QKV Hadamard rotation");
+        return 0;
+    }
+    linear_args args = {rows, columns, 0, 0};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:0];
+        [encoder setBytes:&args length:sizeof(args) atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder endEncoding];
     }
     h3_gpu_stats stats = gpu.stats;
@@ -5182,8 +5263,9 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         float parsed = strtof(clip_value, NULL);
         if (parsed >= 0.1f && parsed <= 1.0f) activation_clip = parsed;
     }
-    BOOL grouped_fc2 = int8_fc2 && !use_int8_row_fc2;
-    BOOL row_fc2_n256 = use_int8_row_fc2 &&
+    const int hadamard = h3_int8_hadamard_enabled();
+    BOOL grouped_fc2 = int8_fc2 && (hadamard || !use_int8_row_fc2);
+    BOOL row_fc2_n256 = !hadamard && use_int8_row_fc2 &&
         getenv("H3_DISABLE_INT8_ROW_FC2_N256") == NULL;
     BOOL grouped_fc2_local = grouped_fc2 &&
         getenv("H3_INT8_GROUP_FC2_THREADGROUP") == NULL;
