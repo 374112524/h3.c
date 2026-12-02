@@ -1033,8 +1033,10 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
                      minimum_steps, H3_MAX_STEPS);
         return 0;
     }
-    if (params->denoise_reuse < 1 || params->denoise_reuse > 3) {
-        h3_set_error(ctx, "denoise reuse must be in [1, 3]");
+    if (params->denoise_reuse < 1 ||
+        params->denoise_reuse > H3_MAX_DENOISE_REUSE) {
+        h3_set_error(ctx, "denoise reuse must be in [1, %d]",
+                     H3_MAX_DENOISE_REUSE);
         return 0;
     }
     if (params->draft_steps < 0 || params->draft_steps > H3_MAX_STEPS) {
@@ -1140,8 +1142,23 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
     }
     if (params->dit_layers < H3_MIN_DIT_LAYERS ||
         params->dit_layers > H3_DEFAULT_DIT_LAYERS) {
-        h3_set_error(ctx, "DiT layers must be in [35, 50]");
+        h3_set_error(ctx, "DiT layers must be in [%d, %d]",
+                     H3_MIN_DIT_LAYERS, H3_DEFAULT_DIT_LAYERS);
         return 0;
+    }
+    if (params->dit_layers < H3_DEFAULT_DIT_LAYERS) {
+        /* Truncating the stack is a documented speed tradeoff (45 "fast", 40
+         * "aggressive"), but it is silent at runtime: a 40-layer run looks
+         * like any other run in the logs and in the output file, and 35..39
+         * are not even in the presets. Say it once per generation so a
+         * depth-induced quality change is never read as a regression in
+         * something else. */
+        fprintf(stderr, "h3: warning: DiT truncated to %u of %u layers; the "
+                "released model uses all %u, so this output will differ from "
+                "a full-depth run\n",
+                (unsigned)params->dit_layers,
+                (unsigned)H3_DEFAULT_DIT_LAYERS,
+                (unsigned)H3_DEFAULT_DIT_LAYERS);
     }
     if (params->core_reuse < 1 || params->core_reuse > 6) {
         h3_set_error(ctx, "core reuse must be in [1, 6]");

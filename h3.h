@@ -17,6 +17,10 @@ extern "C" {
 #define H3_DEFAULT_STEPS 20
 #define H3_DEFAULT_DIT_LAYERS 50
 #define H3_MIN_DIT_LAYERS 35
+/* Denoising steps a single prepared latent may be reused for. The CLI range
+ * must match this exactly: a wider interactive range only defers the rejection
+ * to generation time. */
+#define H3_MAX_DENOISE_REUSE 3
 
 typedef struct h3_ctx h3_ctx;
 typedef struct h3_result h3_result;

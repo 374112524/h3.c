@@ -751,9 +751,13 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         /* An explicit step count wins over the LoRA recommendation. */
         state->params.lora_steps = -1;
     } else if (!strcasecmp(command, "reuse")) {
-        set_integer(argument, "Reuse", 1, 32, &state->params.denoise_reuse);
+        /* H3_MAX_DENOISE_REUSE, not a wider interactive range: the engine
+         * rejects anything above it at generation time, so accepting 4..32
+         * here only moves the failure somewhere less obvious. */
+        set_integer(argument, "Reuse", 1, H3_MAX_DENOISE_REUSE,
+                    &state->params.denoise_reuse);
     } else if (!strcasecmp(command, "layers")) {
-        set_integer(argument, "Layers", H3_MIN_DIT_LAYERS,
+        set_integer(argument, "Layers (bench)", H3_MIN_DIT_LAYERS,
                     H3_DEFAULT_DIT_LAYERS, &state->params.dit_layers);
     } else if (!strcasecmp(command, "core-reuse")) {
         set_integer(argument, "Core reuse", 1, 6, &state->params.core_reuse);
