@@ -1020,8 +1020,10 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
             return 0;
         }
     }
-    if (params->frames < 1 || h3_align_frame_count(params->frames) > 362) {
-        h3_set_error(ctx, "frames must align within the 1..362 range");
+    if (params->frames < 1 ||
+        h3_align_frame_count(params->frames) > H3_MAX_FRAMES) {
+        h3_set_error(ctx, "frames must align within the 1..%d range",
+                     H3_MAX_FRAMES);
         return 0;
     }
     /* A single evaluation is only meaningful as a refinement pass: it jumps a

@@ -12,6 +12,12 @@
 #define H3_VIDEO_SIGMA_SHIFT 12.0
 #define H3_AUDIO_SIGMA_SHIFT 3.0
 #define H3_MAX_STEPS 1000
+/* The released frame grid is 5 + 17k; 362 is the largest legal count. The
+ * wrapper derives its FRAME_CHOICES from the same three numbers, so a change
+ * here does not leave the two sides disagreeing about what is legal. */
+#define H3_FRAME_BASE 5
+#define H3_FRAME_ALIGN 17
+#define H3_MAX_FRAMES 362
 
 typedef struct {
     int frame_count;

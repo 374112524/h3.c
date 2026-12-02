@@ -13,10 +13,10 @@ static const int h3_frame_per_token[5] = {1, 4, 4, 4, 4};
 static const double h3_frame_rescale = 5.0 / 3.0;
 
 int h3_align_frame_count(int requested) {
-    int value = requested < 5 ? 5 : requested;
-    int remainder = (value - 5) % 17;
-    if (remainder < 0) remainder += 17;
-    if (remainder != 0) value += 17 - remainder;
+    int value = requested < H3_FRAME_BASE ? H3_FRAME_BASE : requested;
+    int remainder = (value - H3_FRAME_BASE) % H3_FRAME_ALIGN;
+    if (remainder < 0) remainder += H3_FRAME_ALIGN;
+    if (remainder != 0) value += H3_FRAME_ALIGN - remainder;
     return value;
 }
 

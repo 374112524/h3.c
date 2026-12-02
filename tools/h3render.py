@@ -91,14 +91,14 @@ PI_LORAS = {
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 FFPROBE = "/opt/homebrew/bin/ffprobe"
 
-# 引擎硬限制（h3.c）：帧数只能 5+17k，且视频解码器要求至少一个 22 帧 chunk
-FRAME_CHOICES = (22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226, 243,
-                 260, 277, 294, 311, 328, 345, 362)
-# 引擎上限 362，但单段能跑多长由**交付画布**决定，不是由公式决定。
+# 引擎硬限制（h3_host.h）：帧数只能 5+17k，上限 362；视频解码器还要求至少一个
+# 22 帧 chunk。这里与引擎共用同一组数字，改一处两边同步。
+FRAME_BASE, FRAME_ALIGN, MAX_FRAMES = 5, 17, 362
+FRAME_CHOICES = tuple(range(FRAME_BASE + FRAME_ALIGN, MAX_FRAMES + 1, FRAME_ALIGN))
+# 单段能跑多长由**交付画布**决定：480p 及以上按 243 帧卡，480p 以下只受引擎上限约束。
 CANVAS_FRAME_LIMITS = (
-    (864 * 480, 124),
-    (576 * 320, 192),
-    (0,         243),
+    (864 * 480, 243),
+    (0,         MAX_FRAMES),
 )
 MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REFS = 9, 3, 12
 # h3_host.h 的 H3_MAX_PIXELS；--oversize 与 --still 都把它抬到 4 倍（4128768 px）
@@ -341,14 +341,10 @@ def build(prompt, frames, seed, role, out, recipe=None,
         _fail(f"帧数 {frames} 不合法，只能 {FRAME_CHOICES}（5+17k 且 ≥22）")
     canvas_frames = next(
         limit for pixels, limit in CANVAS_FRAME_LIMITS
-        if width * height > pixels)
+        if width * height >= pixels)
     if frames > canvas_frames:
-        if frames <= 362 and width * height <= 576 * 320:
-            print(f"[h3render] 警告：{frames} 帧超出 {canvas_frames} 帧的"
-                  f"画布上限（320p 及以下未专测），先小样验证", file=sys.stderr)
-        else:
-            _fail(f"画布 {width}x{height} 的单段上限是 {canvas_frames} 帧，"
-                  f"收到 {frames}；降画布或降帧")
+        _fail(f"画布 {width}x{height} 的单段上限是 {canvas_frames} 帧，"
+              f"收到 {frames}；降画布或降帧")
     limit = STILL_MAX_PIXELS if (still or oversize) else MAX_PIXELS
     if width * height > limit:
         _fail(f"画布 {width}x{height} = {width * height} px 超过上限 {limit}"
