@@ -174,8 +174,8 @@ test: h3_tests h3_metal_tests h3_bf16_tests h3_hadamard_test h3_tokenizer_tests 
 		echo "skip: MLX toy-block fixtures are not installed"; \
 	fi
 	./h3_hadamard_test
-	@if test -f MiniMax-H3/tokenizer/tokenizer.json; then \
-		./h3_tokenizer_tests MiniMax-H3/tokenizer/tokenizer.json; \
+	@if test -f MiniMax-H3/FL2VA/tokenizer/tokenizer.json; then \
+		./h3_tokenizer_tests MiniMax-H3/FL2VA/tokenizer/tokenizer.json; \
 	else \
 		echo "skip: released tokenizer is not installed"; \
 	fi
@@ -243,13 +243,25 @@ test: h3_tests h3_metal_tests h3_bf16_tests h3_hadamard_test h3_tokenizer_tests 
 	fi
 
 parity: h3_metal_tests h3_bf16_tests h3_text_tests
-	./h3_metal_tests misc/fixtures/h3_dit.safetensors
-	./h3_bf16_tests misc/fixtures/h3_dit_bf16.safetensors
-	./h3_text_tests misc/fixtures/h3_text_bf16.safetensors
+	@if test -f misc/fixtures/h3_dit.safetensors && \
+	         test -f misc/fixtures/h3_dit_bf16.safetensors && \
+	         test -f misc/fixtures/h3_text_bf16.safetensors; then \
+		./h3_metal_tests misc/fixtures/h3_dit.safetensors; \
+		./h3_bf16_tests misc/fixtures/h3_dit_bf16.safetensors; \
+		./h3_text_tests misc/fixtures/h3_text_bf16.safetensors; \
+	else \
+		echo "skip: MLX parity fixtures are not installed"; \
+	fi
 
 real-parity: h3_real_prompt_test h3_real_dit_block_test
-	./h3_real_prompt_test MiniMax-H3 misc/fixtures/h3_real_prompt_bf16.safetensors
-	./h3_real_dit_block_test MiniMax-H3 misc/fixtures/h3_real_dit_block0_bf16.safetensors
+	@if test -d MiniMax-H3 && \
+	         test -f misc/fixtures/h3_real_prompt_bf16.safetensors && \
+	         test -f misc/fixtures/h3_real_dit_block0_bf16.safetensors; then \
+		./h3_real_prompt_test MiniMax-H3 misc/fixtures/h3_real_prompt_bf16.safetensors; \
+		./h3_real_dit_block_test MiniMax-H3 misc/fixtures/h3_real_dit_block0_bf16.safetensors; \
+	else \
+		echo "skip: released weights or real-weight fixtures are not installed"; \
+	fi
 
 %.o: %.c
 	$(CC) $(CFLAGS) -I. -c $< -o $@

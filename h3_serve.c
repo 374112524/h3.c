@@ -245,7 +245,9 @@ static const char *serve_params(const char *body, h3_params *params,
         params->steps = (int)number;
     if (json_get_number(body, "seed", &number)) params->seed = (uint64_t)number;
     if (json_get_number(body, "reuse", &number))
-        params->denoise_reuse = number < 1 ? 1 : (int)number;
+        params->denoise_reuse = number < 1 ? 1 :
+            (number > H3_MAX_DENOISE_REUSE ? H3_MAX_DENOISE_REUSE
+                                           : (int)number);
     if (json_get_number(body, "layers", &number) && number >= 1)
         params->dit_layers = (int)number;
     if (json_get_number(body, "core-reuse", &number))
