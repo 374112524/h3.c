@@ -95,12 +95,10 @@ FFPROBE = "/opt/homebrew/bin/ffprobe"
 FRAME_CHOICES = (22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226, 243,
                  260, 277, 294, 311, 328, 345, 362)
 # 引擎上限 362，但单段能跑多长由**交付画布**决定，不是由公式决定。
-# 768p 扩画布尾段 124 帧是内存硬墙（243 帧旧二采 RSS 塌到 300MB、swap 打满 33GB）；
-# 480p/320p 的上限沿用旧单采实测，偏保守（未专测）。
 CANVAS_FRAME_LIMITS = (
-    (864 * 480, 124, "768p 尾档内存硬墙"),
-    (576 * 320, 192, "480p 尾档实测上限"),
-    (0,         243, "320p 尾档实测上限"),
+    (864 * 480, 124),
+    (576 * 320, 192),
+    (0,         243),
 )
 MAX_REF_IMAGES, MAX_REF_VIDEOS, MAX_REFS = 9, 3, 12
 # h3_host.h 的 H3_MAX_PIXELS；--oversize 与 --still 都把它抬到 4 倍（4128768 px）
@@ -341,16 +339,16 @@ def build(prompt, frames, seed, role, out, recipe=None,
               "音频冻结已是引擎默认，无需再传 audio_frozen")
     if not still and frames not in FRAME_CHOICES:
         _fail(f"帧数 {frames} 不合法，只能 {FRAME_CHOICES}（5+17k 且 ≥22）")
-    canvas_frames, canvas_why = next(
-        (limit, why) for pixels, limit, why in CANVAS_FRAME_LIMITS
+    canvas_frames = next(
+        limit for pixels, limit in CANVAS_FRAME_LIMITS
         if width * height > pixels)
     if frames > canvas_frames:
         if frames <= 362 and width * height <= 576 * 320:
             print(f"[h3render] 警告：{frames} 帧超出 {canvas_frames} 帧的"
-                  f"{canvas_why}（320p 及以下未专测），先小样验证", file=sys.stderr)
+                  f"画布上限（320p 及以下未专测），先小样验证", file=sys.stderr)
         else:
-            _fail(f"画布 {width}x{height} 的单段上限是 {canvas_frames} 帧"
-                  f"（{canvas_why}），收到 {frames}；降画布或降帧")
+            _fail(f"画布 {width}x{height} 的单段上限是 {canvas_frames} 帧，"
+                  f"收到 {frames}；降画布或降帧")
     limit = STILL_MAX_PIXELS if (still or oversize) else MAX_PIXELS
     if width * height > limit:
         _fail(f"画布 {width}x{height} = {width * height} px 超过上限 {limit}"
