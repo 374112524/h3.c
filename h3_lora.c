@@ -38,10 +38,22 @@ typedef struct {
     float *b;
     int have_a;
     int have_b;
+    /* Per-module alpha from a `<scope>.<module>.alpha` scalar tensor. Zero
+     * means "alpha = rank" (scale 1.0); without such a tensor the checkpoint
+     * falls back to the file-level alpha/rank ratio. */
+    float alpha;
+    int has_alpha;
     /* Diffusers ff.net.0.proj stores SwiGLU [shift, scale]; H3's fused fc1
      * stores [scale, shift]. The B matrix must be row-swapped on load. */
     int swap_fc1;
 } h3_lora_adapter;
+
+typedef struct {
+    char scope[H3_LORA_PATH_MAX];
+    h3_lora_module kind;
+    h3_lora_slot slot;
+    float alpha;
+} lora_alpha_entry;
 
 struct h3_lora {
     char *path;
@@ -371,6 +383,35 @@ static void normalize_scope(char *scope) {
     }
 }
 
+/* A per-module alpha scalar names the same projection as its lora_A/lora_B
+ * pair, with the trailing `.alpha` instead of the low-rank marker. */
+static int lora_alpha_scope(const char *name, char *scope, size_t scope_size,
+                            h3_lora_module *kind, h3_lora_slot *slot) {
+    static const char suffix[] = ".alpha";
+    size_t length = name ? strlen(name) : 0;
+    if (length <= sizeof(suffix) - 1) return 0;
+    if (strcmp(name + length - (sizeof(suffix) - 1), suffix)) return 0;
+    size_t module_length = length - (sizeof(suffix) - 1);
+    char module[H3_LORA_PATH_MAX];
+    if (module_length >= sizeof(module)) return 0;
+    memcpy(module, name, module_length);
+    module[module_length] = '\0';
+    strip_prefix(module);
+    normalize_scope(module);
+    size_t consumed = 0;
+    if (!lora_module_kind(module, kind, slot, &consumed)) return 0;
+    snprintf(scope, scope_size, "%s", module);
+    for (size_t index = 0; index < consumed; index++) {
+        char *last = strrchr(scope, '.');
+        if (!last) {
+            scope[0] = '\0';
+            break;
+        }
+        *last = '\0';
+    }
+    return scope[0] != '\0';
+}
+
 static h3_lora_adapter *lora_find_adapter(h3_lora *lora, const char *scope,
                                            h3_lora_module kind,
                                            h3_lora_slot slot) {
@@ -390,6 +431,19 @@ static h3_lora_adapter *lora_find_adapter(h3_lora *lora, const char *scope,
     adapter->module_kind = kind;
     adapter->slot = slot;
     return adapter;
+}
+
+static h3_lora_adapter *lora_existing_adapter(h3_lora *lora,
+                                               const char *scope,
+                                               h3_lora_module kind,
+                                               h3_lora_slot slot) {
+    if (!lora) return NULL;
+    for (size_t index = 0; index < lora->adapter_count; index++) {
+        h3_lora_adapter *adapter = &lora->adapters[index];
+        if (adapter->module_kind == kind && adapter->slot == slot &&
+            !strcmp(adapter->scope, scope)) return adapter;
+    }
+    return NULL;
 }
 
 static void swap_fc1_rows(float *values, uint32_t rows, uint32_t columns) {
@@ -635,6 +689,44 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             }
         }
     }
+    /* ComfyUI DMAD checkpoints carry one scalar `alpha` tensor per adapter.
+     * Collect them before the A/B pass because alpha usually precedes the
+     * matrices in the safetensors order. */
+    lora_alpha_entry *alphas = NULL;
+    size_t alpha_count = 0;
+    size_t alpha_capacity = 0;
+    for (size_t index = 0; index < header.tensor_count; index++) {
+        const h3_st_tensor *tensor = &header.tensors[index];
+        char scope[H3_LORA_PATH_MAX];
+        h3_lora_module kind;
+        h3_lora_slot slot;
+        if (!lora_alpha_scope(tensor->name, scope, sizeof(scope),
+                              &kind, &slot)) continue;
+        float *value = NULL;
+        if (h3_st_tensor_elements(tensor) != 1 ||
+            !lora_read_matrix(&header, tensor, &value) || !value) continue;
+        if (alpha_count == alpha_capacity) {
+            size_t grown = alpha_capacity ? alpha_capacity * 2 : 64;
+            lora_alpha_entry *next = realloc(alphas, grown * sizeof(*next));
+            if (!next) {
+                free(value);
+                free(alphas);
+                h3_st_free_header(&header);
+                h3_lora_free(lora);
+                fail(error, error_size,
+                     "out of memory loading LoRA alpha tensors");
+                return NULL;
+            }
+            alphas = next;
+            alpha_capacity = grown;
+        }
+        lora_alpha_entry *entry = &alphas[alpha_count++];
+        snprintf(entry->scope, sizeof(entry->scope), "%s", scope);
+        entry->kind = kind;
+        entry->slot = slot;
+        entry->alpha = value[0];
+        free(value);
+    }
     for (size_t index = 0; index < header.tensor_count; index++) {
         const h3_st_tensor *tensor = &header.tensors[index];
         lora->tensor_count++;
@@ -669,6 +761,11 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             }
             continue;
         }
+        char alpha_probe[H3_LORA_PATH_MAX];
+        h3_lora_module alpha_kind;
+        h3_lora_slot alpha_slot;
+        if (lora_alpha_scope(tensor->name, alpha_probe, sizeof(alpha_probe),
+                             &alpha_kind, &alpha_slot)) continue;
         char module[H3_LORA_PATH_MAX];
         int is_a = 0;
         int split = lora_split_name(tensor->name, module, sizeof(module),
@@ -737,6 +834,15 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             adapter->have_b = 1;
         }
     }
+    for (size_t index = 0; index < alpha_count; index++) {
+        lora_alpha_entry *entry = &alphas[index];
+        h3_lora_adapter *adapter = lora_existing_adapter(
+            lora, entry->scope, entry->kind, entry->slot);
+        if (!adapter) continue;
+        adapter->has_alpha = 1;
+        adapter->alpha = entry->alpha;
+    }
+    free(alphas);
     h3_st_free_header(&header);
     if (lora_has_pdd_bank(lora)) {
         pdd_read_config(lora, path);
@@ -761,6 +867,8 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             adapter->have_b = 0;
             continue;
         }
+        if (adapter->has_alpha && !(adapter->alpha > 0.0f))
+            adapter->alpha = (float)adapter->rank;
         if (!first_rank) first_rank = adapter->rank;
         usable++;
     }
@@ -772,10 +880,12 @@ h3_lora *h3_lora_load(const char *path, float scale, char *error,
             h3_lora_adapter *adapter = &lora->adapters[index];
             if (!adapter->have_a || !adapter->have_b) continue;
             fprintf(stderr, "h3: LoRA scope %s module %d slot %d "
-                            "rank %u rows %u cols %u\n",
+                            "rank %u rows %u cols %u alpha %.4g%s\n",
                     adapter->scope, (int)adapter->module_kind,
                     (int)adapter->slot, adapter->rank, adapter->rows,
-                    adapter->columns);
+                    adapter->columns,
+                    adapter->has_alpha ? adapter->alpha : lora->alpha,
+                    adapter->has_alpha ? " (per-module)" : "");
             shown++;
         }
     }
@@ -1217,8 +1327,8 @@ int h3_lora_merge(h3_lora *lora, h3_gpu *gpu, h3_gpu_tensor *weight,
         }
         /* Without metadata every adapter scales by one (alpha = rank); with
          * metadata the single alpha applies to every adapter. */
-        float alpha = lora->alpha_from_rank ? (float)adapter->rank :
-                                              lora->alpha;
+        float alpha = adapter->has_alpha ? adapter->alpha :
+            (lora->alpha_from_rank ? (float)adapter->rank : lora->alpha);
         float scale = alpha / (float)adapter->rank * lora->scale;
         if (!isfinite(scale) || scale == 0.0f) continue;
         if (!lora_merge_one(lora, gpu, weight, adapter, rows, columns, layout,
@@ -1250,8 +1360,8 @@ int h3_lora_merge_adaln_f32(h3_lora *lora, float *weight, const char *scope,
                  columns);
             return 0;
         }
-        float alpha = lora->alpha_from_rank ? (float)adapter->rank :
-                                              lora->alpha;
+        float alpha = adapter->has_alpha ? adapter->alpha :
+            (lora->alpha_from_rank ? (float)adapter->rank : lora->alpha);
         float scale = alpha / (float)adapter->rank * lora->scale;
         if (!isfinite(scale) || scale == 0.0f) continue;
         double started = h3_lora_now();
