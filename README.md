@@ -1568,6 +1568,14 @@ prints the estimate/sigma bookkeeping, `H3_DRAFT_DUMP=<dir>` writes the
 pre-enlarge latent, `H3_UPSCALER_TRACE=1` prints per-layer stats, and
 `H3_UPSCALER_NO_STANDARDIZE=1` skips the checkpoint's input standardization.
 
+PDD head banks are preserved when draft-step passes slice the original trained
+grid. For short second-pass refinement tails, `H3_PDD_HEAD_STEPS=N` is an
+experimental opt-in: it prepares the legal N-block bank and selects a head by
+each tail sigma instead of falling back to the released single head. If the
+sampler uses another flow shift, the sigma is mapped back into the adapter's
+trained shift before selection. The default is unchanged; a two-step tail still
+ignores the bank unless this override is set.
+
 **Sol-Attn** (`--attention sol`): ported sparse attention. Keys pool into
 64-token blocks, each query block routes to a neighbor tile when its max
 pooled score exceeds `tau * sqrt(spread) * log2_scale` (sink blocks and the

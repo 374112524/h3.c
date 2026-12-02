@@ -2539,14 +2539,33 @@ static h3_gpu_tensor *pdd_upload_head(h3_dit *dit, const float *values,
     return bf16;
 }
 
+static int pdd_head_steps_override(void) {
+    const char *value = getenv("H3_PDD_HEAD_STEPS");
+    if (!value || !*value) return 0;
+    char *end = NULL;
+    long steps = strtol(value, &end, 10);
+    if (end == value || *end || steps < 1 || steps > H3_DIT_PDD_MAX_BLOCKS)
+        return -1;
+    return (int)steps;
+}
+
 /* Build the fused per-block heads for the sampler grid the DiT was prepared
  * with. A grid that does not start every block on a trained boundary keeps the
- * released single head: feeding the bank features it never saw renders noise. */
+ * released single head: feeding the bank features it never saw renders noise.
+ * H3_PDD_HEAD_STEPS=N is an experimental override for short refinement tails:
+ * prepare the legal N-block bank, then select heads by the tail's sigma. */
 static int pdd_prepare_heads(h3_dit *dit, char *error, size_t error_size) {
     pdd_release_heads(dit);
     if (!dit->lora || !h3_lora_has_pdd_heads(dit->lora)) return 1;
     int fine_steps = h3_lora_pdd_fine_steps(dit->lora);
-    int steps = dit->sigmas.steps;
+    int override = pdd_head_steps_override();
+    if (override < 0) {
+        fail(error, error_size, "H3_PDD_HEAD_STEPS must be in [1, %d]",
+             H3_DIT_PDD_MAX_BLOCKS);
+        return 0;
+    }
+    int steps = override > 0 ? override : dit->sigmas.steps;
+    int sliced = override > 0 && override != dit->sigmas.steps;
     int sizes[H3_DIT_PDD_MAX_BLOCKS];
     int count = 0;
     if (!h3_lora_pdd_partition(fine_steps, steps, sizes, &count) ||
@@ -2571,13 +2590,17 @@ static int pdd_prepare_heads(h3_dit *dit, char *error, size_t error_size) {
     }
     float video_shift = dit->sigmas.video_shift > 0.0f ?
         dit->sigmas.video_shift : (float)H3_VIDEO_SIGMA_SHIFT;
+    if (override > 0) {
+        float trained_shift = h3_lora_recommended_shift(dit->lora);
+        if (trained_shift > 0.0f) video_shift = trained_shift;
+    }
     float audio_shift = dit->sigmas.audio_shift > 0.0f ?
         dit->sigmas.audio_shift : (float)H3_AUDIO_SIGMA_SHIFT;
     int start = 0;
     for (int block = 0; block < count; block++) {
         float bound = pdd_fine_sigma(video_shift, fine_steps, start);
         dit->pdd_video_bounds[block] = bound;
-        if (fabsf(bound - dit->sigmas.video[block]) > 2e-4f) {
+        if (!sliced && fabsf(bound - dit->sigmas.video[block]) > 2e-4f) {
             fprintf(stderr,
                     "h3: PDD head bank ignored: sampler sigma %.5f does not "
                     "start trained block %d at %.5f\n",
@@ -2630,6 +2653,11 @@ static int pdd_prepare_heads(h3_dit *dit, char *error, size_t error_size) {
             "h3: PDD head bank: %d intervals -> %d blocks, video shift "
             "%.4g, audio shift %.4g\n",
             fine_steps, count, (double)video_shift, (double)audio_shift);
+    if (sliced)
+        fprintf(stderr,
+                "h3: PDD head bank override: %d-block grid for %d sampler "
+                "steps; heads selected by sigma\n",
+                count, dit->sigmas.steps);
     return 1;
 }
 
@@ -2660,12 +2688,40 @@ static int pdd_block_for_step(const h3_dit *dit, int step) {
     if (step < 0) step = 0;
     if (step >= steps) step = steps - 1;
     float sigma = dit->sigmas.video[step];
-    for (int block = 0; block < dit->pdd_heads; block++)
-        if (fabsf(sigma - dit->pdd_video_bounds[block]) <= 2e-4f) return block;
-    if (sigma >= dit->pdd_video_bounds[0]) return 0;
-    for (int block = 0; block + 1 < dit->pdd_heads; block++)
-        if (sigma > dit->pdd_video_bounds[block + 1]) return block;
-    return dit->pdd_heads - 1;
+    /* Mixed refiner grids can use another flow shift; select the PDD head in
+     * the adapter's trained sigma space, not the sampler's shifted space. */
+    if (dit->pdd_video_shift > 0.0f && dit->sigmas.video_shift > 0.0f &&
+        fabsf(dit->sigmas.video_shift - dit->pdd_video_shift) > 1e-4f) {
+        float shift = dit->sigmas.video_shift;
+        float base = sigma / (shift - sigma * (shift - 1.0f));
+        if (base < 0.0f) base = 0.0f;
+        if (base > 1.0f) base = 1.0f;
+        sigma = dit->pdd_video_shift * base /
+            (1.0f + (dit->pdd_video_shift - 1.0f) * base);
+    }
+    int selected = -1;
+    for (int block = 0; block < dit->pdd_heads; block++) {
+        if (fabsf(sigma - dit->pdd_video_bounds[block]) <= 2e-4f) {
+            selected = block;
+            break;
+        }
+    }
+    if (selected < 0 && sigma >= dit->pdd_video_bounds[0]) selected = 0;
+    if (selected < 0) {
+        for (int block = 0; block + 1 < dit->pdd_heads; block++) {
+            if (sigma > dit->pdd_video_bounds[block + 1]) {
+                selected = block;
+                break;
+            }
+        }
+    }
+    if (selected < 0) selected = dit->pdd_heads - 1;
+    if (getenv("H3_PDD_HEAD_STEPS"))
+        fprintf(stderr,
+                "h3: PDD head selection step %d: sampler sigma %.5f -> "
+                "trained sigma %.5f -> block %d\n",
+                step, dit->sigmas.video[step], sigma, selected);
+    return selected;
 }
 
 static void schedule_report(int completed, int total, void *opaque) {
