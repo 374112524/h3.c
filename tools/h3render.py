@@ -29,6 +29,11 @@
     run(prompt=seg["prompt"], frames=107, seed=4008, role="ref2va",
         refs=["fox", "tiger"], out="shots/S09.mp4", frames_dir="shots/S09_frames")
 
+    # 768p 交付：一次调用，内部 4 步 480p 草稿 + 2 步 768p 尾
+    run(prompt=seg["prompt"], frames=107, seed=4008, role="ref2va",
+        refs=["fox", "tiger"], out="shots/S09.mp4", frames_dir="shots/S09_frames",
+        width=1344, height=768, recipe="film480-expand")
+
     # 单帧出图（22 帧里选最佳，只落一张 PNG）
     run(prompt="...", frames=1, seed=1, role="fl2va", out="stills/fox.png",
         recipe="film480-flex-sr", still=True, width=1024, height=1024)
@@ -39,6 +44,7 @@ H3_DIR = os.path.expanduser("~/h3.c")
 H3_BIN = os.path.join(H3_DIR, "h3")
 # 2026-11-20 默认底模型：Singularity-sharded（4 步成立的权重；flex6 实测脸更清楚，
 # 见 SKILL.md「已知局限」7）。老项目要复现旧片，显式传 model=~/models/MiniMax-H3。
+# PDD8 的 recipe 自动覆盖到 stock MiniMax-H3（Singularity 未重测）。
 MODEL = os.path.expanduser("~/models/MiniMax-H3-Singularity-sharded")
 LORA_DIR = os.path.expanduser("~/models/h3-loras/acceleration/pika_flex")
 # Derived-state cache root. Read-only by default (the engine only writes when
@@ -66,6 +72,13 @@ FLEX_FUSED_LORAS = {
         "~/models/h3-loras/refiner/open_regenerate_2k/"
         "pika_flex_plus_regenerate_r16.safetensors"),
 }
+# 一次生成内部扩画布：draft-step 结束后由引擎在同一进程里放大 latent，
+# 不再 dump/init，也不再跑第二次生成。2D conv 支持 480p -> 768p 的非整数倍。
+LATENT_UPSCALER_2D = os.path.expanduser(
+    "~/models/h3-loras/upscaler/latent_upscaler/"
+    "minimax_h3_latent_upscaler_2d_conv_v1_bf16.safetensors")
+PDD_LORA = os.path.expanduser(
+    "~/models/h3-loras/acceleration/pdd/pdd_ema.safetensors")
 # pi-H3（Lakonik/ComfyUI-piFlow）2/4 步蒸馏适配器，非 DWD 版。
 # DWD 版在最后一步直出像素、跳过 VAE 解码器，需要 h3.c 没有的 pixel head，
 # 本档只接非 DWD 版（仍走正常 VAE 解码）。FL2VA only（pi-H3 只有 FL2VA 模型）。
@@ -82,7 +95,7 @@ FFPROBE = "/opt/homebrew/bin/ffprobe"
 FRAME_CHOICES = (22, 39, 56, 73, 90, 107, 124, 141, 158, 175, 192, 209, 226, 243,
                  260, 277, 294, 311, 328, 345, 362)
 # 引擎上限 362，但单段能跑多长由**交付画布**决定，不是由公式决定。
-# 768p 尾档 124 帧是内存硬墙（243 帧二采 RSS 塌到 300MB、swap 打满 33GB）；
+# 768p 扩画布尾段 124 帧是内存硬墙（243 帧旧二采 RSS 塌到 300MB、swap 打满 33GB）；
 # 480p/320p 的上限沿用旧单采实测，偏保守（未专测）。
 CANVAS_FRAME_LIMITS = (
     (864 * 480, 124, "768p 尾档内存硬墙"),
@@ -134,11 +147,14 @@ PROFILES = {
     # 「fl2va 6 / ref2va 12」是 Turbo LoRA（2/4/8 步）的 profile，别套到 Flex。
     ("ref2va", 6): dict(shift=12.0, audio_shift=3.0, sampler="renoise", knots=FLEX_KNOTS),
     ("fl2va",  6): dict(shift=12.0, audio_shift=3.0, sampler="renoise", knots=FLEX_KNOTS),
+    # PDD8 是 32 个 fine interval 的 8 块并行解码头，必须跑 uniform-in-t 的
+    # 8 步 Euler 网格；它不是 Flex 的 post-trained 六步配方。
+    ("ref2va-pdd", 8): dict(shift=12.0, audio_shift=3.0, sampler="euler", knots=None),
 }
 
 RECIPES = {
     # 生产档统一：pika flex 六步；除 --vae-bf16 外，其余加速一律关。
-    # 三个名字现在配置相同，保留是为了兼容既有调用与语义（草稿 / 交付 / 超分）。
+    # film480-mix 是 480p 直出；film480-expand 是 768p 交付的一次生成扩画布。
     "film480":         dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
     "film480-flex":    dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True, tok=None),
     # 二采尾：pika turbo 4-step 与 refiner 融合，只跑 2 步。
@@ -152,8 +168,21 @@ RECIPES = {
     # 稀疏自动跳过，二者在 block 维度天然互补（h3_dit.c 判定）。
     "film480-mix":     dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True,
                            tok="full", tr_steps="3:6", sparse_start=3),
-    # 二采尾：flex 融合件 2 步（融合件只属这一档），全步 TR＋稀疏。
-    # layers 50（2026-11-20 用户定：二采不再用 45；45 档只留在旧片复现 twopass-tail）。
+    # 现行 A 路线：一次 h3 调用，前 4 步在 480p 草稿画布，后 2 步在交付画布。
+    # 引擎在同一进程里做 2D latent lift；没有 draft.bin / init_latent / 第二次生成。
+    "film480-expand":  dict(steps=6, layers=50, int8_row_fc2=False, vae_bf16=True,
+                           tok="full", tr_steps="4:6", sparse_start=4,
+                           draft_steps=4,
+                           latent_upscaler=LATENT_UPSCALER_2D, draft_sharpness=1),
+    # 质量优先的同一路线：PDD8 前 6 步草稿、后 2 步交付画布。
+    "pdd8-expand":     dict(steps=8, layers=50, int8_row_fc2=False, vae_bf16=True,
+                           tok="full", tr_steps="6:8", sparse_start=6,
+                           draft_steps=6,
+                           latent_upscaler=LATENT_UPSCALER_2D, draft_sharpness=1,
+                           lora=PDD_LORA, profile=("ref2va-pdd", 8),
+                           model=os.path.expanduser("~/models/MiniMax-H3")),
+    # 旧二采尾：仅复现旧片，新片不使用。
+    "twopass-tail":    dict(steps=2, layers=45, int8_row_fc2=True, vae_bf16=True, tok="full"),
     "twopass-tail-flex": dict(steps=2, layers=50, int8_row_fc2=True, vae_bf16=True,
                            tok="full", sparse_start=0, lora="flex_fused"),
     # 超分路线一采 768p turbo4 直出（官方 lite_r32 非融合件），后 2 步
@@ -210,8 +239,8 @@ RECIPES = {
 #                而不是比最终像素。
 #                另外 pika 的 LoRA 是合并进 FC2 权重的，FC2 再走 int8 单尺度量化，
 #                两者叠加的风险没有理由用 4% 去换。
-#                唯一例外是二采尾（twopass-tail 开）：它只跑 2 步、且用的是
-#                turbo＋refiner 融合件，按项目定案开。
+#                唯一例外是旧二采尾（twopass-tail，仅复现旧片）：它只跑 2 步、
+#                且用的是 turbo＋refiner 融合件，按项目定案开。
 #
 #   --layers     默认 50（全 50 个 DiT block）。45 档实测省 11.8%，
 #                但 pika 权重是合并进各 block 适配器的，抽掉 block 等于抽掉一部分
@@ -255,13 +284,16 @@ def build(prompt, frames, seed, role, out, recipe=None,
           refs=(), silent_video_refs=(), first_frame=None, last_frame=None,
           frames_dir=None,
           lora_scale=1.0, ref_strength=1.0, ref_weights=(), cond_aug=0.999,
-          model=MODEL, width=864, height=480,
+          model=None, width=864, height=480,
           extra=(), audio=None, video_ref=None, shift=None, sampler=None, knots=None,
           still=False, oversize=False,
+          draft_steps=None, draft_width=None, draft_height=None,
+          latent_upscaler=None, draft_sharpness=None,
           dump_latent=None, init_latent=None, audio_frozen=False):
     """返回 (argv, env)。校验不过直接 SystemExit，不留到引擎里报一样的错。
 
-    recipe：缺省按用途分流——视频用 film480-mix（六步、后 3 步 TR＋稀疏），
+    recipe：缺省按用途分流——768p 视频用 film480-expand（flex6，前 4 步
+           480p 草稿、后 2 步交付画布，内部 2D lift），480p 及以下用 film480-mix，
            still 用 film480-flex-sr（六步、不压 token，画质优先）。显式传入则覆盖。
     silent_video_refs：无声参考视频列表（--ref-silent-video），段间续接用
            上一段末尾 5 帧；输出顺序在 refs 之前（视频坐第一位主导构图）。
@@ -269,22 +301,30 @@ def build(prompt, frames, seed, role, out, recipe=None,
            DiT 跑单个 latent token，1024² flex6 实测整跑 ≈1 分钟，22 帧路径的 1/4~1/3.7）；
            只吃图参考，视频/音频参考被拒。frames=22 走旧 22 帧视频口径仍档
            （联合去噪后按客观分选一帧，仅视频口径对照用）。输出必须是图片路径，
-           且与二采/逐帧 PPM 互斥。
+           且与 draft-step／逐帧 PPM 互斥。
     oversize：放开 768p 画布上限到 4 倍（覆盖 1080p / 2K）；still 会自动放开。
-    dump_latent / init_latent / audio_frozen：二采三件套，init 必须指向已存在的 dump。
-    引擎已把 audio_frozen 作为二采默认：给了 init_latent 就自动冻结音频，
-    audio_frozen 仅用于显式强制（现在等价于默认）；要二采重新去噪音频需
-    extra=("--audio-unfrozen",)。
+    draft_steps / draft_width / draft_height / latent_upscaler：一次生成内部扩画布。
+           缺省从 recipe 取；draft 画布缺省由 draft_canvas() 推导。draft_steps=0
+           显式关闭。引擎在同一进程里跑草稿步、2D lift、尾步，不产生中间 latent。
+    dump_latent / init_latent / audio_frozen：旧二采复现参数，新片不要用；
+           draft-step 与 init_latent 互斥。
     """
     if recipe is None:
-        recipe = "film480-flex-sr" if still else "film480-mix"
+        if still:
+            recipe = "film480-flex-sr"
+        elif width * height > 864 * 480:
+            recipe = "film480-expand"
+        else:
+            recipe = "film480-mix"
     if still:
         if os.path.splitext(out)[1].lower() not in (".png", ".jpg", ".jpeg"):
             _fail(f"--still 输出应为图片路径（.png），收到 {out!r}")
         if frames_dir:
             _fail("--still 会忽略 --frames-dir；要逐帧 PPM 就别用 still")
         if dump_latent or init_latent or audio_frozen:
-            _fail("--still 不做二采：--dump-latent/--init-latent/--audio-frozen 不可同用")
+            _fail("--still 不做旧二采：--dump-latent/--init-latent/--audio-frozen 不可同用")
+        if draft_steps not in (None, 0) or draft_width or draft_height or latent_upscaler:
+            _fail("--still 不做 draft-step 扩画布；资产直生图只吃图片参考")
         if frames not in (1, 22):
             _fail(f"still 帧数 {frames} 不合法：1 = 直生图（image mode，资产默认档），"
                   f"22 = 22 帧视频口径仍档（旧路径）；>22 只多烧 DiT 不改交付，不开放")
@@ -317,6 +357,11 @@ def build(prompt, frames, seed, role, out, recipe=None,
               + ("；要更大用 oversize=True（或 still=True）" if limit == MAX_PIXELS
                  else "（4x768p 已是硬上限）"))
     r, fname, r_shift, r_audio, prof = resolve(role, recipe)
+    use_model = model or r.get("model") or MODEL
+    draft = resolve_draft(r, width, height, draft_steps, draft_width,
+                          draft_height, latent_upscaler, draft_sharpness)
+    if draft and init_latent:
+        _fail("draft-step 扩画布与 --init-latent 互斥；新片只跑一次生成")
     # recipe 显式指定 LoRA 来源：flex 融合件与 pi-H3 适配器都不在 pika 目录
     # （绝对路径，os.path.join 原样保留）；其余档走 LORAS[role][steps] 映射。
     if r.get("lora") == "flex_fused":
@@ -342,7 +387,7 @@ def build(prompt, frames, seed, role, out, recipe=None,
         if not os.path.exists(p):
             _fail(f"无声参考视频不在盘上：{p}")
 
-    cmd = [H3_BIN, "-d", model, "-p", prompt,
+    cmd = [H3_BIN, "-d", use_model, "-p", prompt,
            "--width", str(width), "--height", str(height), "--frames", str(frames),
            "--steps", str(r["steps"]), "--shift", str(use_shift),
            "--audio-shift", str(r_audio),
@@ -390,6 +435,12 @@ def build(prompt, frames, seed, role, out, recipe=None,
         cmd += ["--still"]
     if oversize:
         cmd += ["--oversize"]
+    if draft:
+        cmd += ["--draft-steps", str(draft["steps"]),
+                "--draft-width", str(draft["width"]),
+                "--draft-height", str(draft["height"]),
+                "--draft-sharpness", str(draft["sharpness"]),
+                "--latent-upscaler", draft["upscaler"]]
     if dump_latent:
         cmd += ["--dump-latent", dump_latent]
     if init_latent:
@@ -459,12 +510,12 @@ SR_MIN_PER_SEG = 1.6
 
 
 def draft_canvas(width, height):
-    """交付画布 → 一采草稿画布。
+    """交付画布 → draft-step 草稿画布。
 
-    2026-11-20 用户定：>480p 交付档的**一采短边固定 480**（画布越大构图越好），
-    即竖版 768×1344 → 480×864、横版 1344×768 → 864×480。lift 比例约 1.58×，
-    必须用 latent_lift.py 的 --width/--height 给显式目标 latent 尺寸。
-    320p/480p 交付档沿用实测的 224 高度下限（416×224 / 448×256）。
+    2026-11-20 用户定：>480p 交付档的草稿短边固定 480（画布越大构图越好），
+    即竖版 768×1344 → 480×864、横版 1344×768 → 864×480。2D latent upscaler
+    在同一进程里放大到交付画布，不再写 dump/init。320p/480p 交付档沿用实测的
+    224 高度下限（416×224 / 448×256）。
     """
     if height <= 320:
         return 416, 224
@@ -478,31 +529,62 @@ def draft_canvas(width, height):
     return short, long
 
 
-def estimate(frames, segments, recipe="film480", width=None, height=None,
-             refs=1, two_pass=False, sr=False, retry=None,
-             anchor=None):
+def resolve_draft(r, width, height, draft_steps=None, draft_width=None,
+                  draft_height=None, latent_upscaler=None, draft_sharpness=None):
+    """Return the validated one-invocation draft-step plan, or None."""
+    steps = r["steps"]
+    if draft_steps is None:
+        draft_steps = r.get("draft_steps", 0)
+    if draft_steps == 0:
+        if draft_width or draft_height or latent_upscaler:
+            _fail("draft 画布和 upscaler 需要 draft_steps > 0")
+        return None
+    if draft_steps < 0 or draft_steps >= steps:
+        _fail(f"draft_steps 必须在 0..{steps - 1}；收到 {draft_steps}")
+    if bool(draft_width) != bool(draft_height):
+        _fail("--draft-width 和 --draft-height 必须一起给")
+    if draft_width is None:
+        dw, dh = draft_canvas(width, height)
+    else:
+        dw, dh = int(draft_width), int(draft_height)
+    if dw <= 0 or dh <= 0 or dw % 32 or dh % 32:
+        _fail(f"draft 画布 {dw}x{dh} 必须是正的 32 倍数")
+    if dw >= width or dh >= height:
+        _fail(f"draft 画布 {dw}x{dh} 必须小于交付画布 {width}x{height}")
+    upscaler = latent_upscaler or r.get("latent_upscaler") or LATENT_UPSCALER_2D
+    if not os.path.exists(upscaler):
+        _fail(f"latent upscaler 不在盘上：{upscaler}")
+    sharp = draft_sharpness if draft_sharpness is not None else r.get("draft_sharpness", 1)
+    if sharp < 1 or sharp > 6:
+        _fail(f"draft_sharpness 必须在 1..6；收到 {sharp}")
+    return dict(steps=int(draft_steps), width=dw, height=dh,
+                upscaler=upscaler, sharpness=int(sharp))
+
+
+def estimate(frames, segments, recipe="film480-expand", width=None, height=None,
+             refs=1, sr=False, retry=None, anchor=None, draft_steps=None):
     """返回 (明细行, 总计分钟)。明细行是 [(项, 分钟)]，可直接打印。"""
     r = RECIPES.get(recipe)
     if r is None:
         _fail(f"未知 recipe {recipe!r}，可选 {list(RECIPES)}")
     a = dict(ANCHOR, **(anchor or {}))
-    steps = r["steps"]
+    w = width or 864
+    h = height or 480
+    draft = resolve_draft(r, w, h, draft_steps=draft_steps)
 
-    def seg_min(w, h, f, st, n_ref):
-        scale = (w * h * f * st) / (a["width"] * a["height"] * a["frames"] * a["steps"])
+    def seg_min(cw, ch, st, n_ref):
+        scale = (cw * ch * frames * st) / (a["width"] * a["height"] * a["frames"] * a["steps"])
         return a["seconds"] * scale / 60.0 * (1 + REF_STEP * max(0, n_ref - 1))
 
     rows = []
-    # 一采跑在**草稿画布**上，二采跑在**交付画布**上——两者不是同一个尺寸。
-    # 草稿档按铁律 9：目标/2，且高度下限 224（320p 用 416×224、480p 用 448×256）。
-    dw, dh = draft_canvas(width, height)
-    one = seg_min(dw, dh, frames, steps, refs)
-    rows.append((f"一采 {dw}×{dh}", one))
-    if two_pass:
-        # 尾档：2 步、全量 token、int8 —— 步数少但像素是交付画布
-        tail_steps = RECIPES["twopass-tail"]["steps"]
-        rows.append((f"二采 {width}×{height}（尾档 2 步）",
-                     seg_min(width, height, frames, tail_steps, refs)))
+    if draft:
+        rows.append((f"草稿步 {draft['width']}×{draft['height']} / {draft['steps']} 步",
+                     seg_min(draft["width"], draft["height"], draft["steps"], refs)))
+        rows.append((f"交付尾步 {w}×{h} / {r['steps'] - draft['steps']} 步",
+                     seg_min(w, h, r["steps"] - draft["steps"], refs)))
+    else:
+        rows.append((f"单次生成 {w}×{h} / {r['steps']} 步",
+                     seg_min(w, h, r["steps"], refs)))
     per_seg = sum(m for _, m in rows)
     rate = retry if retry is not None else 1.5
     total = per_seg * segments * rate + ASSEMBLY_MIN + (SR_MIN_PER_SEG * segments if sr else 0)
@@ -513,14 +595,13 @@ def estimate(frames, segments, recipe="film480", width=None, height=None,
     return rows, total
 
 
-def show_estimate(frames, segments, recipe="film480", **kw):
+def show_estimate(frames, segments, recipe="film480-expand", **kw):
     rows, total = estimate(frames, segments, recipe, **kw)
     r = RECIPES[recipe]
     w = kw.get("width") or 864
     h = kw.get("height") or 480
     print(f"估算：{w}×{h} / {frames} 帧 / {recipe}（{r['steps']} 步）"
-          f" / {segments} 段 / 参考图 {kw.get('refs', 1)} 张"
-          + (" / 二采" if kw.get("two_pass") else ""))
+          f" / {segments} 段 / 参考图 {kw.get('refs', 1)} 张")
     for name, m in rows:
         print(f"  {name:24} {m:8.1f} min")
     print(f"  {'总计':24} {total:8.1f} min ≈ {total/60:.1f} h")
@@ -555,6 +636,8 @@ def _argv(name, default=None, cast=str):
 
 
 if __name__ == "__main__":
+    if "--two-pass" in sys.argv:
+        _fail("--two-pass 已停用；768p 交付请用 --recipe film480-expand")
     if "--estimate" in sys.argv:
         canvas = _argv("--canvas", "864x480")
         w, _, h = canvas.partition("x")
@@ -568,10 +651,10 @@ if __name__ == "__main__":
         show_estimate(
             frames=_argv("--frames", 124, int),
             segments=_argv("--segments", 1, int),
-            recipe=_argv("--recipe", "film480"),
+            recipe=_argv("--recipe", "film480-expand"),
             width=int(w), height=int(h),
             refs=_argv("--refs", 1, int),
-            two_pass="--two-pass" in sys.argv,
+            draft_steps=(int(_argv("--draft-steps")) if _argv("--draft-steps") else None),
             sr="--sr" in sys.argv,
             retry=(float(_argv("--retry")) if _argv("--retry") else None),
             anchor=anchor or None,
@@ -589,9 +672,11 @@ if __name__ == "__main__":
               " —— --still --frames 1，单 latent token，资产默认档")
         print("单帧出图（旧 22 帧仍档）: 同上 frames=22 —— 联合去噪后选最佳帧，仅对照用")
         print("still 默认 recipe: film480-flex-sr（六步、不压 token）")
-        print("一采/交付: film480-mix（flex6 + 后 3 步 TR＋稀疏）"
-              "  二采尾: twopass-tail-flex（flex 融合件 2 步，需 init_latent；"
-              "音频默认冻结）  超分一采: turbo4-mix（4 步 + 后 2 步混合）")
+        print("768p 交付: film480-expand（flex6，4 步草稿 + 2 步交付尾，TR/Sol 4:6）"
+              "  pdd8-expand（PDD8，6 步草稿 + 2 步交付尾，TR/Sol 6:8）")
+        print("480p 直出: film480-mix（flex6 + 后 3 步 TR＋稀疏）"
+              "  超分一采: turbo4-mix（4 步 + 后 2 步混合）")
+        print("旧片复现: twopass-tail / twopass-tail-flex（需要 init_latent；新片不使用）")
         print("\nshift 由 (路由, 步数) 的官方 profile 决定：")
         for (role, steps), p in sorted(PROFILES.items()):
             print(f"  {role:7} {steps}步 -> shift {p['shift']}, audio {p['audio_shift']}, "
